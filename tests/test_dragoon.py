@@ -106,6 +106,30 @@ class MadeUpGame(unittest.TestCase):
         self.assertNotEqual(patched, self.expected)
         self.same(self.start(self.modules("patches"), SSBU_CODE_PATCHES="1"), patched)
 
+    def test_back_to_the_recompiled_game(self):
+        tree = os.path.join(self.folder, "back")
+        game, dump = os.path.join(self.folder, "game"), os.path.join(tree, "dump")
+        for part in ("exefs", "nro", "modules"):
+            shutil.copytree(os.path.join(game, part), os.path.join(dump, part))
+        with open(os.path.join(dump, "nro", "bases.txt"), encoding="utf-8") as f:
+            name, base = f.readline().split()[:2]
+
+        def pointers(at):
+            """How many of the NRO's words are addresses in the 16 MB from there on."""
+            with open(os.path.join(dump, "modules", name + ".reloc.bin"), "rb") as f:
+                words = memoryview(f.read()).cast("B")
+            words = words[:len(words) & ~7].cast("Q")
+            return sum(at <= w < at + dragoon.SLOT for w in words)
+        base = int(base, 16)
+        self.assertGreater(pointers(dragoon.NRO_BASE), 0)
+        self.assertEqual(pointers(base), 0)
+        dragoon.make_way(tree)
+        self.assertEqual(pointers(dragoon.NRO_BASE), 0)
+        self.assertGreater(pointers(base), 0)
+        left = os.listdir(os.path.join(dump, "modules"))
+        self.assertEqual([n for n in left if not n.endswith(".reloc.bin")], [])
+        dragoon.make_way(tree)   # (nothing of Dragoon's is left: nothing to do)
+
     def test_files_of_another_program(self):
         modules = self.modules("other")
         name = os.path.join(modules, "main.module.bin")

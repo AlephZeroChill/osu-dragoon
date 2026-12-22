@@ -474,6 +474,8 @@ def link():
     for made in (LIBRARY, DRAGOON_NOTE):   # (a --game-dll or --dragoon build's: made again below, or not wanted)
         if os.path.exists(made):
             os.remove(made)
+    if not DRAGOON:
+        dragoon.make_way(PORT)
     exe = os.path.join(OUT, "ssbu")
     rsp = exe + ".rsp"
     extra = [dragoon_library()] if DRAGOON else []

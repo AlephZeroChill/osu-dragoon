@@ -12,7 +12,9 @@ No C is written and nothing is compiled. The files hold the game's code and are 
 
 The NROs (default: dump/nro) are those that <nro>/bases.txt lists, but not at the addresses it has for
 the recompiled build: all code has to lie within 4 GiB here, so they come right after the sdk."""
+import contextlib
 import hashlib
+import io
 import os
 import struct
 import subprocess
@@ -168,6 +170,27 @@ def prepare(exefs, out, nro=None):
             f.write(data)
     with open(os.path.join(out, "modules.txt"), "w", newline="\n") as f:
         f.writelines(n + "\n" for n in (*BOOT, *(n for n in paths if n not in BOOT)))
+
+
+def make_way(tree):
+    """For a build of the recompiled game: its images in the place of ours, and our other files gone.
+
+    Both kinds have their images in dump/modules under the same names, but the NROs at different addresses.
+    tools/recomp.py keeps an image that is newer than its module, so it would keep ours."""
+    modules = os.path.join(tree, "dump", "modules")
+    ours = [n for n in os.listdir(modules) if n.endswith(".module.bin")] if os.path.isdir(modules) else []
+    if not ours:
+        return
+    recomp.NRO_DIR = os.path.join(tree, "dump", "nro")
+    paths = recomp.module_paths(os.path.join(tree, "dump", "exefs"))
+    with contextlib.redirect_stdout(io.StringIO()):   # (a line for each)
+        for name, path in paths.items():
+            recomp.image(path, os.path.join(modules, name + ".reloc.bin"))
+    # Only now: until all images are right, a build that was stopped has to do this again.
+    for n in ("modules.txt", REGIONS, *ours):
+        if os.path.exists(os.path.join(modules, n)):
+            os.remove(os.path.join(modules, n))
+    print(f"{len(paths)} modules' images were Dragoon's: written again for the recompiled game")
 
 
 def main():
