@@ -24,7 +24,7 @@ Play online from the launcher or the game's own menus. The **[website](https://d
 
 > [!NOTE]
 > **This is a fork.** On Linux it can also compile the game's code while it runs, with Dragoon, rather than ahead of time as C:
-> [The game with Dragoon](docs/DRAGOON.md). That has only been tested with a made-up game so far. The rest is OpenSmash-Ultimate
+> [The game with Dragoon](docs/DRAGOON.md). The real game runs, but only automated tests have played it so far. The rest is OpenSmash-Ultimate
 > as it was.
 
 ## Install

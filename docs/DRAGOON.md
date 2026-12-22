@@ -8,8 +8,8 @@ written in Rust (MIT license, in a repository of its own). Everything else is th
 renderer, sound, input and online play.
 
 > [!IMPORTANT]
-> **The real game has never been run this way.** Everything below was tested with a made-up game of real ARM64 code
-> ([The test](#the-test)). Linux on x86-64 only, and experimental.
+> Linux on x86-64 only, and experimental. The real game runs, but only automated tests have played it so far
+> ([The real game](#the-real-game)).
 
 ## What is different
 
@@ -32,7 +32,7 @@ bash install-opensmash.sh --dragoon
 ```
 
 or, if the game is set up already, `python3 tools/build_game.py --dragoon`. Later builds, updates and plugin builds keep to
-the kind that was built last. `--no-dragoon` goes back to the recompiled game. Both make `build-linux/ssbu`; beside one with
+the kind that was built last. `--no-dragoon` goes back to the recompiled game, and writes the modules' images again, since the two kinds have them at different addresses. Both make `build-linux/ssbu`; beside one with
 Dragoon there is `build-linux/dragoon.txt`, which says which version of Dragoon is in it.
 
 The two steps by themselves:
@@ -71,6 +71,41 @@ Environment variables, all optional:
 - **Threads.** Each of the guest's is one of the host's. Its atomic instructions become the host's, and the order that ARM
   promises for memory accesses is kept.
 
+## The real game
+
+Version 13.0.5 with every fighter, drawn with Direct3D 11 through DXVK on Linux x86-64 (AVX2, integrated Radeon
+graphics). The shaders were prepared before ([`tools/shader_aot.py`](../tools/shader_aot.py)), and all runs were silent, without a
+network and without controllers.
+
+- **Fights:** all fighters but the Miis, on 24 stages, with items, level 9 CPUs and Final Smashes. Fighters, stages and moves
+  are those of [`tools/dev/pipeline_sweep.py`](../tools/dev/pipeline_sweep.py). Pyra and Mythra need `flame_first` and `light_first` in
+  `SSBU_DEBUG_MATCH`; with that script's `element` the fourth player had no name or picture.
+- **Frame times:** Mario against Link on Battlefield, at normal speed, four times. Of 1,798 frames each, 0, 1, 2 and 0 took over 25
+  ms, and the longest took 42 ms. One of the four was a first start.
+- **Compiling:** 21 to 24 million instructions, about 40 seconds of processor time on 12 threads with low priority. That makes 290 to 330
+  MB of machine code and 190 to 220 MB of tables.
+- **Always the same fight.** With `SSBU_FIXED_SEED` the fight's log (`SSBU_FIGHT_HASH`) was the same with and without compiling ahead,
+  with 200 MB for code, and with all code dropped every 3 seconds. That last one stutters, as it should.
+- **One stop:** Mega Man's Final Smash with King K. Rool's forced 300 frames later ended in the game's own `svcBreak`. With 900
+  frames between them, as that script has it, the same fight went on to its end.
+
+Beside the recompiled game, on the same computer with the same save, shaders and settings:
+
+- **The same fights.** Seven of them with a fixed seed, 26 fighters and seven stages, gave the same `SSBU_FIGHT_HASH` log, 49,600
+  lines. At normal speed player 1's scripted buttons came two or three frames later in the recompiled game. Without them the
+  logs were the same there too.
+- **Speed.** Mario against Link with `SSBU_SPEED=0`, the mean of 8 runs of each in turns, with the lowest and highest:
+
+| | Dragoon | Recompiled | Dragoon ÷ recompiled |
+| :--- | ---: | ---: | ---: |
+| Frames a second | 219 (212-225) | 253 (243-259) | 0.87 |
+| Processor time per frame | 14.3 ms (14.0-14.6) | 13.1 ms (12.8-13.6) | 1.09 |
+| Of that, the game's own threads | 7.5 ms (7.3-7.7) | 6.3 ms (6.1-6.6) | 1.18 |
+| Memory | 4.3 GB | 3.2 GB | 1.36 |
+| From the start to the fight | 12.8 s (12.1-13.4) | 9.4 s (9.1-10.0) | 1.35 |
+
+At normal speed both keep 60 frames a second. In 4 runs each, 2 frames of a fight took over 25 ms with Dragoon and 1 recompiled.
+
 ## Speed
 
 On Linux x86-64 (AVX2). The made-up game's programs in milliseconds, the mean of 10 runs of each build in
@@ -93,10 +128,7 @@ turns, with the lowest and highest. The recompiled one is a `--game-dll` build. 
 | Lua, first time | 47.91 (45.82-55.66) | 42.03 (40.23-43.68) | 1.14 |
 | Lua, best of three more | 46.31 (44.80-48.75) | 41.22 (39.83-42.89) | 1.12 |
 
-These say nothing about frame times in the real game.
-
-How long the real game would take to compile isn't known either. A library of about the same size, LLVM 23 for ARM64 with 17.5
-million instructions, takes Dragoon 2.4 to 2.5 seconds on 12 threads of this computer.
+These are small programs. The real game is under [The real game](#the-real-game).
 
 ## The test
 
@@ -123,7 +155,7 @@ To compare with the recompiled build, `tests/dragoon/made_up_game.py --recompile
 
 ## What was not verified
 
-- The real game, in any part: nobody has started it with this. So also its graphics, sound, saves, fights and speed.
+- How the real game sounds, and hours of play by hand. Of its modes only Smash was played, not the adventure or Classic Mode.
 - Real plugins and mods. The made-up game calls Skyline's functions, but no plugin of the community was loaded.
 - Online play and the rollback ring. The registers Dragoon keeps are in `Cpu`, but restoring an earlier moment wasn't tried.
 - The installer's steps before the build, which need the game. The build step itself was run with the made-up game.
