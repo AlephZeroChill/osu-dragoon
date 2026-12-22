@@ -67,7 +67,9 @@ TESTS = {"difftest.c": "the lifter's differential test: tools/dev/difftest.py bu
 LEFT_OUT = {
     "windows": TESTS,
     "linux": {**TESTS,
-              "debug_profile.c": "Windows' profiler: linux/profile.c is Linux's"},
+              "debug_profile.c": "Windows' profiler: linux/profile.c is Linux's",
+              "linux/dragoon.cpp": "only in a program with Dragoon (build_linux.py --dragoon)",
+              "linux/dragoon_modules.c": "only in a program with Dragoon (build_linux.py --dragoon)"},
     "macos": {**TESTS,
               "cpu_check.c": "the x86-64 processor check (CPUID): the Mac program is arm64",
               "debug_profile.c": "Windows' profiler: macos/profile.c is macOS's",

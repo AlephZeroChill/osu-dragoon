@@ -48,9 +48,17 @@ HLE(getRegionAddress) {
     c->x[0] = addr;
 }
 
+#ifdef SSBU_DRAGOON   /* (docs/DRAGOON.md: hooks and code writes work at once, so nothing is noted for a next build) */
+#include "dragoon_run.h"
+#define NO_BUILD 1
+#else
+#define NO_BUILD 0
+#endif
+
 /* Every hook target, "<module> <offset>" a line in <data dir>/../skyline/hooks.txt: the next build
  * makes the ones the game also calls directly reach their hooks too (tools/recomp.py hookable). */
 static void note_hook_target(u64 target) {
+    if (NO_BUILD) return;
     char where[96], line[128], path[1200];
     rt_describe(target, where, sizeof where);
     char *plus = strchr(where, '+');
@@ -67,6 +75,7 @@ static void note_hook_target(u64 target) {
 }
 
 static void note_inline_point(u64 at) {
+    if (NO_BUILD) return;
     char where[96], line[128], path[1200], have[128];
     rt_describe(at, where, sizeof where);
     char *plus = strchr(where, '+');
@@ -170,11 +179,14 @@ static void add_inline_hook(u64 at, u64 callback, InlineNative *native, u64 arg)
         LOG("inline hook table full (%u): the hook at %s is DROPPED", inline_n, rt_describe(at, a, sizeof a));
     }
     note_inline_point(at);
+#ifdef SSBU_DRAGOON
+    dragoon_inline(at);
+#endif
 }
 
 HLE(A64InlineHook) {
     char a[96], b[96], s[96];
-    u64 at = c->x[0], site = cave_site(at);
+    u64 at = c->x[0], site = NO_BUILD ? 0 : cave_site(at);   /* (without a build, the call really goes to the cave) */
     LOG("A64InlineHook at %s -> %s%s%s", rt_describe(at, a, sizeof a), rt_describe(c->x[1], b, sizeof b),
         site ? ": a code cave, so at the call that branches to it, " : "", site ? rt_describe(site, s, sizeof s) : "");
     add_inline_hook(site ? site : at, c->x[1], NULL, 0);
@@ -372,8 +384,11 @@ HLE(sky_memcpy) {
     char a[96];
     u64 to = c->x[0];
     LOG("sky_memcpy %#llx bytes to %s", (unsigned long long)c->x[2], rt_describe(to, a, sizeof a));
-    note_code_patch(to, c->x[1], c->x[2], c->x[30]);
+    if (!NO_BUILD) note_code_patch(to, c->x[1], c->x[2], c->x[30]);
     memcpy(G2H(to), G2H(c->x[1]), c->x[2]);
+#ifdef SSBU_DRAGOON
+    if (c->x[2]) dragoon_changed(to, c->x[2]);
+#endif
     c->x[0] = 0;
 }
 

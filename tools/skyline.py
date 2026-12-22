@@ -349,9 +349,17 @@ def default_jobs():
         return 2
 
 
+def dragoon():
+    """tools/dragoon.py: whether the game compiles its code while it runs, and then plugins too (docs/DRAGOON.md)."""
+    import dragoon
+    return dragoon
+
+
 def generate(p, name, log, own_exports=False, jobs=1):
     """The plugin's image and C, if missing or older than the plugin. own_exports: a standard plugin,
     whose exports stay its own (not the runtime's native versions of the same names)."""
+    if dragoon().built_with_it(p.tree):   # (no C: tools/dragoon.py writes what it needs of a plugin, link_commands)
+        return
     nro = os.path.join(p.nro, name + ".nro")
     img = os.path.join(p.modules, name + ".reloc.bin")
     out = os.path.join(p.build, name)
@@ -617,7 +625,10 @@ def write_list(tree, log=print):
 def built_in(tree, name):
     """Whether the game's program has the plugin compiled in (its nro_table names it), from C the
     current recompiler made (an older one's can carry bugs fixed since), and compiled since (Apply
-    makes a plugin's C again; only Build plugins compiles it into the program)."""
+    makes a plugin's C again; only Build plugins compiles it into the program). With Dragoon:
+    whether the plugin is among the modules the program loads."""
+    if dragoon().built_with_it(tree):
+        return dragoon().ready(tree, name)
     c = os.path.join(tree, "build", "nro", name, "g_module.c")
     if c_stale(c):
         return False
@@ -743,15 +754,16 @@ def stale_hooks(tree):
     or (Windows) has a function hook the compiler copied into a caller (copied_hooks). Any other
     function hook (A64HookFunction) is patched into that function when the game starts
     (runtime/hle_detour.c), so it is not a reason to rebuild the program. The answer is cached:
-    reading every generated file is what made the mods page wait."""
-    return _hooks_state(tree)["mods"]
+    reading every generated file is what made the mods page wait. With Dragoon there is no C, and
+    every hook and code patch works at once."""
+    return [] if dragoon().built_with_it(tree) else _hooks_state(tree)["mods"]
 
 
 def copied_hooks(tree):
     """The modules of stale_hooks that are there for a function hook the compiler copied into a
     caller in the same file. The patch at the function's start does not reach that copy, so the
     module's C is generated again with the function behind its dispatcher (recomp.py hookable)."""
-    return _hooks_state(tree)["copied"]
+    return [] if dragoon().built_with_it(tree) else _hooks_state(tree)["copied"]
 
 
 _ASK_ONLY = threading.local()
@@ -957,6 +969,8 @@ def link_commands(tree, jobs, platform=None):
         return [[sys.executable, os.path.join(HERE, "mac", "build_mac.py"), "--port", tree, "--jobs", str(jobs)]]
     if platform.startswith("linux"):
         out = os.path.join(tree, "build-linux")
+        if dragoon().built_with_it(tree):
+            return dragoon().commands(tree, jobs)
         import game_dll
         dll = ["--game-dll"] if os.path.exists(os.path.join(out, game_dll.SO)) else []   # (built that way before: kept)
         return [[sys.executable, os.path.join(HERE, "recomp.py"), "all", exefs, "--out", os.path.join(tree, "build"),

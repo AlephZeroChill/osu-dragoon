@@ -22,6 +22,11 @@ Play online from the launcher or the game's own menus. The **[website](https://d
 > [!IMPORTANT]
 > **This repository does not contain the game.** It holds no game files, keys, firmware or saves, and never will. You need your own copy of the game, dumped from your own Switch.
 
+> [!NOTE]
+> **This is a fork.** On Linux it can also compile the game's code while it runs, with Dragoon, rather than ahead of time as C:
+> [The game with Dragoon](docs/DRAGOON.md). That has only been tested with a made-up game so far. The rest is OpenSmash-Ultimate
+> as it was.
+
 ## Install
 
 1. Download **[OpenSmash.exe](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate/releases/latest/download/OpenSmash.exe)** from the latest [release](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate/releases) and run it. It does the rest.
@@ -58,6 +63,7 @@ You need your own copy of the game, version 13.0.5, dumped from your own Switch,
 | [DLC and unlocks](docs/DLC-AND-UNLOCKS.md) | use your DLC; the complete save (everything unlocked, no unlock notices). |
 | [The 13.0.5 update](docs/UPDATES.md) | see which copies of the game count as 13.0.5 and how the update is applied. |
 | [Linux](docs/LINUX.md) · [macOS](docs/MACOS.md) | install, build and run the experimental versions. The OpenSmash Launcher (`opensmash-launcher.sh`, `OpenSmash Launcher.command`) does setup, updates, Play, settings and mods in a window, with a game pad too (Steam Deck Game Mode). |
+| [The game with Dragoon](docs/DRAGOON.md) | skip the long build on Linux and compile the game's code while it runs (this fork). |
 | [How it works](docs/TECHNICAL.md) | understand the recompiler, the runtime and every tool. |
 
 UI language: the launcher and external menu offer English, Simplified Chinese, Japanese, Korean, Spanish, French and German, with a shared **Interface language** setting. See [UI languages and translation guide](docs/LOCALIZATION.md) for adding a language or translating new UI text.

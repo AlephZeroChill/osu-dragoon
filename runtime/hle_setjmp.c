@@ -8,8 +8,16 @@
  * value and longjmps the host to the recorded frame. Records are keyed by the guest buffer. */
 #include "host.h"
 
+#ifdef SSBU_DRAGOON
+#include "dragoon_run.h"
+_Noreturn void rt_eh_raise(u64 lp, u64 sp);
+#endif
+
 typedef struct Record {
     u64 guest;
+#ifdef SSBU_DRAGOON
+    u64 lr;
+#endif
     jmp_buf host;
     u64 x[11], sp;
     V128 v[8];
@@ -45,6 +53,35 @@ jmp_buf *rt_setjmp(Cpu *c) {
     return &r->host;
 }
 
+#ifdef SSBU_DRAGOON
+/* With Dragoon the guest's frames are only on the guest's stack, so its setjmp is a native function like any other, and
+ * a longjmp goes on at its return address. Host frames in between go as for a guest's C++ exception. */
+void rt_guest_setjmp(Cpu *c) {
+    Record *r = record(c->x[0], 1);
+    memcpy(r->x, &c->x[19], sizeof r->x);
+    r->sp = c->sp;
+    r->lr = c->x[30];
+    memcpy(r->v, &c->v[8], sizeof r->v);
+    c->x[0] = 0;
+}
+
+u64 rt_guest_longjmp(Cpu *c, u64 bottom) {
+    Record *r = record(c->x[0], 0);
+    if (!r) rt_fatal("longjmp to a buffer (%#llx) no setjmp filled", c->x[0]);
+    if (r->sp >= bottom) return 0;
+    u32 value = (u32)c->x[1];
+    memcpy(&c->x[19], r->x, sizeof r->x);
+    c->sp = r->sp;
+    memcpy(&c->v[8], r->v, sizeof r->v);
+    c->x[0] = value ? value : 1;
+    return r->lr;
+}
+
+static void guest_longjmp(Cpu *c) {
+    u64 lr = rt_guest_longjmp(c, ~0ull);
+    rt_eh_raise(lr, c->sp);
+}
+#else
 static void guest_longjmp(Cpu *c) {
     Record *r = record(c->x[0], 0);
     if (!r) rt_fatal("longjmp to a buffer (%#llx) no setjmp filled", c->x[0]);
@@ -56,6 +93,7 @@ static void guest_longjmp(Cpu *c) {
     c->x[0] = (u32)value;
     RT_LONGJMP(r->host, value);   /* (the host setjmp's own pair: recomp.h) */
 }
+#endif
 
 /* (rollback build, M2) Every record's contents for a savestate (the host jmp_buf names a frame of
  * a host stack the savestate puts back too). Records made since a save stay: a guest buffer is

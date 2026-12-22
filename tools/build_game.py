@@ -1223,14 +1223,18 @@ def game_library():
     return os.path.join(os.path.dirname(EXE), "ssbu_game.so" if LINUX else "ssbu_game.dll")
 
 
-def build_is_current(dll=False):
+def build_is_current(dll=False, with_dragoon=False):
     """build/ssbu.exe is newer than the runtime, the tools and the modules it is built from, and
     has SDL3.dll beside it if SDL3 is there to build with (on Linux: build-linux/ssbu, also newer
     than the Linux runtime and tools; on macOS: build-mac/OpenSmash.app's program, also newer
     than the platform layers it is made with and the macOS tools, with SDL3.framework in the app). Not
     on Windows and Linux when it was compiled for another instruction set than today's (tools/isa.py).
     dll (--game-dll): with game_library(), which is newer than all of that too; without it, with
-    none (the builds remove it when they link the game into the program)."""
+    none (the builds remove it when they link the game into the program). with_dragoon (--dragoon): a
+    program with Dragoon, newer than Dragoon's sources too; without it, one with the recompiled game."""
+    import dragoon
+    if dragoon.built_with_it(ROOT) != with_dragoon:
+        return False
     library = game_library()
     if not os.path.isfile(EXE) or os.path.isfile(library) != dll:
         return False
@@ -1254,6 +1258,11 @@ def build_is_current(dll=False):
             d = os.path.join(ROOT, "runtime", folder)
             inputs += [os.path.join(d, n) for n in os.listdir(d)] if os.path.isdir(d) else []
         inputs += [os.path.join(TOOLS, "mac", n) for n in os.listdir(os.path.join(TOOLS, "mac")) if n.endswith((".py", ".m"))]
+    if with_dragoon:
+        inputs += [os.path.join(d, n) for d, _dirs, names in os.walk(os.path.join(dragoon.folder(), "crates"))
+                   for n in names if n.endswith((".rs", ".toml", ".h"))]
+        if not all(dragoon.ready(ROOT, n) for n in nro_names()):
+            return False
     inputs += [os.path.join(EXEFS, n) for n in os.listdir(EXEFS)]
     nro = os.path.join(DUMP, "nro")
     inputs += [os.path.join(nro, n) for n in os.listdir(nro) if n.endswith(".nro")] if os.path.isdir(nro) else []
@@ -1570,9 +1579,43 @@ def prebuilt_runtime_first(dll, env=os.environ):
     return tag
 
 
+def nro_names():
+    """The modules in dump/nro that the game's build takes in."""
+    try:
+        with open(os.path.join(DUMP, "nro", "bases.txt"), encoding="utf-8") as f:
+            return [line.split()[0] for line in f if line.split()]
+    except OSError:
+        return []
+
+
+def check_dragoon():
+    """--dragoon: Dragoon's folder and Rust's Cargo, which builds it."""
+    import dragoon
+    where = dragoon.folder()
+    if not os.path.isfile(os.path.join(where, "crates", "dragoon-capi", "Cargo.toml")):
+        raise Failed(f"Dragoon isn't in {where}. Put its folder there, or name it in SSBU_DRAGOON_DIR (docs/DRAGOON.md).")
+    if not shutil.which("cargo"):
+        raise Failed("cargo not found: Dragoon is written in Rust and built with it (https://rustup.rs, or your "
+                     "distribution's packages).")
+    import isa
+    if isa.target(os.path.dirname(EXE))[0] != "avx2":
+        raise Failed("Dragoon needs a processor with AVX2. Build the recompiled game (--no-dragoon).")
+    log(f"  Dragoon {dragoon.commit(where)}")
+
+
+def with_dragoon(a):
+    """Whether to build the game with Dragoon: as asked, else as it was built last."""
+    import dragoon
+    asked = getattr(a, "dragoon", None)
+    return LINUX and (dragoon.built_with_it(ROOT) if asked is None else asked)
+
+
 def build(a):
     log("[1/9] Check the tools")
     compiler = check_tools()   # (a CompilerDownload when there is no compiler yet: it downloads during steps 3-8)
+    jit = with_dragoon(a)
+    if jit:
+        check_dragoon()
 
     log("\n[2/9] Install the Python packages")
     install_packages()
@@ -1734,7 +1777,7 @@ def build(a):
         online_files(log)   # (issue #389: a prepare-only run, an update's, left them out)
         return
     dll = getattr(a, "game_dll", False)
-    if build_is_current(dll):
+    if build_is_current(dll, jit):
         log(f"  {exe} is newer than everything it is built from: nothing to do (delete it to build again)")
     else:
         if in_use(EXE):
@@ -1753,7 +1796,7 @@ def build(a):
             log(f"  {jobs} jobs at a time, for {gb:.0f} GB of RAM" + (f" and {os.cpu_count()} processor threads" if jobs != gen_jobs else "")
                 if gb else f"  {jobs} jobs at a time (the RAM size is unknown)")
         if LINUX:
-            build_linux_program(jobs, dll, gen_jobs)
+            build_linux_program(jobs, dll, gen_jobs, jit)
         elif MACOS:
             build_mac_program(jobs, dll)
         else:
@@ -1803,17 +1846,23 @@ def online_files(log):
     of.ensure(os.path.dirname(EXE), log=log)
 
 
-def build_linux_program(jobs, dll=False, gen_jobs=None):
+def build_linux_program(jobs, dll=False, gen_jobs=None, jit=False):
     """build-linux/ssbu: the game's C generated into build/ (gen_jobs processes, else jobs), then compiled and linked
-    for Linux (dll: --game-dll)."""
+    for Linux (dll: --game-dll). jit (--dragoon): no C; the game's modules as Dragoon takes them, and the runtime."""
     retry = (f"If the PC ran out of memory, build with fewer jobs at a time: bash install-opensmash.sh --jobs "
              f"{max(1, jobs // 2)}")
-    log("  the first build takes one to a few hours, later ones minutes unless the compiler, its flags or "
-        "runtime/recomp.h changed; if it stops, run this again to carry on")
-    log("  the game's code, as C:")
-    run([sys.executable, os.path.join("tools", "recomp.py"), "all", os.path.join("dump", "exefs"), "--out", "build",
-         "--jobs", str(gen_jobs or jobs), "--generate-only"],
-        "The game's code could not be turned into C (see above). " + retry)
+    if jit:
+        import dragoon
+        modules, program = dragoon.commands(ROOT, jobs)
+        log("  the game's modules, for Dragoon:")
+        run(modules, "The game's code could not be read (see above).")
+    else:
+        log("  the first build takes one to a few hours, later ones minutes unless the compiler, its flags or "
+            "runtime/recomp.h changed; if it stops, run this again to carry on")
+        log("  the game's code, as C:")
+        run([sys.executable, os.path.join("tools", "recomp.py"), "all", os.path.join("dump", "exefs"), "--out", "build",
+             "--jobs", str(gen_jobs or jobs), "--generate-only"],
+            "The game's code could not be turned into C (see above). " + retry)
     tc = linux_toolchain()
     import isa
     vkd3d = os.path.join(tc.VKD3D_BUILD, "linux")
@@ -1823,6 +1872,10 @@ def build_linux_program(jobs, dll=False, gen_jobs=None):
         log(f"  the shader compiler (vkd3d-shader), once (for {tc.ISA}):")
         run([sys.executable, os.path.join("tools", "linux", "build_vkd3d.py"), "linux"],
             "vkd3d-shader could not be built (see above).")
+    if jit:
+        log("  the program:")
+        run(program, "The build failed (see above). " + retry)
+        return
     log("  compiling it for Linux:")
     run([sys.executable, os.path.join("tools", "linux", "build_linux.py"), "--port", ROOT, "--out", "build-linux",
          "--jobs", str(jobs), *(["--game-dll"] if dll else [])],
@@ -1871,6 +1924,10 @@ def main():
     ap.add_argument("--game-dll", action="store_true",
                     help="link the game's modules into a library of their own beside the program, which the program "
                          "loads at start, rather than into the program (tools/game_dll.py)")
+    if LINUX:
+        ap.add_argument("--dragoon", action=argparse.BooleanOptionalAction, default=None,
+                        help="compile the game's code while it runs, with Dragoon, rather than ahead of time as C: no long "
+                             "build (docs/DRAGOON.md; default: as it was built last)")
     ap.add_argument("--std-plugins", action="store_true",
                     help="fetch and list the standard Skyline plugins before the build, so the game's C is written once "
                          "(the installer's way; SSBU_PLUGINS_FIRST=0 turns it off)")
@@ -1893,6 +1950,8 @@ def main():
             check_tools(fetch=False)
             log("\nThe tools are ready.")
         else:
+            if getattr(a, "dragoon", None) and a.game_dll:
+                raise Failed("--dragoon has no recompiled game, so there is nothing for --game-dll")
             build(a)
     except Failed as e:
         log(f"\nERROR: {e}")

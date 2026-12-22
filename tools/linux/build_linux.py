@@ -3,6 +3,7 @@
 tools/linux/toolchain.py).
 
 Usage: build_linux.py [--port <dir>] [--out <dir>] [--jobs N] [--runtime-only] [--link-only] [--replace] [--game-dll]
+       build_linux.py --dragoon [--out <dir>] [--jobs N]
 
 The recompiled game is the C the Windows build already generated (tools/recomp.py writes it into
 <port>/build/{main,subsdk0,sdk,nro/*}); this compiles each file again for Linux, next to nothing
@@ -14,7 +15,8 @@ compiled as C++ (see recomp.h). The runtime is runtime/*.c with the Linux platfo
 libvpx as the system has them). Built on Linux, the DXVK libraries go into <out>/lib, so the
 program runs from its own folder. With --game-dll the game's modules are linked into a library of
 their own instead, <out>/ssbu_game.so, which the program loads at start (tools/game_dll.py): the
-program is then the runtime alone.
+program is then the runtime alone. With --dragoon there is no recompiled game at all: the program is the
+runtime with Dragoon, which compiles the game's code while it runs (docs/DRAGOON.md, tools/dragoon.py).
 Incremental: a file is compiled again when its source, the runtime headers it is built with, its
 compile command or the compiler changed (tools/objcache.py: <out>/rt/ and each module's folder keep
 an objcache.json); --link-only links only when nothing is to be compiled, so that <out>/isa.txt, which
@@ -39,6 +41,7 @@ from toolchain import (CFLAGS, CLANG, DXVK_INCLUDE, DXVK_LIBS, HOST_LINUX, ISA, 
                        read_port_stamp, run, same_path, wrapped, write_port_stamp)
 
 sys.path.insert(0, os.path.join(REPO, "tools"))
+import dragoon  # noqa: E402
 import game_dll  # noqa: E402
 import isa  # noqa: E402
 import ladder  # noqa: E402
@@ -75,11 +78,20 @@ RUNTIME_DEFINES = ["-D_GNU_SOURCE", "-D_REENTRANT", "-DSSBU_HAVE_OPUS", "-DSSBU_
 # game can measure: each switch's jump table is offsets added to its address, not addresses, and the
 # loader relocates the modules' tables of functions when it loads the library.
 GAME_DLL = "--game-dll" in sys.argv
+# --dragoon (docs/DRAGOON.md): no recompiled game at all. The program is the runtime with Dragoon, a library of its own
+# repository (DRAGOON_DIR), and the game's modules are data that tools/dragoon.py writes.
+DRAGOON = "--dragoon" in sys.argv
+DRAGOON_DIR = dragoon.folder()
+DRAGOON_FILES = {"dragoon.cpp", "dragoon_modules.c"}   # (of runtime/linux: only in such a program)
+DRAGOON_NOTE = os.path.join(OUT, dragoon.NOTE)
 GAME_DLL_FLAGS = ["-fPIC", "-fvisibility=hidden"]
 LIBRARY = os.path.join(OUT, game_dll.SO)
 LIBRARY_OBJ = os.path.join(OUT, "game")
 if GAME_DLL:
     RUNTIME_DEFINES = RUNTIME_DEFINES + ["-D" + game_dll.DEFINE]
+if DRAGOON:
+    RUNTIME_DEFINES = RUNTIME_DEFINES + ["-DSSBU_DRAGOON"]
+    RUNTIME_INCLUDES = RUNTIME_INCLUDES + ["-I", os.path.join(DRAGOON_DIR, "crates", "dragoon-capi", "include")]
 # Each job's estimated compile in seconds, by its source, for the progress bar (tools/progress.py).
 # A game file's grows with its size and with the square of its biggest function, as on Windows
 # (progress.clang_cost, measured with this build), or is what it took last time (compile_times.json:
@@ -268,7 +280,7 @@ def runtime_sources():
     sources = [os.path.join(RUNTIME, n) for n in sorted(os.listdir(RUNTIME))
                if re.fullmatch(r"(host|kernel|gpu\w*|hle\w*|ipc\w*|net\w*|debug_watchdog|debug_perf_session)\.c", n)]
     sources += [os.path.join(RUNTIME, "linux", n) for n in sorted(os.listdir(os.path.join(RUNTIME, "linux")))
-                if n.endswith((".c", ".cpp"))]
+                if n.endswith((".c", ".cpp")) and (DRAGOON or n not in DRAGOON_FILES)]
     # ssbu-recomp's block-texture decoder (gpu_d3d11.c's tex_decode_rgba8), as tools/recomp.py links it
     decode = os.path.join(os.path.dirname(RUNTIME), "ssbu-recomp", "runtime", "tex_decode.c")
     if os.path.isfile(decode):
@@ -301,9 +313,20 @@ def runtime_jobs():
                      + f"    {{0, 0}}\n}};\nconst u32 hle_count = {len(names)};\n")
     want((table, os.path.join(rt_out, "hle_table.o"), "-O1", RUNTIME_INCLUDES + RUNTIME_DEFINES))
     # (the program is linked from every object in rt/: the other kind of build's go)
-    for name in ("wrap_missing.o", "nro_table.o") if GAME_DLL else ("game_funcs.o",):
+    for name in ("wrap_missing.o", "nro_table.o") if GAME_DLL or DRAGOON else ("game_funcs.o",):
         if os.path.exists(os.path.join(rt_out, name)):
             os.remove(os.path.join(rt_out, name))
+    if DRAGOON:   # (which native functions there are, as a --game-dll program has them, and the number that stands for that)
+        for name, text in ((game_dll.FUNCS, game_dll.funcs_text(RUNTIME)),
+                           ("dragoon_runtime.c", '#include "recomp.h"\n\nconst u64 rt_dragoon_runtime = '
+                                                 f"{dragoon.runtime_id(RUNTIME):#x}ull;\n")):
+            src = os.path.join(GEN, name)
+            write_if_changed(src, text)
+            want((src, os.path.join(rt_out, name[:-2] + ".o"), "-O1", RUNTIME_INCLUDES + RUNTIME_DEFINES))
+        record.save()
+        if objcache.summary(why):
+            print(f"runtime: {objcache.summary(why)}")
+        return jobs
     if GAME_DLL:   # (the originals of the wrapped functions and the NROs' list are the library's: library_jobs)
         funcs = os.path.join(GEN, game_dll.FUNCS)
         write_if_changed(funcs, game_dll.funcs_text(RUNTIME))
@@ -446,16 +469,20 @@ def link():
     rt_out = os.path.join(OUT, "rt")
     objs += sorted(os.path.join(rt_out, n) for n in os.listdir(rt_out) if n.endswith(".o"))
     library = sorted(os.path.join(LIBRARY_OBJ, n) for n in os.listdir(LIBRARY_OBJ) if n.endswith(".o")) if GAME_DLL else None
-    for _name, _src, out_dir in modules():
+    for _name, _src, out_dir in [] if DRAGOON else modules():
         (objs if library is None else library).extend(sorted(os.path.join(out_dir, n) for n in os.listdir(out_dir) if n.endswith(".o")))
-    if os.path.exists(LIBRARY):   # (a --game-dll build's: made again below, or not wanted)
-        os.remove(LIBRARY)
+    for made in (LIBRARY, DRAGOON_NOTE):   # (a --game-dll or --dragoon build's: made again below, or not wanted)
+        if os.path.exists(made):
+            os.remove(made)
     exe = os.path.join(OUT, "ssbu")
     rsp = exe + ".rsp"
+    extra = [dragoon_library()] if DRAGOON else []
+    if None in extra:
+        return False
     with open(rsp, "w") as f:
         f.write("\n".join('"%s"' % o.replace("\\", "/") for o in objs))
     t0 = time.time()
-    code, out = run([CLANG, *TARGET, "-fuse-ld=lld", "-no-pie", "@" + rsp, "-o", exe,
+    code, out = run([CLANG, *TARGET, "-fuse-ld=lld", "-no-pie", "@" + rsp, *extra, "-o", exe,
                      os.path.join(VKD3D_BUILD, "linux", "libvkd3d-shader.a"), codec_lib("opus"), codec_lib("vpx"),
                      "-L" + DXVK_LIBS, "-l:libdxvk_d3d11.so.0", "-l:libdxvk_dxgi.so.0", "-l:libSDL2-2.0.so.0",
                      "-lstdc++", "-lm", "-lpthread", "-ldl", "-lrt",
@@ -478,8 +505,21 @@ def link():
     if HOST_LINUX:   # (the commit it is built from, for its log and reports, as tools/recomp.py's link does)
         import build_commit
         build_commit.record(exe)
+    if DRAGOON:
+        with open(DRAGOON_NOTE, "w", newline="\n") as f:
+            f.write(f"Dragoon {dragoon.commit(DRAGOON_DIR)}\n")
     print(f"linked {len(objs)} objects into {exe} ({os.path.getsize(exe) / 1048576:,.0f} MB) in {time.time() - t0:,.0f}s")
     return library is None or link_library(library)
+
+
+def dragoon_library():
+    """--dragoon: Dragoon's library, built by Cargo if need be (its tests and other parts are not), or None."""
+    target = os.path.join(OUT, "dragoon")
+    r = subprocess.run(["cargo", "build", "--quiet", "--release", "--package", "dragoon-capi", "--target-dir", target], cwd=DRAGOON_DIR)
+    if r.returncode:
+        print(f"Dragoon did not build in {DRAGOON_DIR} (SSBU_DRAGOON_DIR names another place)")
+        return None
+    return os.path.join(target, "release", "libdragoon_capi.a")
 
 
 def link_library(objs):
@@ -552,17 +592,21 @@ def main():
                          "run tools/linux/build_vkd3d.py linux")
     print(f"instruction set: {ISA} ({ISA_WHY})")
     dxvk_libs()
-    if not modules():
+    if DRAGOON and GAME_DLL:
+        raise SystemExit("--dragoon has no recompiled game, so there is nothing for --game-dll")
+    if DRAGOON and not os.path.isdir(DRAGOON_DIR):
+        raise SystemExit(f"no Dragoon in {DRAGOON_DIR} (SSBU_DRAGOON_DIR names another place)")
+    if not DRAGOON and not modules():
         raise SystemExit(f"no recompiled game in {os.path.join(PORT, 'build')} (tools/recomp.py all)")
     print(f"game tree: {PORT}")
-    if "--runtime-only" not in sys.argv:
+    if "--runtime-only" not in sys.argv and not DRAGOON:
         use_tree()
     if "--link-only" in sys.argv:
         return link_only()
     if not overlay_font():
         return False
     runtime_only = "--runtime-only" in sys.argv
-    rt, game = in_order(runtime_jobs()), [] if runtime_only else in_order(game_jobs())
+    rt, game = in_order(runtime_jobs()), [] if runtime_only or DRAGOON else in_order(game_jobs())
     shown = progress.Build(JOBS, link=None if runtime_only else LINK)
     shown.module("runtime", 0, [(job[0], estimate(job)) for job in rt])
     shown.module("game", 0, [(job[0], estimate(job)) for job in game])

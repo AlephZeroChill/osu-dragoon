@@ -6,7 +6,11 @@
 
 /* ---- guest address space ---------------------------------------------------------
  * Everything the guest can see lives below 2^39, as on the console. */
+#ifdef SSBU_DRAGOON
+#define NATIVE_BASE  0x71FF000000ull   /* (in the 4 GiB that Dragoon has code for, behind all modules: tools/dragoon.py) */
+#else
 #define NATIVE_BASE  0x7300000000ull   /* guest addresses standing for native functions */
+#endif
 #define HEAP_BASE    0x7400000000ull   /* svcSetHeapSize */
 #define HEAP_LIMIT   0x200000000ull
 #define ALIAS_BASE   0x6000000000ull   /* 64 GiB, as on the console: the game reserves 62 GiB of it */
@@ -63,7 +67,7 @@ extern char rt_romfs_warning[320];                     /* (hle_fs.c) unconfirmed
 /* The game's three boot modules. The game's C defines them const; a --game-dll build
  * (SSBU_GAME_DLL) has them in a library of its own, and host.c holds copies of its tables,
  * filled in at load. */
-#ifdef SSBU_GAME_DLL
+#if defined(SSBU_GAME_DLL) || defined(SSBU_DRAGOON)
 extern RtModule rt_module_main, rt_module_subsdk0, rt_module_sdk;
 #else
 extern const RtModule rt_module_main, rt_module_subsdk0, rt_module_sdk;

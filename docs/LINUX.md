@@ -582,6 +582,8 @@ back.
 
 ## Building it
 
+Without the long build, but experimental: [the game with Dragoon](DRAGOON.md) (`install-opensmash.sh --dragoon`).
+
 On Linux, `install-opensmash.sh` builds it ([Installing on Linux](#installing-on-linux)). By hand:
 `tools/build_game.py` prepares the game tree and then, on Linux, generates the game's C
 (`tools/recomp.py all --generate-only`) and runs `build_vkd3d.py` and `build_linux.py` below with

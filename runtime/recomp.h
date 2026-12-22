@@ -55,6 +55,16 @@ typedef struct Cpu {
     u64 tpidr;     /* TPIDR_EL0: free for the guest's use */
     u64 tpidrro;   /* TPIDRRO_EL0: address of the thread's thread-local region */
     void *thread;  /* the native kernel's object for the thread running on this context */
+#ifdef SSBU_DRAGOON
+    /* What Dragoon and runtime/linux/dragoon.cpp keep besides. All zero is a new context. */
+    u8 flags[4];   /* N, Z, C, V */
+    u8 stop;
+    u64 pc, next, cycles, deadline;
+    u64 exclusive, value[2];   /* the last exclusive load's address, and what was there */
+    u64 *table;
+    u64 back, bottom;   /* the innermost run's return address, and the stack pointer it returns with */
+    u32 depth;     /* how many runs there are, one inside a native function of another */
+#endif
 } Cpu;
 
 typedef void GuestFn(Cpu *);

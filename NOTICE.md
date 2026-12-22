@@ -32,6 +32,12 @@ The VP9 decoder of the WebM Project's libvpx, release v1.15.2, is included as so
 
 libopus 1.5.2 (Xiph.Org Foundation and contributors) is included as source in [`third_party/opus/`](third_party/opus/) and compiled into the game when it is built (the game's music is Opus), under its [BSD license](third_party/opus/COPYING). [`third_party/README.md`](third_party/README.md) says which files. One line is changed: in `silk/x86/NSQ_del_dec_avx2.c`, a test for Microsoft's compiler now leaves clang out, so older clang-cl versions can build the file ([Local changes](third_party/README.md#local-changes)).
 
+### Dragoon
+
+With `--dragoon` ([docs/DRAGOON.md](docs/DRAGOON.md)), the Linux program is linked with Dragoon, copyright 2026 AlephZeroChill, under the MIT license. It is an external dependency: none of its source is in this repository. Dragoon uses regalloc2 (Apache-2.0 WITH LLVM-exception), and through it allocator-api2, bumpalo, hashbrown, libc, log, rustc-hash and smallvec (each MIT or Apache-2.0).
+
+Its test ([`tests/dragoon/`](tests/dragoon/)) builds a made-up game with parts that whoever runs it downloads: LLVM's libc++, libc++abi, libunwind and compiler-rt (Apache-2.0 WITH LLVM-exception), musl (MIT) and Lua 5.3 (MIT). None of them is in this repository.
+
 ### Vulkan headers
 
 The Khronos Group's Vulkan headers, Vulkan-Headers v1.4.365, are included in [`third_party/vulkan-headers/`](third_party/vulkan-headers/) for the Vulkan back end in development ([`runtime/gpu_vulkan.c`](runtime/gpu_vulkan.c)): headers only, no library is linked, and the program loads the system's Vulkan loader at run time. They are unmodified; [`third_party/README.md`](third_party/README.md) says which files and from which commit. Their license is Apache-2.0 OR MIT, with the texts kept there: [LICENSE.md](third_party/vulkan-headers/LICENSE.md), [Apache-2.0](third_party/vulkan-headers/LICENSES/Apache-2.0.txt), [MIT](third_party/vulkan-headers/LICENSES/MIT.txt).

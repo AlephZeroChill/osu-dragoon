@@ -43,6 +43,17 @@ static u32 game_nro_count;
 #define rt_nro_modules game_nros
 #define rt_nro_count game_nro_count
 #endif
+#ifdef SSBU_DRAGOON
+/* There is no recompiled game: the modules' tables are files beside their images, and Dragoon runs their code
+ * (runtime/dragoon_run.h). A module's function table and its dispatch table hold only what replaces the game's own code. */
+#include "dragoon_run.h"
+#include "game_dll.h"
+RtModule rt_module_main, rt_module_subsdk0, rt_module_sdk;
+static const RtModule *game_nros[1024];
+static u32 game_nro_count;
+#define rt_nro_modules game_nros
+#define rt_nro_count game_nro_count
+#endif
 /* Told the faulting host module's file name (no folder) when the process crashes, before the report: gpu_vk.c's warm start
  * notes a crash inside the graphics driver's shader compiler (#430). Called from the report's thread; NULL: nobody. */
 void (*rt_crash_module_hook)(const char *module);
@@ -64,7 +75,7 @@ static u16 slot_module[SLOT_COUNT];
  * dispatch slots hold CLONE_FLAG | (index + 1); they are not loaded modules (nn::ro's lists, symbols). */
 #define CLONE_FLAG 0x8000u
 #define MAX_CLONES 32
-static struct Clone { char name[64]; u64 base, image_size, text_size; GuestFn **code, **odd; } clones[MAX_CLONES];
+static struct Clone { char name[64]; u64 base, image_size, text_size, donor; GuestFn **code, **odd; } clones[MAX_CLONES];
 static u32 clone_count;
 static struct Native { GuestFn *fn; const char *name; } natives[8192];
 static u32 native_count;
@@ -122,6 +133,10 @@ const char *rt_code_offset(u64 addr, u64 *off) {
 
 /* Guest function containing a host code address, or 0 for runtime code. */
 static u64 guest_of(u64 pc) {
+#ifdef SSBU_DRAGOON
+    u64 compiled = dragoon_guest_of(pc);
+    if (compiled) return compiled;
+#endif
     u32 lo = 0, hi = by_host_count;
     while (lo < hi) {
         u32 mid = (lo + hi) / 2;
@@ -309,6 +324,11 @@ static void print_frames(void **frames, int n, int from_pc) {
         out("  %s\n", rt_describe(guest, name, sizeof name));
         shown++;
     }
+#ifdef SSBU_DRAGOON   /* (the guest's frames are on its own stack) */
+    u64 pcs[28];
+    int count = dragoon_frames(pcs, 28);
+    for (int i = 0; i < count; i++) out("  %s\n", rt_describe(pcs[i], name, sizeof name));
+#endif
 }
 
 #include "crash_blame.h"   /* (plugin_module: SSBU_CRASH_BLAME, below) */
@@ -1462,11 +1482,18 @@ void rt_backtrace_thread(HANDLE thread, int max_frames) {
 static void *bt_frames[96];
 static volatile int bt_count;
 static sem_t bt_done;
+#ifdef SSBU_DRAGOON
+static u64 bt_guest[28];
+static volatile int bt_guest_count;
+#endif
 
 static void on_backtrace_signal(int sig, siginfo_t *si, void *uc) {
     (void)sig; (void)si; (void)uc;
     int saved = errno;
     bt_count = backtrace(bt_frames, 96);
+#ifdef SSBU_DRAGOON
+    bt_guest_count = dragoon_frames(bt_guest, 28);
+#endif
     sem_post(&bt_done);
     errno = saved;
 }
@@ -1492,6 +1519,9 @@ void rt_backtrace_thread(HANDLE thread, int max_frames) {
             fprintf(stderr, "      %s\n", rt_describe(guest, name, sizeof name));
             shown++;
         }
+#ifdef SSBU_DRAGOON
+        for (int i = 0; i < bt_guest_count && i < max_frames; i++) fprintf(stderr, "      %s\n", rt_describe(bt_guest[i], name, sizeof name));
+#endif
     }
     pthread_mutex_unlock(&lock);
 }
@@ -1636,6 +1666,9 @@ void rt_wrap_missing(Cpu *c) { rt_trap(c, 0, "wrapped guest function missing fro
 static struct { volatile u64 key; GuestFn *volatile fn; } lookup_cache[LOOKUP_CACHE];
 #define LOOKUP_MIX(fn) ((u64)(fn) * 0x9E3779B97F4A7C15ull)
 
+#ifdef SSBU_DRAGOON
+int rt_is_function(u64 addr);
+#endif
 u64 rt_moved_in_13_0_5(u64 at);   /* (hle_skyline.c) a 13.0.4 main address that moved in 13.0.5 */
 GuestFn *rt_lookup(u64 addr) {
     char name[96];
@@ -1647,6 +1680,9 @@ GuestFn *rt_lookup(u64 addr) {
     if (slot_m & CLONE_FLAG) {
         const struct Clone *k = &clones[(slot_m & ~CLONE_FLAG) - 1u];
         u64 off = addr - k->base;
+#ifdef SSBU_DRAGOON
+        if (off < k->text_size && !(off & 3) && !k->code[off >> 2]) return rt_lookup(k->donor + off);
+#endif
         /* (an odd offset is a function that exists only in a fighter library's source: build_fighter.py) */
         GuestFn *fn = off >= k->text_size ? NULL : off & 3 ? ((off & 3) == 1 ? k->odd[off >> 2] : NULL) : k->code[off >> 2];
         if (fn) {
@@ -1663,13 +1699,20 @@ GuestFn *rt_lookup(u64 addr) {
             GuestFn *fn = off & 3 ? NULL : code[m][off >> 2];
             /* A moveset built for 13.0.4 calls a main address that moved in 13.0.5. The cache key
              * stays the address it asked for. */
+#ifdef SSBU_DRAGOON
+            if (!fn && !rt_is_function(addr) && !strcmp(modules[m]->name, "main")) {
+#else
             if (!fn && !strcmp(modules[m]->name, "main")) {
+#endif
                 u64 slid = rt_moved_in_13_0_5(addr);
                 if (slid != addr) {
                     off = slid - modules[m]->base;
                     fn = (off & 3) || off >= modules[m]->text_size ? NULL : code[m][off >> 2];
                 }
             }
+#ifdef SSBU_DRAGOON   /* (the game's own code: any instruction will do) */
+            if (!fn && !(off & 3)) fn = dragoon_enter(modules[m]->base + off);
+#endif
             if (fn) {
                 lookup_cache[h].fn = fn;
                 lookup_cache[h].key = addr ^ LOOKUP_MIX(fn);
@@ -1687,6 +1730,20 @@ GuestFn *rt_lookup(u64 addr) {
 }
 
 static void unresolved(Cpu *c);
+
+#ifdef SSBU_DRAGOON
+GuestFn *rt_native_at(u64 addr) {
+    u64 slot = (addr - SLOT_BASE) >> SLOT_SHIFT, off = addr - NATIVE_BASE;
+    u16 slot_m = slot < SLOT_COUNT ? __atomic_load_n(&slot_module[slot], __ATOMIC_ACQUIRE) : 0;
+    if (slot_m && !(slot_m & CLONE_FLAG)) {
+        const RtModule *mod = modules[slot_m - 1u];
+        return addr - mod->base < mod->text_size && !(addr & 3) ? __atomic_load_n(&code[slot_m - 1u][(addr - mod->base) >> 2], __ATOMIC_ACQUIRE) : NULL;
+    }
+    if (off >= (u64)__atomic_load_n(&native_count, __ATOMIC_ACQUIRE) * 16 || (off & 15)) return NULL;
+    last_native = (u32)(off >> 4);
+    return natives[off >> 4].fn;
+}
+#endif
 
 GuestFn *rt_lookup_cached(u64 addr, RtCache *cache) {
     GuestFn *fn = rt_lookup(addr);
@@ -1741,6 +1798,9 @@ u64 rt_native(GuestFn *fn, const char *name) {
     natives[i] = (struct Native){fn, name};
     __atomic_store_n(&native_count, i + 1, __ATOMIC_RELEASE);
     ReleaseSRWLockExclusive(&lock);
+#ifdef SSBU_DRAGOON
+    dragoon_watch(NATIVE_BASE + 16ull * i, fn);
+#endif
     return NATIVE_BASE + 16ull * i;
 }
 
@@ -1870,12 +1930,22 @@ static void map_module(u32 m, const char *dir) {
     }
     for (u32 i = 0; i < mod->func_count; i++) {
         code[m][(mod->funcs[i].addr - mod->base) >> 2] = mod->funcs[i].fn;
+#ifndef SSBU_DRAGOON   /* (what replaces the game's functions is the runtime's code) */
         by_host[by_host_count++] = (struct HostFn){(u64)mod->funcs[i].fn, mod->funcs[i].addr};
+#endif
     }
+#ifdef SSBU_DRAGOON
+    dragoon_code(mod->base, mod->text_size);
+    dragoon_patches(mod);
+    for (u32 i = 0; i < mod->func_count; i++) dragoon_watch(mod->funcs[i].addr, mod->funcs[i].fn);
+#endif
     /* reachable last, its table filled: rt_lookup finds a module through its slots without the
      * loader's lock, on any thread (release, for a weakly ordered processor) */
     for (u64 a = mod->base; a < mod->base + size; a += 1ull << SLOT_SHIFT)
         __atomic_store_n(&slot_module[(a - SLOT_BASE) >> SLOT_SHIFT], (u16)(m + 1), __ATOMIC_RELEASE);
+#ifdef SSBU_DRAGOON
+    dragoon_ahead(mod);
+#endif
 }
 
 /* Publish module m's exports. The first module to define a name wins, except over a name
@@ -2145,7 +2215,7 @@ u64 rt_module_clone(const char *donor, const char *name, GuestFn ***code_out, Gu
     VirtualAlloc(G2H(base), size, MEM_RESERVE, PAGE_NOACCESS);
     struct Clone *k = &clones[clone_count];
     snprintf(k->name, sizeof k->name, "%s", name);
-    k->base = base; k->image_size = d->image_size; k->text_size = d->text_size;
+    k->base = base; k->image_size = d->image_size; k->text_size = d->text_size; k->donor = d->base;
     u64 words = (d->text_size + 3) / 4;
     k->code = calloc(words, sizeof *k->code);
     k->odd = calloc(words, sizeof *k->odd);
@@ -2184,6 +2254,16 @@ int rt_is_function(u64 addr) {
     u16 slot_m = slot < SLOT_COUNT ? slot_module[slot] : 0;
     if (slot_m & CLONE_FLAG) return 0;
     u64 off = slot_m ? addr - modules[slot_m - 1]->base : ~0ull;
+#ifdef SSBU_DRAGOON
+    if (!slot_m || off >= modules[slot_m - 1]->text_size) return 0;
+    const RtModule *mod = modules[slot_m - 1];
+    u32 lo = 0, hi = mod->entry_count;
+    while (lo < hi) {
+        u32 mid = (lo + hi) / 2;
+        if (mod->entries[mid] < off) lo = mid + 1; else hi = mid;
+    }
+    return lo < mod->entry_count && mod->entries[lo] == off;
+#endif
     return slot_m && off < modules[slot_m - 1]->text_size && !(off & 3) && code[slot_m - 1][off >> 2] != NULL;
 }
 
@@ -2202,14 +2282,21 @@ u64 rt_hook_function(u64 target, u64 replace) {
     if (slot_m & CLONE_FLAG) slot_m = 0;   /* (a script module without an NRO: not hooked this way) */
     u64 off = slot_m ? target - modules[slot_m - 1]->base : ~0ull;
     GuestFn **at = slot_m && off < modules[slot_m - 1]->text_size && !(off & 3) ? &code[slot_m - 1][off >> 2] : NULL;
+#ifdef SSBU_DRAGOON   /* (every call goes through the engine, which looks here once it is told) */
+    if (!at || (!*at && !rt_is_function(target))) { ReleaseSRWLockExclusive(&lock); return 0; }
+    GuestFn *original_fn = *at ? *at : dragoon_original(target), **hook_slot = NULL;
+#else
     if (!at || !*at) { ReleaseSRWLockExclusive(&lock); return 0; }
     GuestFn *original_fn = *at;
     GuestFn **hook_slot = rt_hook_slot(target);
+#endif
     if (hook_slot) {
         GuestFn *next = NULL;
         rt_hook_install(hook_slot, with, &next);
         if (next) original_fn = next;
-    } else {
+    }
+#ifndef SSBU_DRAGOON
+    else {
         /* Identical functions share one copy (the linker's folding). Patching that copy would
          * send every one of them into this hook. A shared copy is left alone: calls that already
          * go through the dispatch table still reach the hook, and a folded function's other
@@ -2228,8 +2315,12 @@ u64 rt_hook_function(u64 target, u64 replace) {
             if (tramp) original_fn = tramp;
         }
     }
+#endif
     u64 original = rt_native(original_fn, "original of a hooked function");
     if (!rt_hook_route(target, replace, at, hook_slot, with)) rt_fatal("out of memory recording a Skyline hook");
+#ifdef SSBU_DRAGOON
+    dragoon_watch(target, with);
+#endif
     memset((void *)lookup_cache, 0, sizeof lookup_cache);
     ReleaseSRWLockExclusive(&lock);
     return original;
@@ -2308,6 +2399,9 @@ static void print_status(void) {
     fiber_counts(&fiber_slots, &fibers_finalized, &fibers_made);
     fprintf(stderr, "[status] fibers: %llu started, %u host fibers (%u finalized, kept for the next ones)\n",
             (unsigned long long)fibers_made, fiber_slots, fibers_finalized);
+#ifdef SSBU_DRAGOON
+    dragoon_status();
+#endif
     kernel_map_status();
     kernel_dump_threads();
     fflush(stderr);
@@ -2519,6 +2613,36 @@ static int game_open(int quiet) {
 }
 #endif
 
+#ifdef SSBU_DRAGOON
+/* The modules' tables, from the files beside their images: main, subsdk0, sdk, then the NROs in modules.txt's order
+ * (tools/dragoon.py). 0 if they cannot be used, said why. */
+static int game_open(const char *dir) {
+    static RtModule *const boot[] = {&rt_module_main, &rt_module_subsdk0, &rt_module_sdk};
+    char path[1100], line[128], why[512];
+    snprintf(path, sizeof path, "%s/modules.txt", dir);
+    FILE *f = fopen(path, "r");
+    if (!f) { fprintf(stderr, "[boot] no %s: run tools/dragoon.py first (docs/DRAGOON.md)\n", path); return 0; }
+    dragoon_start(dir);
+    u32 n = 0;
+    for (; fgets(line, sizeof line, f); n++) {
+        line[strcspn(line, "\r\n")] = 0;
+        snprintf(path, sizeof path, "%s/%s.module.bin", dir, line);
+        const RtModule *mod = dragoon_module(path, why, sizeof why);
+        if (!mod || n >= BOOT_MODULES + sizeof game_nros / sizeof *game_nros) {
+            fprintf(stderr, "[boot] cannot use %s: %s\n", path, mod ? "too many modules" : why);
+            fclose(f);
+            return 0;
+        }
+        if (n < BOOT_MODULES) *boot[n] = *mod;
+        else game_nros[game_nro_count++] = mod;
+    }
+    fclose(f);
+    if (n < BOOT_MODULES) { fprintf(stderr, "[boot] %s/modules.txt lacks main, subsdk0 or sdk\n", dir); return 0; }
+    fprintf(stderr, "[boot] Dragoon runs the game's code: %u modules\n", n);
+    return 1;
+}
+#endif
+
 /* The game is version 13.0.5: its main module's build id (tools/game_version.py MAIN_BUILD_ID, which
  * tests/test_game_version.py checks this against). The build refuses other versions; a game built
  * from one before that (or by hand) says so plainly and stops - not a crash report, not a bug. */
@@ -2620,6 +2744,9 @@ int main(int argc, char **argv) {
 #endif
 #ifdef SSBU_GAME_DLL
     if (!game_open(0)) return 4;
+#endif
+#ifdef SSBU_DRAGOON
+    if (!game_open(dir)) return 4;
 #endif
     rt_build_commit_boot();   /* (the commit this build is, and the sources': SSBU_BUILD_COMMIT_CHECK) */
     if (!game_version_ok()) return 4;

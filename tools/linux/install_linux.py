@@ -1308,6 +1308,8 @@ def step_build(a, files):
         cmd.append("--no-firmware")
     if a.jobs:
         cmd += ["--jobs", str(a.jobs)]
+    if getattr(a, "dragoon", None) is not None:
+        cmd.append("--dragoon" if a.dragoon else "--no-dragoon")
     if a.skip_build:
         cmd.append("--prepare-only")
     if a.dry_run:
@@ -1332,6 +1334,8 @@ def main(argv=None):
                     help="no firmware: the game uses the open fonts of third_party/fonts_open (no Chinese, Japanese or Korean text)")
     ap.add_argument("--online-name", help="the name other players see online (asked; kept in online_name.txt)")
     ap.add_argument("--jobs", type=int, help="how many files to compile at a time (default: by the RAM)")
+    ap.add_argument("--dragoon", action=argparse.BooleanOptionalAction, default=None,
+                    help="compile the game's code while it runs rather than ahead of time (docs/DRAGOON.md; default: as last time)")
     ap.add_argument("--skip-build", action="store_true", help="everything but compiling the game")
     ap.add_argument("--no-update", action="store_true", help="don't look for a newer OpenSmash")
     ap.add_argument("--update-only", action="store_true", help="only get the newest OpenSmash (the launcher's Update)")

@@ -1,0 +1,58 @@
+/* The game's own code without a recompiled game: Dragoon compiles it while it runs (docs/DRAGOON.md).
+ *
+ * A build with SSBU_DRAGOON has no lifted C. The modules' images and tables are data (tools/dragoon.py
+ * writes them), and every guest function is reached through a small stub that dragoon_enter makes, so
+ * the rest of the runtime still calls guest code as `rt_lookup(address)(cpu)`. */
+#pragma once
+#include "module.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* All code lies in these 4 GiB: the modules, and the addresses standing for native functions. */
+#define DRAGOON_CODE 0x7100000000ull
+#define DRAGOON_CODE_SIZE 0x100000000ull
+
+/* dir: the modules' folder, which keeps a list of what was compiled (regions.bin). */
+void dragoon_start(const char *dir);
+/* A module's code is in place and may be run. */
+void dragoon_code(u64 start, u64 size);
+/* Compiles the module's functions on other threads, those first that the game needed the last time. Call it when the
+ * module's code is in place and what replaces it natively is known. */
+void dragoon_ahead(const RtModule *mod);
+/* The module's code patches, before anything of it runs. */
+void dragoon_patches(const RtModule *mod);
+/* From now on rt_inline_hook is called each time before the instruction there runs. */
+void dragoon_inline(u64 addr);
+/* Code there was written over. */
+void dragoon_changed(u64 start, u64 size);
+/* From now on the dispatch table has a native function for this guest address. */
+void dragoon_watch(u64 addr, GuestFn *fn);
+
+/* Runs guest code from there until it returns to where x30 says. The first one always is the same for an address. */
+GuestFn *dragoon_enter(u64 addr);
+/* The same, but the guest's own code runs there even if the dispatch table has something else. */
+GuestFn *dragoon_original(u64 addr);
+/* A function that calls wrap(c, orig). */
+GuestFn *dragoon_wrapper(void (*wrap)(Cpu *c, GuestFn *orig), GuestFn *orig);
+
+/* Where this thread's guest code is: the innermost pc (exact unless compiled code is running), then return addresses. */
+int dragoon_frames(u64 *pcs, int max);
+/* The guest code that this host address was compiled from, or 0. */
+u64 dragoon_guest_of(u64 host);
+void dragoon_status(void);
+
+/* A module's tables from the file tools/dragoon.py wrote, or NULL and why. */
+const RtModule *dragoon_module(const char *path, char *why, size_t n);
+
+/* host.c: the dispatch table's function for this address, or NULL where the guest's own code runs. */
+GuestFn *rt_native_at(u64 addr);
+/* hle_setjmp.c: a guest setjmp and longjmp. The second gives where the guest goes on if its frame is below `bottom`,
+ * else 0, and nothing has changed. */
+void rt_guest_setjmp(Cpu *c);
+u64 rt_guest_longjmp(Cpu *c, u64 bottom);
+
+#ifdef __cplusplus
+}
+#endif

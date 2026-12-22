@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""The game's modules for a program with Dragoon in place of the recompiled game (docs/DRAGOON.md).
+
+Usage: dragoon.py <exefs dir> [--out <dir>] [--nro <dir>]
+
+Writes for main, subsdk0, sdk and each NRO, into <out> (default: dump/modules):
+  <name>.reloc.bin    the image with its base relocations applied, as tools/recomp.py writes it
+  <name>.module.bin   its tables: where functions start, its exports, what it imports, and which of
+                      its functions the runtime replaces (runtime/linux/dragoon_modules.c reads it)
+  modules.txt         their names, in the order they are loaded
+No C is written and nothing is compiled. The files hold the game's code and are the player's own.
+
+The NROs (default: dump/nro) are those that <nro>/bases.txt lists, but not at the addresses it has for
+the recompiled build: all code has to lie within 4 GiB here, so they come right after the sdk."""
+import hashlib
+import os
+import struct
+import subprocess
+import sys
+
+TOOLS = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, TOOLS)
+import game_dll  # noqa: E402
+import recomp  # noqa: E402
+
+MAGIC = b"DRAGOON3"
+BOOT = ("main", "subsdk0", "sdk")
+# Between the sdk and the addresses of native functions (runtime/host.h NATIVE_BASE).
+NRO_BASE, NRO_LIMIT = 0x7110000000, 0x71F0000000
+SLOT = 0x1000000   # (runtime/host.c SLOT_SHIFT)
+SETJMP = "rt_guest_setjmp"
+REGIONS = "regions.bin"   # (what the last run compiled, for the next one: runtime/linux/dragoon.cpp writes it)
+NOTE = "dragoon.txt"   # (beside a program with Dragoon: tools/linux/build_linux.py writes it, another kind of build removes it)
+NONE, BY_ADDRESS, BY_NAME = range(3)
+
+
+def folder():
+    """Dragoon's own folder: SSBU_DRAGOON_DIR, or dragoon/ beside this one."""
+    return os.path.abspath(os.environ.get("SSBU_DRAGOON_DIR") or os.path.join(os.path.dirname(recomp.ROOT), "dragoon"))
+
+
+def commit(where):
+    """Which Dragoon this is, for the build's note and the game's log."""
+    r = subprocess.run(["git", "-C", where, "describe", "--always", "--dirty"], capture_output=True, text=True)
+    return r.stdout.strip() or "unknown"
+
+
+def built_with_it(tree):
+    """Whether a tree's Linux program is one with Dragoon."""
+    return sys.platform.startswith("linux") and os.path.isfile(os.path.join(tree, "build-linux", NOTE))
+
+
+def ready(tree, name):
+    """Whether a module is among those the program loads: its files are there, and newer than the module."""
+    modules, nro = os.path.join(tree, "dump", "modules"), os.path.join(tree, "dump", "nro", name + ".nro")
+    try:
+        with open(os.path.join(modules, "modules.txt"), encoding="utf-8") as f:
+            listed = name in f.read().split()
+        return listed and os.path.getmtime(os.path.join(modules, name + ".module.bin")) >= os.path.getmtime(nro)
+    except OSError:
+        return False
+
+
+def commands(tree, jobs):
+    """The commands that make a tree's modules and program, in order."""
+    return [[sys.executable, os.path.join(TOOLS, "dragoon.py"), os.path.join(tree, "dump", "exefs"),
+             "--out", os.path.join(tree, "dump", "modules"), "--nro", os.path.join(tree, "dump", "nro")],
+            [sys.executable, os.path.join(TOOLS, "linux", "build_linux.py"), "--dragoon", "--port", tree,
+             "--out", os.path.join(tree, "build-linux"), "--jobs", str(jobs)]]
+
+
+def runtime_id(runtime):
+    """A number for the set of native functions that the runtime has. A module's file and the program must agree on it."""
+    names, addresses, exported = game_dll.runtime_functions(runtime)
+    text = "\n".join([MAGIC.decode(), *names, "", *map(str, addresses), "", *exported])
+    return int.from_bytes(hashlib.sha256(text.encode()).digest()[:8], "little")
+
+
+def replaced(mod, base, found, funcs, name):
+    """[(offset, native function, how it gets to the original)] in order."""
+    rows = []
+    if name in recomp.standard_plugins():   # (it keeps its own exports, as in tools/recomp.py _build)
+        forwards = {**recomp.unwind_jumpto(mod, found), **recomp.resolve_wraps(mod, base, dict(funcs), name)}
+    else:
+        forwards = recomp.forwards(mod, base, found, funcs, name)
+    jumps = {v for n, v, _s, info, _x in mod.exports if n in recomp.SETJMP_NAMES}
+    for off, what in sorted({**forwards, **{v: SETJMP for v in jumps}}.items()):
+        if isinstance(what, str):
+            rows.append((off, what, NONE))
+        elif len(what) == 2:
+            rows.append((off, what[1], BY_ADDRESS))
+        else:
+            rows += [(off, n, BY_NAME) for n in reversed([what[1], *what[3:]])]
+    return rows
+
+
+def patches(mod, name):
+    """[(offset, whether only with the code patches' switch on, words)]: this PC's own, and the built-in ones."""
+    rows = [(off, 0, was, [now]) for off, was, now in recomp.local_patches(name)]
+    rows += [(off, 1, was, words) for off, was, words, _what in recomp.CODE_PATCHES.get(mod.build_id, [])]
+    good = []
+    for off, switched, was, words in rows:
+        if off + 4 <= len(mod.image) and mod.u32(off) == was and len(words) <= 3:
+            good.append((off, switched, words))
+        else:
+            print(f"{name}: code patch at {off:#x} left out: not {was:08x} there")
+    return good
+
+
+class Strings:
+    def __init__(self):
+        self.data, self.at = bytearray(), {}
+
+    def __call__(self, text):
+        if text not in self.at:
+            self.at[text] = len(self.data)
+            self.data += text.encode() + b"\0"
+        return self.at[text]
+
+
+def tables(path, name, base, runtime):
+    """(contents of <name>.module.bin, the image's size)"""
+    mod, found, funcs = recomp.load(path)
+    text = Strings()
+    imports, relocs = {}, []
+    for off, typ, sym, addend in mod.relocs:
+        if typ == 1027:   # (applied in the image)
+            continue
+        sname, _value, _size, info, _shndx = mod.symbols[sym]
+        relocs.append((off, addend, imports.setdefault(sname, (len(imports), info >> 4 == 2))[0]))
+    eh = recomp.unwind_tables(path) if path.endswith(".nro") else None
+    size = eh[0] + len(eh[1]) if eh else mod.mem_end
+    entries = [a for a, _size in funcs]
+    natives = replaced(mod, base, found, funcs, name)
+    body = [struct.pack(f"<{len(entries)}I", *entries)]
+    body += [struct.pack("<QII", base + v, text(n), 0) for n, v, _s, _i, _x in mod.exports]
+    body += [struct.pack("<II", text(n), weak) for n, (_i, weak) in imports.items()]
+    body += [struct.pack("<QqII", off, addend, i, 0) for off, addend, i in relocs]
+    body += [struct.pack("<IIII", off, text(fn), how, 0) for off, fn, how in natives]
+    changed = patches(mod, name)
+    body += [struct.pack("<6I", off, switched, len(words), *words, *[0] * (3 - len(words))) for off, switched, words in changed]
+    head = struct.pack("<8sQQQQQ10I", MAGIC, runtime, base, size, mod.text.end, base + mod.dyn.get(12, 0), text(name), text(mod.build_id),
+                       len(entries), len(mod.exports), len(imports), len(relocs), len(natives), len(changed), len(text.data), 0)
+    print(f"{name}: {len(entries):,} functions, {len(mod.exports):,} exports, {len(imports):,} imports, "
+          f"{len(natives):,} functions replaced natively, {len(changed)} code patches")
+    return head + b"".join(body) + bytes(text.data), size
+
+
+def prepare(exefs, out, nro=None):
+    """Every module's two files, and modules.txt."""
+    recomp.NRO_DIR = nro or recomp.NRO_DIR
+    os.makedirs(out, exist_ok=True)
+    runtime = runtime_id(os.path.join(recomp.ROOT, "runtime"))
+    paths = recomp.module_paths(exefs)
+    after = NRO_BASE
+    if os.path.exists(os.path.join(out, REGIONS)):   # (a run of the modules before these)
+        os.remove(os.path.join(out, REGIONS))
+    for name, path in paths.items():
+        if name not in BOOT:
+            recomp.MODULES[name] = after
+        data, size = tables(path, name, recomp.MODULES[name], runtime)
+        if name not in BOOT:
+            after += (size + SLOT - 1) // SLOT * SLOT
+            if after > NRO_LIMIT:
+                raise SystemExit(f"no room left for {name} among the game's modules")
+        recomp.image(path, os.path.join(out, name + ".reloc.bin"))
+        with open(os.path.join(out, name + ".module.bin"), "wb") as f:
+            f.write(data)
+    with open(os.path.join(out, "modules.txt"), "w", newline="\n") as f:
+        f.writelines(n + "\n" for n in (*BOOT, *(n for n in paths if n not in BOOT)))
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1].startswith("-"):
+        sys.exit(__doc__)
+    prepare(sys.argv[1], recomp.arg("--out", os.path.join(recomp.ROOT, "dump", "modules")), recomp.arg("--nro"))
+
+
+if __name__ == "__main__":
+    main()
