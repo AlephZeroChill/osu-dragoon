@@ -1668,7 +1668,14 @@ errno_t rand_s(unsigned int *value) {
 #endif
 }
 
+#ifdef SSBU_DRAGOON
+void dragoon_end(void);   /* (dragoon.cpp) */
+#endif
+
 void ExitProcess(UINT code) {
+#ifdef SSBU_DRAGOON
+    if (!code) dragoon_end();   /* (the window was closed. _exit runs no exit handlers) */
+#endif
     fflush(NULL);
     _exit((int)code);
 }

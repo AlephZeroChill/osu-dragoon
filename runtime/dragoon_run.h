@@ -42,6 +42,8 @@ int dragoon_frames(u64 *pcs, int max);
 /* The guest code that this host address was compiled from, or 0. */
 u64 dragoon_guest_of(u64 host);
 void dragoon_status(void);
+/* The program ends well: notes what was compiled for the next start. Only the first call does anything. */
+void dragoon_end(void);
 
 /* A module's tables from the file tools/dragoon.py wrote, or NULL and why. */
 const RtModule *dragoon_module(const char *path, char *why, size_t n);

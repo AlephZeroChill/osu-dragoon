@@ -392,6 +392,17 @@ void dragoon_status(void) {
             __atomic_load_n(&deepest, __ATOMIC_RELAXED), __atomic_load_n(&stub_count, __ATOMIC_RELAXED));
 }
 
+static void end_once(void) {
+    if (getenv("SSBU_DRAGOON_STATUS")) dragoon_status();   /* (it is part of SSBU_STATUS' reports, too) */
+    if (ahead) write_known();
+}
+
+/* (two threads may end the program at once: the second waits, or the first one's file would not be finished) */
+void dragoon_end(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    if (engine) pthread_once(&once, end_once);
+}
+
 static void *reserve(size_t bytes) {
     void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) rt_fatal("no address space for Dragoon's tables");
@@ -448,9 +459,8 @@ void dragoon_start(const char *dir) {
     engine = (dragoon_engine *)made;
     if (!engine) rt_fatal("Dragoon did not start");
     read_known(dir);
-    if (ahead) atexit(write_known);
+    atexit(dragoon_end);
     const char *flush = getenv("SSBU_DRAGOON_FLUSH_MS");
     flush_ms = flush ? atoi(flush) : 0;
     if (flush_ms > 0) pthread_create(&starts, NULL, flush_again, NULL);
-    if (getenv("SSBU_DRAGOON_STATUS")) atexit(dragoon_status);   /* (it is part of SSBU_STATUS' reports, too) */
 }

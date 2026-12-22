@@ -118,6 +118,25 @@ class MadeUpGame(unittest.TestCase):
         self.assertIn("tools/dragoon.py", said)
 
 
+@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("clang"), "needs Linux and clang")
+class WindowClosed(unittest.TestCase):
+    """Closing the window ends the program with ExitProcess, which runs no exit handlers. The made-up game has no window, so
+    this takes the function from runtime/linux/win32.c: only a good end may write the list for the next start."""
+    def test_the_list_is_written(self):
+        with open(os.path.join(ROOT, "runtime", "linux", "win32.c"), encoding="utf-8") as f:
+            function = re.search(r"^void ExitProcess\(UINT code\) \{.*?^\}", f.read(), re.M | re.S).group()
+        with tempfile.TemporaryDirectory(prefix="opensmash-dragoon-") as folder:
+            source, program = os.path.join(folder, "end.c"), os.path.join(folder, "end")
+            with open(source, "w", encoding="utf-8") as f:
+                f.write("#include <stdio.h>\n#include <stdlib.h>\n#include <unistd.h>\ntypedef unsigned UINT;\n"
+                        'void dragoon_end(void) { printf("written\\n"); }\n' + function +
+                        "\nint main(int n, char **code) { ExitProcess((UINT)atoi(code[1])); }\n")
+            subprocess.run(["clang", "-DSSBU_DRAGOON", source, "-o", program], check=True)
+            for code, said in (0, "written\n"), (5, ""):
+                r = subprocess.run([program, str(code)], capture_output=True, text=True)
+                self.assertEqual((r.returncode, r.stdout), (code, said))
+
+
 class Tools(unittest.TestCase):
     """tools/dragoon.py's answers about a tree, which the build and the mod tools go by."""
     def setUp(self):
