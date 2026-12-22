@@ -1,0 +1,53 @@
+the sdk starts
+jumped past a native function: 7000
+start-up: 42 constructed, 42 from subsdk0
+exceptions: 172943, 2641 guards, last: again
+jumps: 5, 135.0
+library: and=1 brown=1 dog=2 fox=1 jumps=1 lazy=1 other=1 over=1 quick=2 sleeps=1 the=3 
+numbers: 0.33333333333333331 0.667 1.050000e+301 9.99989e-321 -5 beef -4611686018427387904
+memory: aeca97e5
+threads: 80000 counted, 10000 behind the lock, 5873 caught, 400 taken
+fibers: 1999 switches, 166210879
+module: 26526
+patches: 1 11
+mods: 590934 613274
+crc: d51c7792
+copy: 2a41da4e
+lz: a04827b5
+sort: 320f52f5
+matrix: 580cbd53
+list: 49421b91
+display: 407d554a
+script: 386d05b0
+skin: 39ea5b83
+bounce: 0ed23644
+mix: 013542c2
+lua: fib 46368
+lua: sort 554242
+lua: words 2 3 1  3.14 "x\
+lua: errors 34750
+lua: coroutines 333833500
+lua: text 20463 938617197
+lua: floats 295.493374355
+lua: fib 46368
+lua: sort 554242
+lua: words 2 3 1  3.14 "x\
+lua: errors 34750
+lua: coroutines 333833500
+lua: text 20463 938617197
+lua: floats 295.493374355
+lua: fib 46368
+lua: sort 554242
+lua: words 2 3 1  3.14 "x\
+lua: errors 34750
+lua: coroutines 333833500
+lua: text 20463 938617197
+lua: floats 295.493374355
+lua: fib 46368
+lua: sort 554242
+lua: words 2 3 1  3.14 "x\
+lua: errors 34750
+lua: coroutines 333833500
+lua: text 20463 938617197
+lua: floats 295.493374355
+all done
