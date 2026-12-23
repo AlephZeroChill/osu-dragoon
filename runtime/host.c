@@ -312,6 +312,9 @@ int rt_write_dump(const char *path, DWORD tid, EXCEPTION_POINTERS *e, DWORD wait
 }
 #endif
 
+#ifdef SSBU_DRAGOON
+static DWORD report_thread;   /* (Windows: whose frames, when the crash reporter prints them) */
+#endif
 /* (from_pc: frames[0] is the faulting context's pc; every other frame is a return address) */
 static void print_frames(void **frames, int n, int from_pc) {
     char name[96];
@@ -329,7 +332,7 @@ static void print_frames(void **frames, int n, int from_pc) {
     }
 #ifdef SSBU_DRAGOON   /* (the guest's frames are on its own stack) */
     u64 pcs[28];
-    int count = dragoon_frames(pcs, 28);
+    int count = dragoon_frames(report_thread, pcs, 28);
     for (int i = 0; i < count; i++) out("  %s\n", rt_describe(pcs[i], name, sizeof name));
 #endif
 }
@@ -402,6 +405,9 @@ static int unwind(CONTEXT ctx, void **frames, int max) {
         frames[n++] = (void *)ctx.Rip;
         DWORD64 image;
         PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &image, NULL);
+#ifdef SSBU_DRAGOON
+        if (!fn && !RtlPcToFileHeader((void *)ctx.Rip, (void **)&image)) break;   /* (Dragoon's: its caller isn't on top of the stack) */
+#endif
         if (!fn) {   /* a leaf function: no unwind data, the return address is on top of the stack */
             if (!ctx.Rsp || IsBadReadPtr((void *)ctx.Rsp, 8)) break;
             ctx.Rip = *(DWORD64 *)ctx.Rsp;
@@ -1205,6 +1211,10 @@ void rt_backtrace_thread(HANDLE thread, int max_frames) {
     ctx.ContextFlags = CONTEXT_FULL;
     if (SuspendThread(thread) == (DWORD)-1) return;
     int n = GetThreadContext(thread, &ctx) ? unwind(ctx, frames, 96) : 0;
+#ifdef SSBU_DRAGOON
+    u64 pcs[28];
+    int count = dragoon_frames(GetThreadId(thread), pcs, 28);
+#endif
     ResumeThread(thread);
     static int host_frames = -1;
     if (host_frames < 0) host_frames = getenv("SSBU_HOST_FRAMES") != NULL;
@@ -1227,6 +1237,9 @@ void rt_backtrace_thread(HANDLE thread, int max_frames) {
         fprintf(stderr, "      %s\n", rt_describe(guest, name, sizeof name));
         shown++;
     }
+#ifdef SSBU_DRAGOON
+    for (int i = 0; i < count && i < max_frames; i++) fprintf(stderr, "      %s\n", rt_describe(pcs[i], name, sizeof name));
+#endif
 }
 
 /* A host fault inside recompiled code is a guest fault: report where, and what it touched.
@@ -1250,6 +1263,9 @@ static _Noreturn void crash_report(EXCEPTION_POINTERS *e, DWORD tid) {
     DWORD code = e->ExceptionRecord->ExceptionCode;
     char name[96], report[MAX_PATH];
     fflush(stdout);
+#ifdef SSBU_DRAGOON
+    report_thread = tid;
+#endif
     report_open("crash", report, sizeof report);
     /* (the guest frames, now: the first line names a plugin among them, crash_blame. Taken under a guard - a stack
      * too broken to walk leaves them out, and the report goes on) */
@@ -1499,7 +1515,7 @@ static void on_backtrace_signal(int sig, siginfo_t *si, void *uc) {
     int saved = errno;
     bt_count = backtrace(bt_frames, 96);
 #ifdef SSBU_DRAGOON
-    bt_guest_count = dragoon_frames(bt_guest, 28);
+    bt_guest_count = dragoon_frames(0, bt_guest, 28);
 #endif
     sem_post(&bt_done);
     errno = saved;
@@ -2770,7 +2786,11 @@ int main(int argc, char **argv) {
     settings_args(argc, argv);   /* --online: the netplay settings from online_*.txt (hle_settings.c) */
 #ifdef _WIN32
     crash_reporter_start();
+#ifdef SSBU_DRAGOON
+    AddVectoredExceptionHandler(0, on_fault);   /* (after Dragoon's own, which gives its tables memory where they are touched) */
+#else
     AddVectoredExceptionHandler(1, on_fault);
+#endif
     int exit_report = exit_report_on();
     if (exit_report) { AddVectoredExceptionHandler(0, last_chance_first); SetUnhandledExceptionFilter(last_chance_unhandled); }
     if (getenv("SSBU_DEBUG_CAMERA_HUNT")) { AddVectoredExceptionHandler(1, hunt_fault); frame_hook_add(FRAME_HOOK_END, 300, NULL, hunt_scan, NULL); }

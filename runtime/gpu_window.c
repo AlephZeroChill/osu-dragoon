@@ -12,6 +12,7 @@
 #include <stdlib.h>
 
 #include "display.h"
+#include "dragoon_exit.h"
 #include "gpu_backend.h"   /* (gfx_closing, gfx_window_handle) */
 #include "gpu_menu.h"
 #include "gpu_window.h"

@@ -44,8 +44,9 @@ void dragoon_tick(Cpu *c);
 /* A function that calls wrap(c, orig). */
 GuestFn *dragoon_wrapper(void (*wrap)(Cpu *c, GuestFn *orig), GuestFn *orig);
 
-/* Where this thread's guest code is: the innermost pc (exact unless compiled code is running), then return addresses. */
-int dragoon_frames(u64 *pcs, int max);
+/* Where a thread's guest code is: the innermost pc (exact unless compiled code is running), then return addresses.
+ * thread: 0 for this one, or on Windows another one's id. */
+int dragoon_frames(u32 thread, u64 *pcs, int max);
 /* The guest code that this host address was compiled from, or 0. */
 u64 dragoon_guest_of(u64 host);
 void dragoon_status(void);

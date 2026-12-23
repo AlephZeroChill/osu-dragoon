@@ -2,16 +2,22 @@
 """The game's modules for a program with Dragoon in place of the recompiled game (docs/DRAGOON.md).
 
 Usage: dragoon.py <exefs dir> [--out <dir>] [--nro <dir>]
+       dragoon.py --windows [--out <dir>]
 
 Writes for main, subsdk0, sdk and each NRO, into <out> (default: dump/modules):
   <name>.reloc.bin    the image with its base relocations applied, as tools/recomp.py writes it
   <name>.module.bin   its tables: where functions start, its exports, what it imports, and which of
-                      its functions the runtime replaces (runtime/linux/dragoon_modules.c reads it)
+                      its functions the runtime replaces (runtime/dragoon_modules.c reads it)
   modules.txt         their names, in the order they are loaded
 No C is written and nothing is compiled. The files hold the game's code and are the player's own.
 
 The NROs (default: dump/nro) are those that <nro>/bases.txt lists, but not at the addresses it has for
-the recompiled build: all code has to lie within 4 GiB here, so they come right after the sdk."""
+the recompiled build: all code has to lie within 4 GiB here, so they come right after the sdk.
+
+--windows makes the program for Windows, <out>/ssbu.exe (default: build): the runtime with Dragoon's library, which
+Cargo builds. It works on Linux as well, with clang-cl, lld-link and llvm-lib on the PATH, `rustup target add
+x86_64-pc-windows-msvc`, and Microsoft's C runtime and Windows SDK in deps/msvc (tools/msvc_deps.py). The program for
+Linux is tools/linux/build_linux.py --dragoon."""
 import contextlib
 import hashlib
 import io
@@ -31,8 +37,12 @@ BOOT = ("main", "subsdk0", "sdk")
 NRO_BASE, NRO_LIMIT = 0x7110000000, 0x71F0000000
 SLOT = 0x1000000   # (runtime/host.c SLOT_SHIFT)
 SETJMP = "rt_guest_setjmp"
-REGIONS = "regions.bin"   # (what the last run compiled, for the next one: runtime/linux/dragoon.cpp writes it)
-NOTE = "dragoon.txt"   # (beside a program with Dragoon: tools/linux/build_linux.py writes it, another kind of build removes it)
+REGIONS = "regions.bin"   # (what the last run compiled, for the next one: runtime/dragoon.cpp writes it)
+NOTE = "dragoon.txt"   # (beside a program with Dragoon: its build writes it, another kind of build removes it)
+SOURCES = ("dragoon.cpp", "dragoon_modules.c")   # (of runtime/: only in a program with Dragoon)
+RUNTIME = "dragoon_runtime.c"   # (generated: runtime_text)
+WINDOWS = "x86_64-pc-windows-msvc"
+SYSTEM_LIBS = ("ntdll.lib", "userenv.lib", "dbghelp.lib", "synchronization.lib")   # (what Rust's standard library needs besides cc.SYSTEM_LIBS)
 NONE, BY_ADDRESS, BY_NAME = range(3)
 
 
@@ -47,9 +57,39 @@ def commit(where):
     return r.stdout.strip() or "unknown"
 
 
+def include():
+    """Where dragoon.h is."""
+    return os.path.join(folder(), "crates", "dragoon-capi", "include")
+
+
+def library(target, triple=None):
+    """Dragoon's library, built by Cargo in the folder `target` if need be (its tests and other parts are not)."""
+    name = "CARGO_TARGET_" + (triple or "").upper().replace("-", "_") + "_RUSTFLAGS"
+    r = subprocess.run(["cargo", "build", "--quiet", "--release", "--package", "dragoon-capi", "--target-dir", target,
+                        *(["--target", triple] if triple else [])], cwd=folder(),
+                       # (Windows: with the C runtime inside of the program, as tools/cc.py has it)
+                       env={**os.environ, **({name: "-Ctarget-feature=+crt-static"} if triple == WINDOWS else {})})
+    if r.returncode:
+        raise SystemExit(f"Dragoon did not build in {folder()} (SSBU_DRAGOON_DIR names another place)"
+                         + (f". It needs Rust's libraries for Windows: rustup target add {triple}" if triple else ""))
+    return os.path.join(target, triple or "", "release", "dragoon_capi.lib" if triple == WINDOWS else "libdragoon_capi.a")
+
+
+def write_note(path):
+    with open(path, "w", newline="\n") as f:
+        f.write(f"Dragoon {commit(folder())}\n")
+
+
+def windows_program(out):
+    """<out>/ssbu.exe with Dragoon."""
+    os.makedirs(out, exist_ok=True)
+    return recomp.link([], os.path.join(out, "ssbu.exe"), jit=library(os.path.join(out, "dragoon"), WINDOWS))
+
+
 def built_with_it(tree):
-    """Whether a tree's Linux program is one with Dragoon."""
-    return sys.platform.startswith("linux") and os.path.isfile(os.path.join(tree, "build-linux", NOTE))
+    """Whether a tree's program is one with Dragoon."""
+    built = "build" if sys.platform == "win32" else "build-linux" if sys.platform.startswith("linux") else None
+    return built is not None and os.path.isfile(os.path.join(tree, built, NOTE))
 
 
 def ready(tree, name):
@@ -65,10 +105,12 @@ def ready(tree, name):
 
 def commands(tree, jobs):
     """The commands that make a tree's modules and program, in order."""
-    return [[sys.executable, os.path.join(TOOLS, "dragoon.py"), os.path.join(tree, "dump", "exefs"),
-             "--out", os.path.join(tree, "dump", "modules"), "--nro", os.path.join(tree, "dump", "nro")],
-            [sys.executable, os.path.join(TOOLS, "linux", "build_linux.py"), "--dragoon", "--port", tree,
-             "--out", os.path.join(tree, "build-linux"), "--jobs", str(jobs)]]
+    this = [sys.executable, os.path.join(TOOLS, "dragoon.py")]
+    program = ([*this, "--windows", "--out", os.path.join(tree, "build")] if sys.platform == "win32" else
+               [sys.executable, os.path.join(TOOLS, "linux", "build_linux.py"), "--dragoon", "--port", tree,
+                "--out", os.path.join(tree, "build-linux"), "--jobs", str(jobs)])
+    return [[*this, os.path.join(tree, "dump", "exefs"), "--out", os.path.join(tree, "dump", "modules"),
+             "--nro", os.path.join(tree, "dump", "nro")], program]
 
 
 def runtime_id(runtime):
@@ -76,6 +118,11 @@ def runtime_id(runtime):
     names, addresses, exported = game_dll.runtime_functions(runtime)
     text = "\n".join([MAGIC.decode(), *names, "", *map(str, addresses), "", *exported])
     return int.from_bytes(hashlib.sha256(text.encode()).digest()[:8], "little")
+
+
+def runtime_text(runtime):
+    """RUNTIME: that number, for runtime/dragoon_modules.c."""
+    return f'#include "recomp.h"\n\nconst u64 rt_dragoon_runtime = {runtime_id(runtime):#x}ull;\n'
 
 
 def replaced(mod, base, found, funcs, name):
@@ -194,6 +241,8 @@ def make_way(tree):
 
 
 def main():
+    if "--windows" in sys.argv:
+        sys.exit(0 if windows_program(os.path.abspath(recomp.arg("--out", os.path.join(recomp.ROOT, "build")))) else 1)
     if len(sys.argv) < 2 or sys.argv[1].startswith("-"):
         sys.exit(__doc__)
     prepare(sys.argv[1], recomp.arg("--out", os.path.join(recomp.ROOT, "dump", "modules")), recomp.arg("--nro"))

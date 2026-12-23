@@ -64,13 +64,13 @@ PLATFORMS = {"windows": (), "linux": ("linux",), "macos": ("linux", "macos")}
 TESTS = {"difftest.c": "the lifter's differential test: tools/dev/difftest.py builds it with the instructions' C",
          "functest.c": "the whole-function test: tools/dev/functest.py builds it with functions lifted from the game",
          "smoke.c": "a first end-to-end test: tools/dev/smoke.ps1 builds it with a function from the game"}
+DRAGOON = {"dragoon.cpp": "only in a program with Dragoon (tools/dragoon.py)",
+           "dragoon_modules.c": "only in a program with Dragoon (tools/dragoon.py)"}
 LEFT_OUT = {
-    "windows": TESTS,
-    "linux": {**TESTS,
-              "debug_profile.c": "Windows' profiler: linux/profile.c is Linux's",
-              "linux/dragoon.cpp": "only in a program with Dragoon (build_linux.py --dragoon)",
-              "linux/dragoon_modules.c": "only in a program with Dragoon (build_linux.py --dragoon)"},
-    "macos": {**TESTS,
+    "windows": {**TESTS, **DRAGOON},
+    "linux": {**TESTS, **DRAGOON,
+              "debug_profile.c": "Windows' profiler: linux/profile.c is Linux's"},
+    "macos": {**TESTS, **DRAGOON,
               "cpu_check.c": "the x86-64 processor check (CPUID): the Mac program is arm64",
               "debug_profile.c": "Windows' profiler: macos/profile.c is macOS's",
               "gpu_backend.c": "the back ends' table (Direct3D 11, Vulkan): macos/gpu_metal.m is macOS's only one",

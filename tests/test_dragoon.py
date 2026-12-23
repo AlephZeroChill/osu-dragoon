@@ -1,66 +1,106 @@
 """The runtime with Dragoon in place of the recompiled game (docs/DRAGOON.md), with the made-up game of tests/dragoon:
 a start without anything known, one with what the last start compiled, no compiling ahead, little memory for code, all
-code thrown away again and again, the code patches' switch, and files that don't belong to the program.
+code thrown away again and again, the code patches' switch, a crash, and files that don't belong to the program.
 
-Needs the program (tools/linux/build_linux.py --dragoon --out build-linux-dragoon) and the ARM64 libraries and Lua that
-docs/DRAGOON.md names; skipped without them. SSBU_DRAGOON_TEST_ROUNDS=<n>: the starts that lose their code n times (default 3).
+Needs the program (tools/linux/build_linux.py --dragoon --out build-linux-dragoon; for Windows, tools/dragoon.py --windows,
+which Linux runs in Wine) and the ARM64 libraries and Lua that docs/DRAGOON.md names; skipped without them.
+SSBU_DRAGOON_TEST_ROUNDS=<n>: the starts that lose their code n times (default 3).
 
 tests/dragoon/expected.txt is what the game prints, less its times. The recompiled runtime prints the same."""
 import concurrent.futures
+import functools
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
+import cc  # noqa: E402
 import dragoon  # noqa: E402
 
-OUT = os.path.join(ROOT, "build-linux-dragoon")
-PROGRAM = os.path.join(OUT, "ssbu")
-NEEDED = [PROGRAM, os.path.join(ROOT, "deps", "aarch64", "usr", "lib64", "libunwind.a"), os.path.join(ROOT, "deps", "lua-5.3.6", "src")]
+LINUX, WINDOWS = sys.platform.startswith("linux"), sys.platform == "win32"
+OUT, WINDOWS_OUT = os.path.join(ROOT, "build-linux-dragoon"), os.path.join(ROOT, "build")
+PROGRAM, WINDOWS_PROGRAM = os.path.join(OUT, "ssbu"), os.path.join(WINDOWS_OUT, "ssbu.exe")
+WINE = None if WINDOWS else shutil.which("wine")
+GAME = [os.path.join(ROOT, "deps", "aarch64", "usr", "lib64", "libunwind.a"), os.path.join(ROOT, "deps", "lua-5.3.6", "src")]
 ROUNDS = int(os.environ.get("SSBU_DRAGOON_TEST_ROUNDS", "3"))
 
 
-def missing():
-    if not sys.platform.startswith("linux"):
-        return "Linux only"
-    absent = [os.path.relpath(p, ROOT) for p in NEEDED if not os.path.exists(p)]
+def missing(*files):
+    absent = [os.path.relpath(p, ROOT) for p in files if not os.path.exists(p)]
     return f"needs {', '.join(absent)}" if absent else ""
 
 
-@unittest.skipIf(missing(), missing())
-class MadeUpGame(unittest.TestCase):
+def not_for_windows(*files):
+    """Why a program for Windows can't be tested here, or ''."""
+    return "needs Windows, or Wine" if not (WINDOWS or WINE) else missing(*files)
+
+
+@functools.lru_cache(None)
+def made_up_game():
+    """The folder with the made-up game."""
+    folder = tempfile.mkdtemp(prefix="opensmash-dragoon-")
+    unittest.addModuleCleanup(shutil.rmtree, folder, True)
+    r = subprocess.run([sys.executable, "-B", os.path.join(ROOT, "tests", "dragoon", "made_up_game.py"), "--out", folder],
+                       cwd=ROOT, capture_output=True, text=True)
+    if r.returncode:
+        raise AssertionError("the made-up game did not build:\n" + r.stdout[-3000:] + r.stderr[-3000:])
+    return folder
+
+
+def run(command, folder, **settings):
+    """(exit status, all it said). Not through a pipe: Wine's services would keep that open for seconds."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SSBU_")}
+    with tempfile.TemporaryFile() as f:
+        status = subprocess.run(command, cwd=folder, env={**env, **settings}, stdout=f, stderr=subprocess.STDOUT, timeout=120).returncode
+        f.seek(0)
+        return status, f.read().decode("utf-8", "replace")
+
+
+@functools.lru_cache(None)
+def wine():
+    """What Wine needs in the environment: a folder of its own, not the user's."""
+    folder = tempfile.mkdtemp(prefix="opensmash-wine-")
+    env = {"WINEPREFIX": folder, "WINEDEBUG": "-all", "WINEDLLOVERRIDES": "mscoree,mshtml=", "DISPLAY": "", "WAYLAND_DISPLAY": ""}
+    unittest.addModuleCleanup(shutil.rmtree, folder, True)
+    unittest.addModuleCleanup(subprocess.run, ["wineserver", "-k", "-w"], env={**os.environ, **env}, capture_output=True)
+    run([WINE, "wineboot", "-i"], folder, **env)
+    return env
+
+
+class Starts:
+    """The tests, for a program that `program` is. Its class says when they can run."""
+    program = PROGRAM
+    in_wine = False
+
     @classmethod
     def setUpClass(cls):
+        cls.game = made_up_game()
         cls.folder = tempfile.mkdtemp(prefix="opensmash-dragoon-")
         cls.addClassCleanup(shutil.rmtree, cls.folder, True)
-        r = subprocess.run([sys.executable, "-B", os.path.join(ROOT, "tests", "dragoon", "made_up_game.py"),
-                            "--out", os.path.join(cls.folder, "game")], cwd=ROOT, capture_output=True, text=True)
-        if r.returncode:
-            raise AssertionError("the made-up game did not build:\n" + r.stdout[-3000:] + r.stderr[-3000:])
         with open(os.path.join(ROOT, "tests", "dragoon", "expected.txt"), encoding="utf-8") as f:
             cls.expected = f.read().splitlines()
 
     def modules(self, name):
         """A copy of the game's files for one test: the program writes into their folder."""
-        there = os.path.join(self.folder, name)
-        shutil.copytree(os.path.join(self.folder, "game", "modules"), there)
+        there = os.path.join(self.folder, name, "modules")
+        shutil.copytree(os.path.join(self.game, "modules"), there)
         return there
 
     def start(self, modules, **settings):
         """(exit status, all it said, the game's own lines less its times, the numbers of its report)"""
-        env = {k: v for k, v in os.environ.items() if not k.startswith("SSBU_")}
-        env.update(SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy", SSBU_DRAGOON_STATUS="1", **settings)
-        r = subprocess.run([PROGRAM, modules], cwd=os.path.dirname(modules), env=env, stdout=subprocess.PIPE,
-                           stderr=subprocess.STDOUT, timeout=120)
-        said = r.stdout.decode("utf-8", "replace")
+        settings = dict(SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy", SSBU_DRAGOON_STATUS="1", **settings, **(wine() if self.in_wine else {}))
+        status, said = run([*([WINE] if self.in_wine else []), self.program, "modules"], os.path.dirname(modules), **settings)
         lines = [line[8:] for line in said.splitlines() if line.startswith("[guest] ")]
         report = re.search(r"^\[dragoon\] (\d+) regions .* (\d+) flushes, .* at most (\d+) deep", said, re.M)
-        return r.returncode, said, [line for line in lines if not line.startswith("time ")], report and [int(x) for x in report.groups()]
+        return status, said, [line for line in lines if not line.startswith("time ")], report and [int(x) for x in report.groups()]
 
     def same(self, result, expected=None):
         status, said, lines, report = result
@@ -106,9 +146,62 @@ class MadeUpGame(unittest.TestCase):
         self.assertNotEqual(patched, self.expected)
         self.same(self.start(self.modules("patches"), SSBU_CODE_PATCHES="1"), patched)
 
-    def test_back_to_the_recompiled_game(self):
+    def test_a_crash(self):
+        """The game reads address 11: the report has to find who did it, on the game's own stack."""
+        modules = self.modules("crash")
+        name = os.path.join(modules, "main.reloc.bin")
+        with open(name, "rb") as f:
+            image = f.read()
+        function = struct.pack("<4I", 0x7100201F, 0x1A9F27E1, 0x0B012000, 0xD65F03C0)   # patched_more, whose argument is 11
+        self.assertEqual(image.count(function), 1)
+        with open(name, "wb") as f:
+            f.write(image.replace(function, struct.pack("<I", 0xB9400000) + function[4:]))   # ldr w0, [x0]
+        status, said, lines, _report = self.start(modules)
+        self.assertNotEqual(status, 0)
+        self.assertTrue(self.expected[0] == lines[0] and not any(line.startswith("patches: ") for line in lines), said[-3000:])
+        self.assertRegex(said, r"\*\*\* host exception .* during nnMain: reading address (0x)?b\b")
+        report = said[said.index("*** host exception"):]
+        frames = [int(x, 16) for x in re.findall(r"^  main\+0x([0-9a-f]+)", report.split("guest backtrace (innermost first):", 1)[1], re.M)]
+        self.assertGreater(len(frames), 1, report[:3000])
+        # First the start of the code that was compiled together: the function, or the one that calls it.
+        at = image.index(function)
+        back = [i + 4 for i in range(0, at, 4) if image[i:i + 4] == struct.pack("<I", 0x94000000 | (at - i) >> 2)]
+        self.assertEqual(len(back), 1)
+        self.assertTrue(frames[0] == at and back[0] in frames or back[0] - 0x400 < frames[0] < back[0], (hex(at), hex(back[0]), report[:3000]))
+
+    def test_files_of_another_program(self):
+        modules = self.modules("other")
+        name = os.path.join(modules, "main.module.bin")
+        with open(name, "r+b") as f:   # (the number that stands for the runtime's native functions)
+            f.seek(8)
+            f.write(b"\0" * 8)
+        status, said, lines, _report = self.start(modules)
+        self.assertNotEqual(status, 0)
+        self.assertEqual(lines, [])
+        self.assertIn("tools/dragoon.py", said)
+
+
+@unittest.skipIf(not LINUX or missing(PROGRAM, *GAME), missing(PROGRAM, *GAME) or "Linux only")
+class MadeUpGame(Starts, unittest.TestCase):
+    pass
+
+
+@unittest.skipIf(not_for_windows(WINDOWS_PROGRAM, *GAME), not_for_windows(WINDOWS_PROGRAM, *GAME))
+@unittest.skipUnless(os.path.exists(os.path.join(WINDOWS_OUT, dragoon.NOTE)), "build/ssbu.exe is not one with Dragoon")
+class MadeUpGameOnWindows(Starts, unittest.TestCase):
+    program = WINDOWS_PROGRAM
+    in_wine = WINE is not None
+
+
+@unittest.skipIf(missing(*GAME), missing(*GAME))
+class BackToTheRecompiledGame(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.mkdtemp(prefix="opensmash-dragoon-")
+        self.addCleanup(shutil.rmtree, self.folder, True)
+
+    def test_the_modules(self):
         tree = os.path.join(self.folder, "back")
-        game, dump = os.path.join(self.folder, "game"), os.path.join(tree, "dump")
+        game, dump = made_up_game(), os.path.join(tree, "dump")
         for part in ("exefs", "nro", "modules"):
             shutil.copytree(os.path.join(game, part), os.path.join(dump, part))
         with open(os.path.join(dump, "nro", "bases.txt"), encoding="utf-8") as f:
@@ -130,53 +223,76 @@ class MadeUpGame(unittest.TestCase):
         self.assertEqual([n for n in left if not n.endswith(".reloc.bin")], [])
         dragoon.make_way(tree)   # (nothing of Dragoon's is left: nothing to do)
 
-    def test_files_of_another_program(self):
-        modules = self.modules("other")
-        name = os.path.join(modules, "main.module.bin")
-        with open(name, "r+b") as f:   # (the number that stands for the runtime's native functions)
-            f.seek(8)
-            f.write(b"\0" * 8)
-        status, said, lines, _report = self.start(modules)
-        self.assertNotEqual(status, 0)
-        self.assertEqual(lines, [])
-        self.assertIn("tools/dragoon.py", said)
-
 
 LIBRARY = os.path.join(OUT, "dragoon", "release", "libdragoon_capi.a")
+WINDOWS_LIBRARY = os.path.join(WINDOWS_OUT, "dragoon", dragoon.WINDOWS, "release", "dragoon_capi.lib")
 
 
-@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("clang++") and os.path.exists(LIBRARY), "needs Linux, clang and the program")
-class Runner(unittest.TestCase):
+class Runs:
     """tests/dragoon/runner.cpp: native functions that go on with the game's own code, and those that compiled code calls."""
     @classmethod
     def setUpClass(cls):
-        folder = tempfile.mkdtemp(prefix="opensmash-dragoon-")
-        cls.addClassCleanup(shutil.rmtree, folder, True)
-        cls.program = os.path.join(folder, "runner")
-        header = os.path.join(dragoon.folder(), "crates", "dragoon-capi", "include")
-        r = subprocess.run(["clang++", "-std=c++20", "-O1", "-w", "-D_GNU_SOURCE", "-DSSBU_DRAGOON", "-I", "runtime", "-I", "runtime/linux/include", "-I", "runtime/macos/include",
-                            "-I", header, "tests/dragoon/runner.cpp", LIBRARY, "-lpthread", "-lm", "-ldl", "-o", cls.program], cwd=ROOT, capture_output=True, text=True)
-        if r.returncode:
-            raise AssertionError("runner.cpp did not build:\n" + r.stderr[-3000:])
+        cls.folder = tempfile.mkdtemp(prefix="opensmash-dragoon-")
+        cls.addClassCleanup(shutil.rmtree, cls.folder, True)
+        for command in cls.commands():
+            r = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+            if r.returncode:
+                raise AssertionError("runner.cpp did not build:\n" + r.stdout[-3000:] + r.stderr[-3000:])
+
+    def run_it(self, *arguments):
+        """(exit status, all it said)"""
+        return run([*self.program(), self.folder, *arguments], self.folder, SSBU_DRAGOON_AHEAD="0", **(wine() if self.in_wine else {}))
 
     def test_native_functions(self):
-        r = subprocess.run([self.program], capture_output=True, text=True, timeout=60)
-        self.assertEqual((r.returncode, r.stdout), (0, "0 failed\n"), r.stderr)
+        status, said = self.run_it()
+        self.assertEqual((status, said.splitlines()), (0, ["0 failed"]))
 
     def test_a_leaf_that_runs_the_guest_is_refused(self):
-        r = subprocess.run([self.program, "refused"], capture_output=True, text=True, timeout=60)
-        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
-        self.assertIn("the native function at 0x7100000100 is a leaf (dragoon_leaf), but it runs the guest's code at 0x7100000100", r.stdout)
+        status, said = self.run_it("refused")
+        self.assertEqual(status, 7, said)
+        self.assertIn("the native function at 0x7100000100 is a leaf (dragoon_leaf), but it runs the guest's code at 0x7100000100", said)
+
+
+@unittest.skipUnless(LINUX and shutil.which("clang++") and os.path.exists(LIBRARY), "needs Linux, clang and the program")
+class Runner(Runs, unittest.TestCase):
+    in_wine = False
+
+    @classmethod
+    def commands(cls):
+        flags = ["-O1", "-w", "-D_GNU_SOURCE", "-DSSBU_DRAGOON", "-I", "runtime", "-I", "runtime/linux/include", "-I", "runtime/macos/include",
+                 "-I", dragoon.include()]
+        shim = os.path.join(cls.folder, "win32.o")
+        return [["clang", *flags, "-c", "runtime/linux/win32.c", "-o", shim],
+                ["clang++", "-std=c++20", *flags, "tests/dragoon/runner.cpp", shim, LIBRARY, "-lpthread", "-lm", "-ldl",
+                 "-o", os.path.join(cls.folder, "runner")]]
+
+    def program(self):
+        return [os.path.join(self.folder, "runner")]
+
+
+@unittest.skipIf(not_for_windows(WINDOWS_LIBRARY), not_for_windows(WINDOWS_LIBRARY))
+class RunnerOnWindows(Runs, unittest.TestCase):
+    in_wine = WINE is not None
+
+    @classmethod
+    def commands(cls):
+        there = os.path.join(cls.folder, "runner")
+        libs = [WINDOWS_LIBRARY, *cc.SYSTEM_LIBS, *dragoon.SYSTEM_LIBS]
+        return [[cc.CLANG, *cc.BASE_CFLAGS, "/MT", "/O1", "/std:c++20", "/EHsc", "-DSSBU_DRAGOON", "/I", "runtime", "/I", dragoon.include(),
+                 "tests/dragoon/runner.cpp", "/Fo" + there + ".obj", "/Fe" + there + ".exe", *cc.LINK_FLAGS, "/link", *cc.LINK_OPTIONS, *libs]]
+
+    def program(self):
+        return [*([WINE] if self.in_wine else []), os.path.join(self.folder, "runner.exe")]
 
 
 class RollbackWrappers(unittest.TestCase):
-    """Without rollback most of runtime/hle_rb_wraps.c does nothing, so runtime/linux/dragoon_modules.c leaves those out."""
+    """Without rollback most of runtime/hle_rb_wraps.c does nothing, so runtime/dragoon_modules.c leaves those out."""
     def setUp(self):
         with open(os.path.join(ROOT, "runtime", "hle_rb_wraps.c"), encoding="utf-8") as f:
             self.wraps = f.read()
 
     def test_the_list(self):
-        with open(os.path.join(ROOT, "runtime", "linux", "dragoon_modules.c"), encoding="utf-8") as f:
+        with open(os.path.join(ROOT, "runtime", "dragoon_modules.c"), encoding="utf-8") as f:
             text = f.read()
         left_out = re.findall(r"0x(\w+)", re.search(r"static int only_for_rollback.*?\};", text, re.S).group())
         there = re.findall(r"^HLE_WRAP\((\w+)\)", self.wraps, re.M)
@@ -226,7 +342,7 @@ int main(void) {
         self.assertEqual(r.stdout, "1000000 1000000 156250 156250 1000000 1000000 77777777 22 0 22 1\n")
 
 
-@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("clang"), "needs Linux and clang")
+@unittest.skipUnless(LINUX and shutil.which("clang"), "needs Linux and clang")
 class WindowClosed(unittest.TestCase):
     """Closing the window ends the program with ExitProcess, which runs no exit handlers. The made-up game has no window, so
     this takes the function from runtime/linux/win32.c: only a good end may write the list for the next start."""
@@ -270,7 +386,30 @@ class Tools(unittest.TestCase):
         self.put("dump/nro/a.nro", when=3000)   # (another version of the plugin)
         self.assertFalse(dragoon.ready(self.tree, "a"))
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux only")
+    def test_the_programs(self):
+        """Which command makes a tree's program, and where it notes that it is one with Dragoon."""
+        for system, tool, out in ("linux", "build_linux.py", "build-linux"), ("win32", "dragoon.py", "build"):
+            with self.subTest(system), mock.patch.object(sys, "platform", system):
+                modules, program = dragoon.commands(self.tree, 4)
+                self.assertEqual([os.path.basename(modules[1]), os.path.basename(program[1])], ["dragoon.py", tool])
+                self.assertEqual(program[program.index("--out") + 1], os.path.join(self.tree, out))
+                self.assertFalse(dragoon.built_with_it(self.tree))
+                os.makedirs(os.path.join(self.tree, out), exist_ok=True)
+                self.put(f"{out}/{dragoon.NOTE}")
+                self.assertTrue(dragoon.built_with_it(self.tree))
+        with mock.patch.object(sys, "platform", "darwin"):
+            self.assertFalse(dragoon.built_with_it(self.tree))
+
+    def test_what_the_build_makes(self):
+        """tools/build_game.py: as asked, else as last time; the recompiled game on macOS."""
+        import build_game
+        for macos, last, asked, expected in ((False, False, None, False), (False, True, None, True), (False, False, True, True),
+                                             (False, True, False, False), (True, True, True, False)):
+            with self.subTest(macos=macos, last=last, asked=asked), mock.patch.object(build_game, "MACOS", macos), \
+                    mock.patch.object(dragoon, "built_with_it", lambda tree, last=last: last):
+                self.assertEqual(build_game.with_dragoon(types.SimpleNamespace(dragoon=asked)), expected)
+
+    @unittest.skipUnless(LINUX, "Linux only")
     def test_plugins_go_by_the_kind_of_program(self):
         import skyline
         self.assertFalse(dragoon.built_with_it(self.tree))

@@ -1,3 +1,4 @@
+#define _CRT_SECURE_NO_WARNINGS
 /* The tables of a module from its file (tools/dragoon.py writes it), in place of the g_module.c of a recompiled game. */
 #include <stdio.h>
 #include <stdlib.h>

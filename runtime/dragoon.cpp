@@ -6,28 +6,32 @@
  *
  * A run ends when the guest is back at the address that x30 had, with the stack pointer it had. This is a real address of the
  * game's code if a wrapper calls the original (HLE_WRAP): the game's unwinder must find it on the stack. */
+#define _CRT_SECURE_NO_WARNINGS
 #include <dragoon.h>
-#include <pthread.h>
+#include <windows.h>   /* (on Linux linux/include/windows.h) */
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
+#ifndef _WIN32
 #include <sys/resource.h>
 #include <sys/uio.h>
 #include <unistd.h>
-
-#include "dragoon_run.h"
-#include "fight_test.h"
-#include "cores.h"
+#include "linux/cores.h"
+#endif
 
 extern "C" {
-_Noreturn void rt_fatal(const char *fmt, ...);
+#include "host.h"
+}
+#include "dragoon_run.h"
+#include "fight_test.h"
+#undef ExitProcess   /* (dragoon_exit.h: this is where it is called) */
+
+extern "C" {
 void rt_unwind_jumpto(Cpu *c);
 void rt_inline_hook(Cpu *c, u64 at);
 int rt_code_patches_on(void);
 int test_fixed_clock(u64 lr);   /* (hle_fight_test.c) */
-void dragoon_wrapped_last(Cpu *c, u64 addr, GuestFn *orig);   /* (host.h) */
 GuestFn hle_longjmp, hle__longjmp;
 GuestFn hle_memcpy, hle_memmove, hle_memset, hle_memcmp, hle_memchr, hle_strlen, hle_strcmp, hle_strncmp, hle_strchr, hle_strcpy;
 }
@@ -40,11 +44,28 @@ static const dragoon_arm64_registers registers = {
     offsetof(Cpu, x), offsetof(Cpu, sp), offsetof(Cpu, v), offsetof(Cpu, flags), offsetof(Cpu, fpcr),
     offsetof(Cpu, fpsr), offsetof(Cpu, tpidr), offsetof(Cpu, tpidrro), offsetof(Cpu, exclusive), offsetof(Cpu, value)};
 
+/* Address space for a table of which little is used. table_part gives a part of it memory, zeroed the first time. (Linux does
+ * that by itself, but Windows counts all that could be touched.) */
+static u8 *table_space(size_t bytes) {
+    u8 *p = (u8 *)VirtualAlloc(NULL, bytes, MEM_RESERVE, PAGE_READWRITE);
+    if (!p) rt_fatal("no address space for Dragoon's tables");
+    return p;
+}
+
+static void table_part(u8 *part, size_t bytes) {
+    if (!VirtualAlloc(part, bytes, MEM_COMMIT, PAGE_READWRITE)) rt_fatal("no memory for Dragoon's tables");
+}
+
 /* ---- the game's code --------------------------------------------------------------- */
 /* Where the code ends in each 16 MB, or 0. Every module begins at such a boundary (host.c SLOT_SHIFT). */
 #define PARTS 256
 #define PART (DRAGOON_CODE_SIZE / PARTS)
 static u64 code_end[PARTS];
+
+/* A bit for each instruction (set_bit_at), in memory only where there is code: */
+static u8 *held;      /* there is something that makes the engine look whether the run ends there */
+static u8 *inlined;   /* the same: rt_inline_hook is called before it */
+#define BITS(bytes) ((bytes) / 4 / 8)   /* (how much that takes for so much code) */
 
 static inline bool in_window(u64 pc) { return pc - DRAGOON_CODE < DRAGOON_CODE_SIZE; }
 
@@ -60,6 +81,8 @@ static bool fetch(void *, u64 pc, u32 *word) {
 
 void dragoon_code(u64 start, u64 size) {
     if (!in_window(start) || !in_window(start + size) || start % PART) rt_fatal("code at %#llx, where Dragoon has none", (unsigned long long)start);
+    table_part(held + BITS(start - DRAGOON_CODE), BITS(size) + 1);
+    table_part(inlined + BITS(start - DRAGOON_CODE), BITS(size) + 1);
     for (u64 at = start; at < start + size; at += PART)
         __atomic_store_n(&code_end[(at - DRAGOON_CODE) / PART], start + size, __ATOMIC_RELEASE);
 }
@@ -98,12 +121,12 @@ static void write_known(void) {
     for (size_t i = 0; i < known_count; i++) if (!is_code(known[i])) pcs[n++] = known[i];
     qsort(pcs, n, sizeof *pcs, by_address);
     char path[1200];
-    snprintf(path, sizeof path, "%s.%d", known_path, (int)getpid());
+    snprintf(path, sizeof path, "%s.%d", known_path, (int)GetCurrentProcessId());
     FILE *f = fopen(path, "wb");
     if (f) {
         bool good = fwrite(pcs, sizeof *pcs, n, f) == n;
         good &= !fclose(f);
-        if (!good || rename(path, known_path)) remove(path);
+        if (!good || !MoveFileExA(path, known_path, MOVEFILE_REPLACE_EXISTING)) remove(path);
     }
     free(pcs);
 }
@@ -127,22 +150,49 @@ void dragoon_changed(u64 start, u64 size) { dragoon_invalidate(engine, start, si
 /* Host functions made as they are needed: `target(cpu, argument)`. */
 #define STUB 32
 #define STUBS (1u << 20)
-static u8 *stubs_written, *stubs_run;
+static u8 *stubs;
 static u32 stub_count;
 
 static GuestFn *stub(void (*target)(Cpu *, u64), u64 argument) {
     u32 i = __atomic_fetch_add(&stub_count, 1, __ATOMIC_RELAXED);
     if (i >= STUBS) rt_fatal("too many stubs for guest functions");
-    u8 *p = stubs_written + (size_t)i * STUB;
+    u8 *p = stubs + (size_t)i * STUB;
     memset(p, 0xCC, STUB);
+#ifdef _WIN32
+    p[0] = 0x48; p[1] = 0xBA; memcpy(p + 2, &argument, 8);   /* mov rdx, argument */
+#else
     p[0] = 0x48; p[1] = 0xBE; memcpy(p + 2, &argument, 8);   /* mov rsi, argument */
+#endif
     p[10] = 0x48; p[11] = 0xB8; memcpy(p + 12, &target, 8);  /* mov rax, target */
     p[20] = 0xFF; p[21] = 0xE0;                              /* jmp rax */
-    return (GuestFn *)(stubs_run + (size_t)i * STUB);
+    return (GuestFn *)p;
 }
 
 /* ---- running ---------------------------------------------------------------------------- */
 static thread_local Cpu *current;   /* whose guest code this thread runs, or ran last */
+
+#ifdef _WIN32
+/* Threads that have run guest code: a crash is reported by another thread than the one it happened on. */
+static struct { DWORD thread; Cpu **current; } seen[4096];
+static u32 seen_count;
+static thread_local bool noted;
+
+static void note_thread(void) {
+    noted = true;
+    u32 i = __atomic_fetch_add(&seen_count, 1, __ATOMIC_RELAXED);
+    if (i >= sizeof seen / sizeof *seen) return;   /* (reports go without) */
+    seen[i].current = &current;
+    __atomic_store_n(&seen[i].thread, GetCurrentThreadId(), __ATOMIC_RELEASE);
+}
+#endif
+
+/* (a function of its own: the caller may have changed threads since it last asked where `current` is) */
+static __attribute__((noinline)) void runs_here(Cpu *c) {
+    current = c;
+#ifdef _WIN32
+    if (!noted) note_thread();
+#endif
+}
 
 #define GOES_ON 1   /* (in Cpu.called: with the original. No function is there) */
 
@@ -167,10 +217,6 @@ static u64 maybe_back(void *patch, void *state, u64 pc) {
     return pc + 4;
 }
 
-/* A bit for each instruction: there is something that makes the engine look whether the run ends there. */
-static u8 *held;
-static u8 *inlined;   /* the same: rt_inline_hook is called before it */
-
 static bool bit_at(const u8 *bits, u64 addr) {
     u64 i = (addr - DRAGOON_CODE) / 4;
     return __atomic_load_n(&bits[i >> 3], __ATOMIC_ACQUIRE) >> (i & 7) & 1;
@@ -181,26 +227,26 @@ static void set_bit_at(u8 *bits, u64 addr) {
     __atomic_fetch_or(&bits[i >> 3], (u8)(1 << (i & 7)), __ATOMIC_RELEASE);
 }
 
-static pthread_mutex_t hooks = PTHREAD_MUTEX_INITIALIZER;   /* (what `held` and `inlined` say is what the engine has) */
+static SRWLOCK hooks = SRWLOCK_INIT;   /* (what `held` and `inlined` say is what the engine has) */
 
 static void hold(u64 back) {
     if (!is_code(back)) return;   /* (0, as from rt_call: the engine always comes back for that) */
     if (bit_at(held, back)) return;
-    pthread_mutex_lock(&hooks);
+    AcquireSRWLockExclusive(&hooks);
     if (!bit_at(held, back)) {
         if (!rt_native_at(back)) dragoon_hook_call(engine, back, maybe_back, NULL);   /* (else the engine stops there anyway) */
         set_bit_at(held, back);
     }
-    pthread_mutex_unlock(&hooks);
+    ReleaseSRWLockExclusive(&hooks);
 }
 
 void dragoon_inline(u64 addr) {
     if (!is_code(addr)) return;
-    pthread_mutex_lock(&hooks);
+    AcquireSRWLockExclusive(&hooks);
     set_bit_at(inlined, addr);
     dragoon_hook_stop(engine, addr, 1);   /* (also instead of a leaf: only go_on calls rt_inline_hook) */
     if (!rt_native_at(addr)) set_bit_at(held, addr);
-    pthread_mutex_unlock(&hooks);
+    ReleaseSRWLockExclusive(&hooks);
 }
 
 void dragoon_patches(const RtModule *mod) {
@@ -212,10 +258,10 @@ void dragoon_patches(const RtModule *mod) {
             st32(addr, p->words[0]);
             dragoon_changed(addr, 4);
         } else {
-            pthread_mutex_lock(&hooks);
+            AcquireSRWLockExclusive(&hooks);
             dragoon_hook_call(engine, addr, maybe_back, (void *)p);
             set_bit_at(held, addr);
-            pthread_mutex_unlock(&hooks);
+            ReleaseSRWLockExclusive(&hooks);
         }
     }
 }
@@ -264,7 +310,7 @@ static void system_instruction(Cpu *c, u64 pc) {
     case DRAGOON_ARM64_SYSTEM: {
         u64 next = c->pc;
         rt_svc(c, s.number);
-        current = c;
+        runs_here(c);
         c->pc = next;
         return;
     }
@@ -291,9 +337,9 @@ static void system_instruction(Cpu *c, u64 pc) {
 
 static void go_on(Cpu *c, const u64 back, const u64 bottom, bool original) {
     for (;;) {
-        if (original && bit_at(inlined, c->pc)) {
+        if (original && is_code(c->pc) && bit_at(inlined, c->pc)) {
             rt_inline_hook(c, c->pc);   /* (guest code, which may do anything) */
-            current = c;
+            runs_here(c);
         }
         dragoon_event e = original ? dragoon_run_original(engine, c) : dragoon_run(engine, c);
         original = false;
@@ -316,7 +362,7 @@ static void go_on(Cpu *c, const u64 back, const u64 bottom, bool original) {
         const u64 next = c->x[30];
         c->called = pc;
         fn(c);
-        current = c;   /* (another fiber may have run on this thread, or this one is on another thread now) */
+        runs_here(c);   /* (another fiber may have run on this thread, or this one is on another thread now) */
         if (went_on(c)) {
             c->pc = pc;
             original = true;
@@ -334,6 +380,37 @@ static void prepare(Cpu *c) {
     c->table = dragoon_table(engine);
 }
 
+/* go_on, until the run is over. False if a native function was left for the guest's code at *at instead: by a longjmp, or by a
+ * guest's exception (hle_unwind.c), to a frame of this run. */
+#ifdef _WIN32
+static int in_this_run(EXCEPTION_POINTERS *e, u64 bottom, u64 *at) {
+    const EXCEPTION_RECORD *r = e->ExceptionRecord;
+    if (r->ExceptionCode != RT_EH_CODE || r->NumberParameters < 2 || r->ExceptionInformation[1] >= bottom) return EXCEPTION_CONTINUE_SEARCH;
+    *at = r->ExceptionInformation[0];
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+static bool finish(Cpu *c, u64 back, u64 bottom, bool original, u64 *at) {
+    __try {
+        go_on(c, back, bottom, original);
+    } __except (in_this_run(GetExceptionInformation(), bottom, at)) {
+        return false;
+    }
+    return true;
+}
+#else
+static bool finish(Cpu *c, u64 back, u64 bottom, bool original, u64 *at) {
+    try {
+        go_on(c, back, bottom, original);
+        return true;
+    } catch (const RtEhSignal &e) {
+        if (e.sp >= bottom) throw;
+        *at = e.lp;
+        return false;
+    }
+}
+#endif
+
 static u32 deepest;   /* the most runs one inside another (dragoon_status: about right is enough) */
 
 static void run(Cpu *c, u64 at, bool original) {
@@ -344,22 +421,17 @@ static void run(Cpu *c, u64 at, bool original) {
     if (!c->table) prepare(c);
     if (depth > __atomic_load_n(&deepest, __ATOMIC_RELAXED)) __atomic_store_n(&deepest, depth, __ATOMIC_RELAXED);
     hold(back);
-    current = c;
+    runs_here(c);
     c->pc = at;
     for (;;) {
         c->back = back;
         c->bottom = bottom;
         c->depth = depth;
         c->called = 0;
-        try {
-            go_on(c, back, bottom, original);
-            break;
-        } catch (const RtEhSignal &e) {   /* (a longjmp or a guest's exception that passed native functions) */
-            if (e.sp >= bottom) throw;
-            current = c;
-            c->pc = e.lp;
-            original = false;
-        }
+        if (finish(c, back, bottom, original, &at)) break;
+        runs_here(c);
+        c->pc = at;
+        original = false;
     }
     c->back = outer_back;
     c->bottom = outer_bottom;
@@ -369,11 +441,22 @@ static void run(Cpu *c, u64 at, bool original) {
 static void enter(Cpu *c, u64 at) { run(c, at, false); }
 static void enter_original(Cpu *c, u64 at) { run(c, at, true); }
 
-static GuestFn **entered;   /* dragoon_enter's stub for each instruction that has one */
+/* dragoon_enter's stub for each instruction that has one, in pieces that are made when they are needed */
+#define PIECE 4096
+static GuestFn **entered[DRAGOON_CODE_SIZE / 4 / PIECE];
 
 GuestFn *dragoon_enter(u64 addr) {
     if (!is_code(addr)) rt_fatal("indirect call to %#llx, which is not code", (unsigned long long)addr);
-    GuestFn **at = &entered[(addr - DRAGOON_CODE) / 4], *fn = __atomic_load_n(at, __ATOMIC_ACQUIRE);
+    const u64 i = (addr - DRAGOON_CODE) / 4;
+    GuestFn **piece = __atomic_load_n(&entered[i / PIECE], __ATOMIC_ACQUIRE);
+    if (!piece) {
+        GuestFn **other = NULL, **made = (GuestFn **)calloc(PIECE, sizeof *made);
+        if (!made) rt_fatal("no memory for Dragoon's tables");
+        const bool first = __atomic_compare_exchange_n(&entered[i / PIECE], &other, made, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        if (!first) free(made);
+        piece = first ? made : other;
+    }
+    GuestFn **at = &piece[i % PIECE], *fn = __atomic_load_n(at, __ATOMIC_ACQUIRE);
     if (fn) return fn;
     fn = stub(enter, addr);
     GuestFn *none = NULL;
@@ -384,7 +467,7 @@ GuestFn *dragoon_original(u64 addr) { return stub(enter_original, addr); }
 
 void dragoon_last(Cpu *c, GuestFn *orig) {
     const u8 *p = (const u8 *)orig;
-    if (p - stubs_run >= 0 && p - stubs_run < (ptrdiff_t)STUBS * STUB && c->called) {
+    if (p - stubs >= 0 && p - stubs < (ptrdiff_t)STUBS * STUB && c->called) {
         u64 at;
         void (*target)(Cpu *, u64);
         memcpy(&at, p + 2, 8);
@@ -407,19 +490,35 @@ GuestFn *dragoon_wrapper(void (*wrap)(Cpu *, GuestFn *), GuestFn *orig) {
 }
 
 /* ---- reports ------------------------------------------------------------------------------ */
-/* (also from a signal handler, and with a stack that is not one: takes no lock and does not fault) */
-static bool read_pair(u64 at, u64 out[2]) {
-    struct iovec to = {out, 16}, from = {RT_HOST(at), 16};
-    return !(at & 7) && process_vm_readv(getpid(), &to, 1, &from, 1, 0) == 16;
+/* (also from a signal handler or about a stopped thread, and with a stack that is not one: takes no lock and does not fault) */
+static bool read_there(const void *at, void *out, size_t bytes) {
+#ifdef _WIN32
+    SIZE_T done;
+    return ReadProcessMemory(GetCurrentProcess(), at, out, bytes, &done) && done == bytes;
+#else
+    struct iovec to = {out, bytes}, from = {(void *)at, bytes};
+    return process_vm_readv(getpid(), &to, 1, &from, 1, 0) == (ssize_t)bytes;
+#endif
 }
 
-int dragoon_frames(u64 *pcs, int max) {
-    const Cpu *c = current;
-    if (!c || max < 2) return 0;
+int dragoon_frames(u32 thread, u64 *pcs, int max) {
+    Cpu *c = current;
+#ifdef _WIN32
+    if (thread && thread != GetCurrentThreadId()) {
+        u32 i = __atomic_load_n(&seen_count, __ATOMIC_RELAXED);
+        if (i > sizeof seen / sizeof *seen) i = sizeof seen / sizeof *seen;
+        while (i && __atomic_load_n(&seen[i - 1].thread, __ATOMIC_ACQUIRE) != thread) i--;   /* (the last: numbers are used again) */
+        if (!i || !read_there(seen[i - 1].current, &c, sizeof c)) return 0;
+    }
+#else
+    (void)thread;
+#endif
+    u64 x[2], pc, frame[2];
+    if (!c || max < 2 || !read_there(&c->x[29], x, sizeof x) || !read_there(&c->pc, &pc, sizeof pc)) return 0;
     int n = 0;
-    pcs[n++] = c->pc;
-    if (is_code(c->x[30]) && c->x[30] != c->pc) pcs[n++] = c->x[30];
-    for (u64 fp = c->x[29], frame[2]; n < max && read_pair(fp, frame); fp = frame[0]) {
+    pcs[n++] = pc;
+    if (is_code(x[1]) && x[1] != pc) pcs[n++] = x[1];
+    for (u64 fp = x[0]; n < max && !(fp & 7) && read_there(RT_HOST(fp), frame, sizeof frame); fp = frame[0]) {
         if (is_code(frame[1]) && frame[1] != pcs[n - 1]) pcs[n++] = frame[1];
         if (frame[0] <= fp) break;
     }
@@ -449,52 +548,63 @@ static void end_once(void) {
 
 /* (two threads may end the program at once: the second waits, or the first one's file would not be finished) */
 void dragoon_end(void) {
-    static pthread_once_t once = PTHREAD_ONCE_INIT;
-    if (engine) pthread_once(&once, end_once);
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static bool done;
+    AcquireSRWLockExclusive(&lock);
+    if (engine && !done) end_once();
+    done = true;
+    ReleaseSRWLockExclusive(&lock);
 }
 
-static void *reserve(size_t bytes) {
-    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (p == MAP_FAILED) rt_fatal("no address space for Dragoon's tables");
-    return p;
+#ifdef _WIN32
+_Noreturn void dragoon_exit(unsigned code) {
+    if (!code) dragoon_end();
+    ExitProcess(code);
 }
+#endif
 
-/* (on a thread of its own, whose lower priority the engine's threads get from it) */
-static void *start_engine(void *options) {
+/* Each of the engine's threads: nobody waits for them. */
+static void begin(void *) {
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+#else
     setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
     rt_cores_any();
-    return dragoon_arm64_new((const dragoon_options *)options, &registers, DRAGOON_CODE);
+#endif
 }
 
 static int flush_ms;
 
 /* (for tests: no code may count on staying where it is. With less time than the code of one exception takes to compile, 15 ms or
  * so, the game hardly gets on) */
-static void *flush_again(void *none) {
+static DWORD WINAPI flush_again(void *) {
     for (;;) {
-        usleep((useconds_t)flush_ms * 1000);
+        Sleep((DWORD)flush_ms);
         dragoon_flush(engine);
     }
-    return none;
+    return 0;
+}
+
+static bool has_avx2(void) {
+#ifdef _WIN32
+    return IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE);
+#else
+    return __builtin_cpu_supports("x86-64-v3");
+#endif
 }
 
 void dragoon_start(const char *dir) {
-    if (!__builtin_cpu_supports("x86-64-v3")) rt_fatal("Dragoon needs a processor with AVX2. The recompiled game doesn't (--no-dragoon)");
-    held = (u8 *)reserve(DRAGOON_CODE_SIZE / 4 / 8);
-    inlined = (u8 *)reserve(DRAGOON_CODE_SIZE / 4 / 8);
-    entered = (GuestFn **)reserve(DRAGOON_CODE_SIZE / 4 * sizeof *entered);
-    int fd = memfd_create("guest function stubs", MFD_CLOEXEC);
-    size_t bytes = (size_t)STUBS * STUB;
-    if (fd >= 0 && !ftruncate(fd, (off_t)bytes)) {
-        stubs_written = (u8 *)mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        stubs_run = (u8 *)mmap(NULL, bytes, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
-    }
-    if (!stubs_written || stubs_written == MAP_FAILED || stubs_run == MAP_FAILED) rt_fatal("no executable memory");
-    close(fd);
+    if (!has_avx2()) rt_fatal("Dragoon needs a processor with AVX2. The recompiled game doesn't (--no-dragoon)");
+    held = table_space(BITS(DRAGOON_CODE_SIZE));
+    inlined = table_space(BITS(DRAGOON_CODE_SIZE));
+    stubs = (u8 *)VirtualAlloc(NULL, (size_t)STUBS * STUB, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    if (!stubs) rt_fatal("no executable memory");
 
     const char *threads = getenv("SSBU_DRAGOON_AHEAD");   /* 0: everything is compiled when it is first run */
-    long cores = sysconf(_SC_NPROCESSORS_ONLN);
-    ahead = threads ? (u32)atoi(threads) : cores < 4 ? 1 : cores < 24 ? (u32)cores / 2 : 12;
+    SYSTEM_INFO system;
+    GetSystemInfo(&system);
+    const u32 cores = system.dwNumberOfProcessors;
+    ahead = threads ? (u32)atoi(threads) : cores < 4 ? 1 : cores < 24 ? cores / 2 : 12;
     if (ahead > 64) ahead = 64;
     const char *mb = getenv("SSBU_DRAGOON_MB");   /* for machine code: everything is compiled anew when it is full */
     u64 size = mb && atoi(mb) > 0 ? (u64)atoi(mb) : 1536;
@@ -504,14 +614,12 @@ void dragoon_start(const char *dir) {
     options.fetch = fetch;
     options.memory = (size < 2047 ? size : 2047) << 20;
     options.threads = ahead;
-    pthread_t starts;
-    void *made = NULL;
-    if (!pthread_create(&starts, NULL, start_engine, &options)) pthread_join(starts, &made);
-    engine = (dragoon_engine *)made;
+    options.begin = begin;
+    engine = dragoon_arm64_new(&options, &registers, DRAGOON_CODE);
     if (!engine) rt_fatal("Dragoon did not start");
     read_known(dir);
     atexit(dragoon_end);
     const char *flush = getenv("SSBU_DRAGOON_FLUSH_MS");
     flush_ms = flush ? atoi(flush) : 0;
-    if (flush_ms > 0) pthread_create(&starts, NULL, flush_again, NULL);
+    if (flush_ms > 0) CloseHandle(CreateThread(NULL, 0, flush_again, NULL, 0, NULL));
 }

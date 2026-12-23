@@ -68,10 +68,29 @@ def _find_toolchain():
     for root in (os.environ.get("ProgramFiles", r"C:\Program Files"),):
         for clang in glob.glob(os.path.join(root, "LLVM", "bin", "clang-cl.exe")):
             return clang, None, "LLVM's installer (Program Files), with Visual Studio's C runtime and Windows SDK"
+    if os.name != "nt" and msvc is not None:   # (for Windows, but not on it: tools/dragoon.py --windows)
+        return "clang-cl", DEPS_MSVC, "clang-cl on the PATH with deps/msvc"
     return "clang-cl", None, "clang-cl on the PATH"
 
 
+def _any_case(root):
+    """Off Windows: an overlay (LLVM's, for clang-cl and lld-link) of a folder in which capitals don't matter. Microsoft's
+    headers and libraries name each other as they like. Its path."""
+    def folder(path, name):
+        with os.scandir(path) as there:
+            inside = [folder(e.path, e.name) if e.is_dir() else {"type": "file", "name": e.name, "external-contents": e.path}
+                      for e in sorted(there, key=lambda e: e.name)]
+        return {"type": "directory", "name": name, "contents": inside}
+    path = os.path.join(root, "any-case.yaml")
+    if not os.path.isfile(path) or os.path.getmtime(path) < os.path.getmtime(os.path.join(root, "windowsmash.json")):
+        text = json.dumps({"version": 0, "case-sensitive": "false", "roots": [folder(root, root)]})
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+    return path
+
+
 CLANG, WINSYSROOT, TOOLCHAIN = _find_toolchain()
+ANY_CASE = _any_case(WINSYSROOT) if WINSYSROOT and os.name != "nt" else None
 # The instruction set (tools/isa.py): avx2, or x86-64-v2 for older processors; why, in words; and
 # whether SSBU_ISA chose it (build/isa.txt keeps that for the next build).
 ISA, ISA_TOLD, ISA_WHY = isa.target(os.path.join(ROOT, "build"))
@@ -81,7 +100,8 @@ ISA, ISA_TOLD, ISA_WHY = isa.target(os.path.join(ROOT, "build"))
 def base_cflags(target):
     """BASE_CFLAGS for an instruction set (tools/isa.py)."""
     return ["/nologo", *isa.CLANG_CL[target], "-fno-strict-aliasing", "/clang:-ffp-contract=off", "-w",
-            *(["/winsysroot", WINSYSROOT] if WINSYSROOT else [])]
+            *(["/winsysroot", WINSYSROOT] if WINSYSROOT else []),
+            *(["-Xclang", "-ivfsoverlay", "-Xclang", ANY_CASE] if ANY_CASE else [])]
 
 
 BASE_CFLAGS = base_cflags(ISA)
@@ -103,8 +123,9 @@ GAME_CFLAGS = [*BASE_CFLAGS, "/I", RUNTIME]
 # hides this).
 def link_flags(root):
     """(LINK_FLAGS, LINK_OPTIONS) for a system root, or for None."""
-    lld = ["-fuse-ld=lld"] if os.path.exists(os.path.join(os.path.dirname(CLANG), "lld-link.exe")) else []
-    return (lld + (["/winsysroot", root] if root else []), ["/winsysroot:" + root] if root else [])
+    lld = ["-fuse-ld=lld"] if ANY_CASE or os.path.exists(os.path.join(os.path.dirname(CLANG), "lld-link.exe")) else []
+    return (lld + (["/winsysroot", root] if root else []),
+            (["/winsysroot:" + root] if root else []) + (["/vfsoverlay:" + ANY_CASE] if ANY_CASE else []))
 
 
 LINK_FLAGS, LINK_OPTIONS = link_flags(WINSYSROOT)
@@ -297,8 +318,8 @@ def manifest_res(path):
     return path
 
 
-def link(objs, exe, options=()):
-    """Link objects into an executable; `options` go to the linker. The codec libraries built
+def link(objs, exe, options=(), libs=()):
+    """Link objects into an executable; `options` go to the linker, `libs` are more libraries. The codec libraries built
     from third_party/ are made first if they are missing or stale (a few seconds)."""
     if BUILT_CODECS:
         codec_libs.build(BUILT_CODECS, log=lambda m: print(m, flush=True), target=ISA)
@@ -307,7 +328,7 @@ def link(objs, exe, options=()):
     for inputs in ([*objs, res], objs):   # (a linker that takes no .res still links: without the manifest)
         write_response_file(rsp, inputs)
         r = subprocess.run(link_command(rsp, exe, ["/HIGHENTROPYVA:NO", "/MANIFEST:NO", "/OPT:REF", "/OPT:NOICF",
-                                                   *link_map(exe), *options], EXTRA_LIBS),
+                                                   *link_map(exe), *options], [*EXTRA_LIBS, *libs]),
                            capture_output=True, text=True)
         if not r.returncode:
             break

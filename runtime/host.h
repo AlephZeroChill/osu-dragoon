@@ -2,6 +2,7 @@
 #pragma once
 #include <windows.h>
 
+#include "dragoon_exit.h"
 #include "module.h"
 
 /* ---- guest address space ---------------------------------------------------------
@@ -70,6 +71,9 @@ const char *rt_describe(u64 guest_addr, char *buf, size_t n);   /* "module+0x123
 void rt_backtrace(void);
 void rt_backtrace_thread(HANDLE thread, int max_frames);   /* another thread's guest frames */
 void kernel_dump_threads(void);
+/* The host exception that takes a guest's frame to its landing pad (hle_unwind.c; on Linux linux/eh.cpp) */
+_Noreturn void rt_eh_raise(u64 lp, u64 sp);
+#define RT_EH_CODE 0xE0E4C5A0u   /* (Windows: with lp and sp) */
 _Noreturn void rt_fatal(const char *fmt, ...);         /* message + guest backtrace, then exit */
 extern int rt_trace;
 extern const char *rt_data_dir;                        /* where the module images (and romfs.cfg) live */

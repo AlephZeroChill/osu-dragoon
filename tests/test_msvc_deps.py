@@ -460,7 +460,10 @@ class ToolchainChoiceTests(unittest.TestCase):
         # (the module's own choice on this PC: /winsysroot exactly when deps\msvc is used)
         self.assertEqual('/winsysroot' in cc.BASE_CFLAGS, cc.WINSYSROOT is not None)
         self.assertEqual('/winsysroot' in cc.LINK_FLAGS, cc.WINSYSROOT is not None)   # (clang-cl's, for the link: test_link_command)
-        self.assertEqual(cc.LINK_OPTIONS, ['/winsysroot:' + cc.WINSYSROOT] if cc.WINSYSROOT else [])
+        # (off Windows also what makes capitals not matter in there)
+        self.assertEqual(cc.LINK_OPTIONS, (['/winsysroot:' + cc.WINSYSROOT] if cc.WINSYSROOT else [])
+                         + (['/vfsoverlay:' + cc.ANY_CASE] if cc.ANY_CASE else []))
+        self.assertEqual(cc.ANY_CASE is not None, cc.WINSYSROOT is not None and os.name != 'nt')
         self.assertTrue(set(cc.BASE_CFLAGS) <= set(cc.CFLAGS))
 
 

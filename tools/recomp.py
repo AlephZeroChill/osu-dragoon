@@ -1633,15 +1633,17 @@ def library_touch(lib, objs):
     library_stamp(lib, objs)
 
 
-def link(dirs, exe, rt_dir=None, steps=None):
+def link(dirs, exe, rt_dir=None, steps=None, jit=None):
     """Compile the host runtime and link it with the given module build directories. The
     runtime's objects go to rt_dir (default: rt beside the exe). steps: the build's ladder.Ladder
     (a runtime file the compiler crashed on is in its report), else one of its own, whose report
     is said once the runtime is compiled (and written beside the exe). With GAME_DLL the modules
     are linked into game_dll.DLL beside the exe instead, with the library's side of the interface
     (game_tables.c) and the NROs' list, and the exe is the runtime with the program's side
-    (game_funcs.c): tools/game_dll.py. The game's objects are the same either way."""
+    (game_funcs.c): tools/game_dll.py. The game's objects are the same either way. jit: Dragoon's
+    library. The program is then the runtime with it, and there are no modules (tools/dragoon.py --windows)."""
     import cc
+    import dragoon
     import build_commit   # (here, not at the top: link is not part of the generator's fingerprint, modcache DRIVER_ONLY)
     t0 = time.time()
     rt_dir = os.path.abspath(rt_dir or os.path.join(os.path.dirname(exe), "rt"))   # (one spelling: its objects' keys name it)
@@ -1661,8 +1663,11 @@ def link(dirs, exe, rt_dir=None, steps=None):
             jobs.setdefault(None if flags is None else tuple(flags), []).append((src, obj, opt))
     rt_flags = [*cc.CFLAGS, "/D" + game_dll.DEFINE] if GAME_DLL else None   # (its runtime loads the library: runtime/host.c)
     sources = [n for n in os.listdir(cc.RUNTIME) if re.fullmatch(r"(host|kernel|gpu\w*|hle\w*|ipc\w*|debug\w*|net\w*)\.c", n)]
+    if jit:
+        rt_flags = [*cc.CFLAGS, "/DSSBU_DRAGOON", "/I", dragoon.include()]
+        sources += dragoon.SOURCES
     for n in sources:
-        want(os.path.join(cc.RUNTIME, n), os.path.join(rt_dir, n[:-2] + ".obj"), "/O2", rt_flags)
+        want(os.path.join(cc.RUNTIME, n), os.path.join(rt_dir, os.path.splitext(n)[0] + ".obj"), "/O2", rt_flags)
     # BC7 and the other block formats, decoded on the CPU for UI icons (runtime/gpu_d3d11.c). Found beside
     # the runtime being built (cc.RUNTIME's tree), not the checkout's, so a runtime elsewhere (a test's) has its own.
     decode_src = os.path.join(os.path.dirname(os.path.abspath(cc.RUNTIME)), "ssbu-recomp", "runtime", "tex_decode.c")
@@ -1700,11 +1705,16 @@ def link(dirs, exe, rt_dir=None, steps=None):
     write_if_changed(kind_room, f"const int rt_main_kind_room = {main_kind_room(dirs):#x};\n")
     want(kind_room, kind_room[:-2] + ".obj", "/O1", rt_flags)
     funcs, tables = os.path.join(rt_dir, game_dll.FUNCS), os.path.join(rt_dir, game_dll.TABLES)
-    if GAME_DLL:   # (the program's side of the interface, and the library's, compiled as the game is)
+    if GAME_DLL or jit:   # (the program's side of the interface)
         write_if_changed(funcs, game_dll.funcs_text(cc.RUNTIME))
-        write_if_changed(tables, game_dll.tables_text(cc.RUNTIME))
         want(funcs, funcs[:-2] + ".obj", "/O1", rt_flags)
+    if GAME_DLL:   # (and the library's, compiled as the game is)
+        write_if_changed(tables, game_dll.tables_text(cc.RUNTIME))
         want(tables, tables[:-2] + ".obj", "/O1", cc.GAME_CFLAGS)
+    natives = os.path.join(rt_dir, dragoon.RUNTIME)
+    if jit:
+        write_if_changed(natives, dragoon.runtime_text(cc.RUNTIME))
+        want(natives, natives[:-2] + ".obj", "/O1", rt_flags)
     game_lib = os.path.join(os.path.dirname(os.path.abspath(exe)), game_dll.DLL)
     library_side = {nro_table[:-2] + ".obj", tables[:-2] + ".obj"}
     every = [job for group in jobs.values() for job in group]
@@ -1755,7 +1765,7 @@ def link(dirs, exe, rt_dir=None, steps=None):
         print(f"FAILED {os.path.basename(src)}:\n{err[:4000]}")
     if failures:
         return False
-    objs = [os.path.join(rt_dir, n[:-2] + ".obj") for n in sources] + [check, table[:-2] + ".obj", kind_room[:-2] + ".obj"]
+    objs = [os.path.join(rt_dir, os.path.splitext(n)[0] + ".obj") for n in sources] + [check, table[:-2] + ".obj", kind_room[:-2] + ".obj"]
     if os.path.isfile(decode_src):
         objs.append(decode_obj)
     objs.append(nro_table[:-2] + ".obj")   # (last: a --game-dll build moves it into the library)
@@ -1764,7 +1774,17 @@ def link(dirs, exe, rt_dir=None, steps=None):
     if os.path.exists(game_lib) and not kept:   # (a --game-dll build's: made again below, or not wanted)
         os.remove(game_lib)
         library_stamp(game_lib, None)
-    if GAME_DLL:   # (the NROs' list is the library's)
+    beside = os.path.dirname(os.path.abspath(exe))
+    note = os.path.join(beside, dragoon.NOTE)
+    if os.path.exists(note):   # (the same)
+        os.remove(note)
+    if not jit and beside == os.path.join(ROOT, "build"):
+        dragoon.make_way(ROOT)
+    if jit:   # (it finds the NROs itself)
+        cc.link(objs[:-1] + [funcs[:-2] + ".obj", natives[:-2] + ".obj"], exe, libs=[jit, *dragoon.SYSTEM_LIBS])
+        build_commit.record(exe)
+        dragoon.write_note(note)
+    elif GAME_DLL:   # (the NROs' list is the library's)
         objs = objs[:-1] + [funcs[:-2] + ".obj"]
         cc.link(objs, exe)
         if kept:

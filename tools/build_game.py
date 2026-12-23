@@ -1233,7 +1233,7 @@ def build_is_current(dll=False, with_dragoon=False):
     none (the builds remove it when they link the game into the program). with_dragoon (--dragoon): a
     program with Dragoon, newer than Dragoon's sources too; without it, one with the recompiled game."""
     import dragoon
-    if dragoon.built_with_it(ROOT) != with_dragoon:
+    if os.path.isfile(os.path.join(os.path.dirname(EXE), dragoon.NOTE)) != with_dragoon:
         return False
     library = game_library()
     if not os.path.isfile(EXE) or os.path.isfile(library) != dll:
@@ -1595,8 +1595,8 @@ def check_dragoon():
     if not os.path.isfile(os.path.join(where, "crates", "dragoon-capi", "Cargo.toml")):
         raise Failed(f"Dragoon isn't in {where}. Put its folder there, or name it in SSBU_DRAGOON_DIR (docs/DRAGOON.md).")
     if not shutil.which("cargo"):
-        raise Failed("cargo not found: Dragoon is written in Rust and built with it (https://rustup.rs, or your "
-                     "distribution's packages).")
+        raise Failed("cargo not found: Dragoon is written in Rust and built with it (https://rustup.rs" + (
+                     ", or your distribution's packages)." if LINUX else "). Then run this again in a new window."))
     import isa
     if isa.target(os.path.dirname(EXE))[0] != "avx2":
         raise Failed("Dragoon needs a processor with AVX2. Build the recompiled game (--no-dragoon).")
@@ -1607,7 +1607,7 @@ def with_dragoon(a):
     """Whether to build the game with Dragoon: as asked, else as it was built last."""
     import dragoon
     asked = getattr(a, "dragoon", None)
-    return LINUX and (dragoon.built_with_it(ROOT) if asked is None else asked)
+    return not MACOS and (dragoon.built_with_it(ROOT) if asked is None else asked)
 
 
 def build(a):
@@ -1776,7 +1776,7 @@ def build(a):
         log("  not now (--prepare-only): everything the build needs is ready")
         online_files(log)   # (issue #389: a prepare-only run, an update's, left them out)
         return
-    dll = getattr(a, "game_dll", False)
+    dll = getattr(a, "game_dll", False) and not jit   # (the installer asks for a library whatever the kind of the last build)
     if build_is_current(dll, jit):
         log(f"  {exe} is newer than everything it is built from: nothing to do (delete it to build again)")
     else:
@@ -1795,14 +1795,22 @@ def build(a):
             jobs, gen_jobs = jobs_for_pc(gb, os.cpu_count(), budget) if gb else (4, 4)
             log(f"  {jobs} jobs at a time, for {gb:.0f} GB of RAM" + (f" and {os.cpu_count()} processor threads" if jobs != gen_jobs else "")
                 if gb else f"  {jobs} jobs at a time (the RAM size is unknown)")
+        if not LINUX and not MACOS:
+            import cc
+            if not cc.SDL3_DLL:
+                log("  (no SDL3 in deps\\SDL3: Xbox controllers and the keyboard only - setup guide's SDL3 step)")
         if LINUX:
             build_linux_program(jobs, dll, gen_jobs, jit)
         elif MACOS:
             build_mac_program(jobs, dll)
+        elif jit:
+            import dragoon
+            modules, program = dragoon.commands(ROOT, jobs)
+            log("  the game's modules, for Dragoon:")
+            run(modules, "The game's code could not be read (see above).")
+            log("  the program:")
+            run(program, "The build failed (see above).")
         else:
-            import cc
-            if not cc.SDL3_DLL:
-                log("  (no SDL3 in deps\\SDL3: Xbox controllers and the keyboard only - setup guide's SDL3 step)")
             log("  the first build takes from 30 minutes to a few hours, later ones minutes unless the compiler, its flags or "
                 "runtime/recomp.h changed; if it stops, run this again to carry on")
             prebuilt_runtime_first(dll)
@@ -1924,7 +1932,7 @@ def main():
     ap.add_argument("--game-dll", action="store_true",
                     help="link the game's modules into a library of their own beside the program, which the program "
                          "loads at start, rather than into the program (tools/game_dll.py)")
-    if LINUX:
+    if not MACOS:
         ap.add_argument("--dragoon", action=argparse.BooleanOptionalAction, default=None,
                         help="compile the game's code while it runs, with Dragoon, rather than ahead of time as C: no long "
                              "build (docs/DRAGOON.md; default: as it was built last)")

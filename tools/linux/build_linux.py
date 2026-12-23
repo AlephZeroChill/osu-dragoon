@@ -82,7 +82,6 @@ GAME_DLL = "--game-dll" in sys.argv
 # repository (DRAGOON_DIR), and the game's modules are data that tools/dragoon.py writes.
 DRAGOON = "--dragoon" in sys.argv
 DRAGOON_DIR = dragoon.folder()
-DRAGOON_FILES = {"dragoon.cpp", "dragoon_modules.c"}   # (of runtime/linux: only in such a program)
 DRAGOON_NOTE = os.path.join(OUT, dragoon.NOTE)
 GAME_DLL_FLAGS = ["-fPIC", "-fvisibility=hidden"]
 LIBRARY = os.path.join(OUT, game_dll.SO)
@@ -91,7 +90,7 @@ if GAME_DLL:
     RUNTIME_DEFINES = RUNTIME_DEFINES + ["-D" + game_dll.DEFINE]
 if DRAGOON:
     RUNTIME_DEFINES = RUNTIME_DEFINES + ["-DSSBU_DRAGOON"]
-    RUNTIME_INCLUDES = RUNTIME_INCLUDES + ["-I", os.path.join(DRAGOON_DIR, "crates", "dragoon-capi", "include")]
+    RUNTIME_INCLUDES = RUNTIME_INCLUDES + ["-I", dragoon.include()]
 # Each job's estimated compile in seconds, by its source, for the progress bar (tools/progress.py).
 # A game file's grows with its size and with the square of its biggest function, as on Windows
 # (progress.clang_cost, measured with this build), or is what it took last time (compile_times.json:
@@ -280,7 +279,8 @@ def runtime_sources():
     sources = [os.path.join(RUNTIME, n) for n in sorted(os.listdir(RUNTIME))
                if re.fullmatch(r"(host|kernel|gpu\w*|hle\w*|ipc\w*|net\w*|debug_watchdog|debug_perf_session)\.c", n)]
     sources += [os.path.join(RUNTIME, "linux", n) for n in sorted(os.listdir(os.path.join(RUNTIME, "linux")))
-                if n.endswith((".c", ".cpp")) and (DRAGOON or n not in DRAGOON_FILES)]
+                if n.endswith((".c", ".cpp"))]
+    sources += [os.path.join(RUNTIME, n) for n in dragoon.SOURCES] if DRAGOON else []
     # ssbu-recomp's block-texture decoder (gpu_d3d11.c's tex_decode_rgba8), as tools/recomp.py links it
     decode = os.path.join(os.path.dirname(RUNTIME), "ssbu-recomp", "runtime", "tex_decode.c")
     if os.path.isfile(decode):
@@ -317,9 +317,7 @@ def runtime_jobs():
         if os.path.exists(os.path.join(rt_out, name)):
             os.remove(os.path.join(rt_out, name))
     if DRAGOON:   # (which native functions there are, as a --game-dll program has them, and the number that stands for that)
-        for name, text in ((game_dll.FUNCS, game_dll.funcs_text(RUNTIME)),
-                           ("dragoon_runtime.c", '#include "recomp.h"\n\nconst u64 rt_dragoon_runtime = '
-                                                 f"{dragoon.runtime_id(RUNTIME):#x}ull;\n")):
+        for name, text in ((game_dll.FUNCS, game_dll.funcs_text(RUNTIME)), (dragoon.RUNTIME, dragoon.runtime_text(RUNTIME))):
             src = os.path.join(GEN, name)
             write_if_changed(src, text)
             want((src, os.path.join(rt_out, name[:-2] + ".o"), "-O1", RUNTIME_INCLUDES + RUNTIME_DEFINES))
@@ -478,9 +476,7 @@ def link():
         dragoon.make_way(PORT)
     exe = os.path.join(OUT, "ssbu")
     rsp = exe + ".rsp"
-    extra = [dragoon_library()] if DRAGOON else []
-    if None in extra:
-        return False
+    extra = [dragoon.library(os.path.join(OUT, "dragoon"))] if DRAGOON else []
     with open(rsp, "w") as f:
         f.write("\n".join('"%s"' % o.replace("\\", "/") for o in objs))
     t0 = time.time()
@@ -508,20 +504,9 @@ def link():
         import build_commit
         build_commit.record(exe)
     if DRAGOON:
-        with open(DRAGOON_NOTE, "w", newline="\n") as f:
-            f.write(f"Dragoon {dragoon.commit(DRAGOON_DIR)}\n")
+        dragoon.write_note(DRAGOON_NOTE)
     print(f"linked {len(objs)} objects into {exe} ({os.path.getsize(exe) / 1048576:,.0f} MB) in {time.time() - t0:,.0f}s")
     return library is None or link_library(library)
-
-
-def dragoon_library():
-    """--dragoon: Dragoon's library, built by Cargo if need be (its tests and other parts are not), or None."""
-    target = os.path.join(OUT, "dragoon")
-    r = subprocess.run(["cargo", "build", "--quiet", "--release", "--package", "dragoon-capi", "--target-dir", target], cwd=DRAGOON_DIR)
-    if r.returncode:
-        print(f"Dragoon did not build in {DRAGOON_DIR} (SSBU_DRAGOON_DIR names another place)")
-        return None
-    return os.path.join(target, "release", "libdragoon_capi.a")
 
 
 def link_library(objs):

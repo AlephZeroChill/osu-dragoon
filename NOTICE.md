@@ -34,7 +34,7 @@ libopus 1.5.2 (Xiph.Org Foundation and contributors) is included as source in [`
 
 ### Dragoon
 
-With `--dragoon` ([docs/DRAGOON.md](docs/DRAGOON.md)), the Linux program is linked with Dragoon, copyright 2026 AlephZeroChill, under the MIT license. It is an external dependency: none of its source is in this repository. Dragoon uses regalloc2 (Apache-2.0 WITH LLVM-exception), and through it allocator-api2, bumpalo, hashbrown, libc, log, rustc-hash and smallvec (each MIT or Apache-2.0).
+With `--dragoon` ([docs/DRAGOON.md](docs/DRAGOON.md)), the program for Linux or Windows is linked with Dragoon, copyright 2026 AlephZeroChill, under the MIT license. It is an external dependency: none of its source is in this repository. Dragoon uses regalloc2 (Apache-2.0 WITH LLVM-exception), and through it allocator-api2, bumpalo, hashbrown, log, rustc-hash and smallvec, and also libc on Linux and windows-sys and windows-link on Windows (each MIT or Apache-2.0).
 
 Its test ([`tests/dragoon/`](tests/dragoon/)) builds a made-up game with parts that whoever runs it downloads: LLVM's libc++, libc++abi, libunwind and compiler-rt (Apache-2.0 WITH LLVM-exception), musl (MIT) and Lua 5.3 (MIT). None of them is in this repository.
 

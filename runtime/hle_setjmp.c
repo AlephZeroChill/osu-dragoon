@@ -10,7 +10,6 @@
 
 #ifdef SSBU_DRAGOON
 #include "dragoon_run.h"
-_Noreturn void rt_eh_raise(u64 lp, u64 sp);
 #endif
 
 typedef struct Record {

@@ -114,8 +114,8 @@ class Fingerprint(unittest.TestCase):
 
     def test_a_link_step_edit_writes_no_c_again(self):
         meaning, legacy = self.both()
-        self.edit('recomp.py', 'def link(dirs, exe, rt_dir=None, steps=None):\n',
-                  'def link(dirs, exe, rt_dir=None, steps=None):\n    print("linking")\n')
+        self.edit('recomp.py', 'def link(dirs, exe, rt_dir=None, steps=None, jit=None):\n',
+                  'def link(dirs, exe, rt_dir=None, steps=None, jit=None):\n    print("linking")\n')
         self.assertEqual(self.both()[0], meaning)
         self.assertNotEqual(self.both()[1], legacy)   # (as before: every module's C written again)
 
@@ -224,8 +224,8 @@ class PluginC(unittest.TestCase):
             self.assertFalse(skyline.c_stale(str(table)))   # (made after the recompiler's files: current, and marked)
             self.assertTrue((table.parent / 'generator.txt').exists())
             text = (tools / 'recomp.py').read_text(encoding='utf-8')
-            (tools / 'recomp.py').write_text(text.replace('def link(dirs, exe, rt_dir=None, steps=None):\n',
-                                                          'def link(dirs, exe, rt_dir=None, steps=None):\n    # an edit\n', 1),
+            (tools / 'recomp.py').write_text(text.replace('def link(dirs, exe, rt_dir=None, steps=None, jit=None):\n',
+                                                          'def link(dirs, exe, rt_dir=None, steps=None, jit=None):\n    # an edit\n', 1),
                                              encoding='utf-8', newline='\n')
             later = old + 5 * 10**9
             os.utime(tools / 'recomp.py', ns=(later, later))

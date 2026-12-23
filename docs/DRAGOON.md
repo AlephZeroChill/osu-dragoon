@@ -8,8 +8,8 @@ written in Rust (MIT license, in a repository of its own). Everything else is th
 renderer, sound, input and online play.
 
 > [!IMPORTANT]
-> Linux on x86-64 only, and experimental. The real game runs, but only automated tests have played it so far
-> ([The real game](#the-real-game)).
+> Linux and Windows on x86-64, and experimental. The real game runs, but only automated tests have played it so far
+> ([The real game](#the-real-game)). The Windows program was only run with Wine, never on Windows itself ([Windows](#windows)).
 
 ## What is different
 
@@ -24,26 +24,44 @@ renderer, sound, input and online play.
 
 ## Building it
 
-You need what the [Linux build](LINUX.md#installing-on-linux) needs, a processor with AVX2, and Rust (`cargo`). Put Dragoon's folder beside this one
-as `dragoon/`, or name it in `SSBU_DRAGOON_DIR`. Then:
+You need what the recompiled build needs ([Linux](LINUX.md#installing-on-linux), [Windows](BUILDING.md)), a processor with
+AVX2, and Rust ([`cargo`](https://rustup.rs)). Put Dragoon's folder beside this one as `dragoon/`, or name it in
+`SSBU_DRAGOON_DIR`. Then, on Linux:
 
 ```bash
 bash install-opensmash.sh --dragoon
 ```
 
-or, if the game is set up already, `python3 tools/build_game.py --dragoon`. Later builds, updates and plugin builds keep to
-the kind that was built last. `--no-dragoon` goes back to the recompiled game, and writes the modules' images again, since the two kinds have them at different addresses. Both make `build-linux/ssbu`; beside one with
-Dragoon there is `build-linux/dragoon.txt`, which says which version of Dragoon is in it.
+or, if the game is set up already, `python3 tools/build_game.py --dragoon`. On Windows the installer sets the game up without
+building it, and the second command builds it:
+
+```bat
+powershell -ExecutionPolicy Bypass -File tools\install_opensmash.ps1 -SkipBuild
+deps\venv\Scripts\python.exe tools\build_game.py --dragoon
+```
+
+Later builds, updates and plugin builds keep to the kind that was built last. `--no-dragoon` goes back to the recompiled game,
+and writes the modules' images again, since the two kinds have them at different addresses. Both make the same program,
+`build-linux/ssbu` or `build\ssbu.exe`. Beside one with Dragoon there is `dragoon.txt`, which says which version of Dragoon is
+in it.
 
 The two steps by themselves:
 
 ```bash
 python3 tools/dragoon.py dump/exefs
-python3 tools/linux/build_linux.py --dragoon
+python3 tools/linux/build_linux.py --dragoon     # Linux
+python3 tools/dragoon.py --windows               # Windows
 ```
 
 The first writes each module's image and its tables into `dump/modules/`. They hold the game's code and are yours alone, like
 the rest of `dump/`.
+
+### Windows' program on Linux
+
+`tools/dragoon.py --windows` works on Linux as well and makes `build/ssbu.exe`. It needs LLVM with `clang-cl`, `lld-link` and
+`llvm-lib`, `rustup target add x86_64-pc-windows-msvc`, and Microsoft's C runtime and Windows SDK in `deps/msvc`, laid out as
+[`tools/msvc_deps.py`](../tools/msvc_deps.py) does on Windows. That script unpacks them with Windows' own `msiexec`, so the
+simplest way is to copy the folder from a Windows PC. They are under Microsoft's license.
 
 ## Settings
 
@@ -61,7 +79,7 @@ Environment variables, all optional:
 
 - **Memory.** The guest's addresses are the host's, as in the recompiled build. All code has to lie within 4 GiB, so NROs come
   right after the sdk and not at the addresses in `bases.txt` ([`tools/dragoon.py`](../tools/dragoon.py)).
-- **Running** ([`runtime/linux/dragoon.cpp`](../runtime/linux/dragoon.cpp)). `Cpu` holds the guest's registers, as before.
+- **Running** ([`runtime/dragoon.cpp`](../runtime/dragoon.cpp)). `Cpu` holds the guest's registers, as before.
   Dragoon runs guest code until it comes to a native function, then the runtime calls that. A native function that calls the
   guest starts a run inside its own.
 - **Without leaving compiled code.** Small native functions that only look at memory, such as `memcpy` and `strlen`, are called
@@ -70,7 +88,11 @@ Environment variables, all optional:
   program ends with a message if it does. The wrappers for rollback are left out while rollback is off.
 - **Calls and returns** of the guest are the processor's own, so it predicts where a function returns to.
 - **Exceptions and longjmp.** The guest's frames are only on the guest's stack, so its own unwinder does the work. If the
-  frame it goes to is in an outer run, a C++ exception on the host takes the native functions in between off the stack.
+  frame it goes to is in an outer run, an exception on the host takes the native functions in between off the stack: a C++
+  one on Linux, a structured one on Windows.
+- **Crash reports.** The first line of the guest's backtrace is the start of the code that was compiled together: usually the
+  function that crashed, sometimes the one that calls it. The second can be an old return address, because `x30` may still be in a
+  register of the host. The others come from the guest's stack and are right.
 - **Hooks.** Dragoon has hooks at any instruction. Where a plugin writes into code, the regions with that code are dropped.
 - **Threads.** Each of the guest's is one of the host's. Its atomic instructions become the host's, and the order that ARM
   promises for memory accesses is kept.
@@ -118,6 +140,19 @@ game 366 (358-371).
 At normal speed both keep 60 frames a second. In 4 runs each of the first version, 2 frames of a fight took over 25 ms with Dragoon
 and 1 recompiled.
 
+## Windows
+
+`build/ssbu.exe` was made on Linux and run there with Wine 11.22, with the DXVK of GE-Proton 11-7 for Direct3D 11.
+
+- **The made-up game** prints the same lines as on Linux, in all of [the test's](#the-test) starts.
+- **The same fight.** Mario, Pichu, Sonic and Ken on Battlefield for 900 frames, with a fixed seed: all 4,468 lines of the
+  `SSBU_FIGHT_HASH` log were those of the Linux program. It kept 60 frames a second but for shaders drawn for the first time.
+- **Under Wine or Proton**, set `SSBU_SHADER_PREWARM=0`. The game loads every prepared shader at the start, 65,000 of them, and
+  DXVK's threads then wait for each other in Wine's allocator for many minutes. The fight above had 3 to 20 frames a second
+  while they did.
+
+What Wine can't show: whether the build works on a Windows PC, how Windows' own Direct3D drivers and allocator do, and how fast it is there.
+
 ## Speed
 
 On Linux x86-64 (AVX2). The made-up game's programs in milliseconds, the mean of 10 runs of each build in
@@ -149,7 +184,8 @@ a window. It has a main, a subsdk0, an sdk and an NRO at the addresses the real 
 or a console SDK in it. It goes through start-up, static constructors, C++ exceptions and `longjmp` (also past native
 functions), LLVM's C++ library, threads with atomics, a mutex and a condition variable, fibers, loading an NRO, code patches,
 Skyline's two kinds of hooks, Lua 5.3 and eleven small programs. The test starts it with nothing compiled, with what the last
-run left, without compiling ahead, with little memory, and with all code dropped every 40 to 80 ms.
+run left, without compiling ahead, with little memory, and with all code dropped every 40 to 80 ms. It runs the program for Windows as
+well if `build/ssbu.exe` is there: on Linux with Wine, in a prefix of its own.
 
 What it needs, in `deps/` (none of it is in this repository):
 
@@ -171,4 +207,5 @@ To compare with the recompiled build, `tests/dragoon/made_up_game.py --recompile
 - Real plugins and mods. The made-up game calls Skyline's functions, but no plugin of the community was loaded.
 - Online play and the rollback ring. The registers Dragoon keeps are in `Cpu`, but restoring an earlier moment wasn't tried.
 - The installer's steps before the build, which need the game. The build step itself was run with the made-up game.
-- Other systems beyond the primary test host.
+- Windows itself: see [Windows](#windows).
+- Other Linux distributions beyond the primary test host.

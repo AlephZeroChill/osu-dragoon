@@ -1,15 +1,20 @@
-/* runtime/linux/dragoon.cpp by itself, with a few guest functions: native functions that go on with the game's own code
+/* runtime/dragoon.cpp by itself, with a few guest functions: native functions that go on with the game's own code
  * (dragoon_last, dragoon_wrapped_last), and those that compiled code calls directly (dragoon_leaf). tests/test_dragoon.py
- * builds and runs it. `refused` as an argument: a leaf that runs the guest's code, which must end the program. */
-#include "linux/dragoon.cpp"
-#include <map>
+ * builds and runs it. Arguments: a folder for its files, and `refused` for a leaf that runs the guest's code, which must end the
+ * program. */
+#include "dragoon.cpp"
 #include <stdarg.h>
 
 static int failed;
 #define CHECK(x) do { if (!(x)) { failed++; printf("line %d: %s\n", __LINE__, #x); } } while (0)
 
 /* ---- the runtime's part ---------------------------------------------------------------- */
-static std::map<u64, GuestFn *> natives;
+static struct { u64 addr; GuestFn *fn; } natives[8];
+static void replace(u64 addr, GuestFn *fn) {   /* (NULL: the game's own code again) */
+    int i = 0;
+    while (natives[i].addr && natives[i].addr != addr) i++;
+    natives[i] = {addr, fn};
+}
 static int inline_hooks;
 extern "C" {
 _Noreturn void rt_fatal(const char *fmt, ...) {
@@ -19,9 +24,12 @@ _Noreturn void rt_fatal(const char *fmt, ...) {
     va_end(a);
     printf("\n");
     fflush(stdout);
-    _exit(7);
+    _Exit(7);
 }
-GuestFn *rt_native_at(u64 addr) { auto it = natives.find(addr); return it == natives.end() ? NULL : it->second; }
+GuestFn *rt_native_at(u64 addr) {
+    for (int i = 0; i < 8; i++) if (natives[i].addr == addr) return natives[i].fn;
+    return NULL;
+}
 GuestFn *rt_lookup(u64 addr) { GuestFn *fn = rt_native_at(addr); return fn ? fn : dragoon_enter(addr); }
 void rt_inline_hook(Cpu *, u64) { inline_hooks++; }
 int rt_code_patches_on(void) { return 0; }
@@ -30,7 +38,9 @@ void rt_trap(Cpu *, u64 pc, const char *why) { rt_fatal("%s at %#llx", why, (uns
 u64 rt_guest_longjmp(Cpu *, u64) { return 0; }
 void rt_unwind_jumpto(Cpu *) {}
 u64 rt_ticks(void) { return 12345; }
+#ifndef _WIN32
 void rt_cores_any(void) {}
+#endif
 int test_fixed_clock(u64 lr) { return lr == 1; }
 #define NONE(name) void name(Cpu *) { rt_fatal(#name); }
 NONE(hle_longjmp) NONE(hle__longjmp) NONE(hle_memcpy) NONE(hle_memmove) NONE(hle_memset) NONE(hle_memcmp) NONE(hle_memchr)
@@ -44,7 +54,7 @@ NONE(hle_strlen) NONE(hle_strcmp) NONE(hle_strncmp) NONE(hle_strchr) NONE(hle_st
 static u32 bl(u64 from, u64 to) { return 0x94000000 | ((u32)(to - from) / 4 & 0x3FFFFFF); }
 
 static void guest(void) {
-    if (mmap((void *)LOOP, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) != (void *)LOOP) rt_fatal("no memory for the code");
+    if (VirtualAlloc((void *)LOOP, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) != (void *)LOOP) rt_fatal("no memory for the code");
     const u32 loop[] = {
         0xA9BF7BFD,                /* stp x29, x30, [sp, #-16]! */
         bl(LOOP + 4, FIRST),
@@ -61,7 +71,7 @@ static void guest(void) {
 }
 
 static void native(u64 at, GuestFn *fn) {
-    natives[at] = fn;
+    replace(at, fn);
     dragoon_watch(at, fn);
 }
 
@@ -97,12 +107,9 @@ static void wrapped(Cpu *c) { c->x[2]++; dragoon_wrapped_last(c, FIRST, wrapped_
 static void runs_the_guest(Cpu *c) { first_own(c); }
 
 int main(int argc, char **argv) {
-    char folder[] = "/tmp/opensmash-dragoon-XXXXXX";
-    if (!mkdtemp(folder)) return 2;
-    setenv("SSBU_DRAGOON_AHEAD", "0", 1);
+    if (argc < 2) return 2;
+    dragoon_start(argv[1]);
     guest();
-    dragoon_start(folder);
-    rmdir(folder);
     first_own = dragoon_original(FIRST);
     second_own = dragoon_original(SECOND);
     const u64 N = 1000;
@@ -110,7 +117,7 @@ int main(int argc, char **argv) {
     CHECK(loop(N) < 20);
     CHECK(cpu.x[0] == N && cpu.x[1] == N);
 
-    if (argc > 1 && !strcmp(argv[1], "refused")) {
+    if (argc > 2 && !strcmp(argv[2], "refused")) {
         dragoon_leaf(runs_the_guest);
         native(FIRST, runs_the_guest);
         loop(1);
@@ -136,12 +143,12 @@ int main(int argc, char **argv) {
     native(SECOND, calls_and_goes_on);
     loop(N);
     CHECK(cpu.x[1] == 2 * N && cpu.x[2] == N);
-    natives.erase(FIRST);
+    replace(FIRST, NULL);
     dragoon_unhook(engine, FIRST);
     native(SECOND, another_ones);
     loop(N);
     CHECK(cpu.x[0] == 2 * N && cpu.x[1] == 0);
-    natives.erase(SECOND);
+    replace(SECOND, NULL);
     dragoon_unhook(engine, SECOND);
 
     /* A wrapper of a function at a fixed address: the game's own code runs without a call of `wrapped_own`. */
@@ -164,7 +171,7 @@ int main(int argc, char **argv) {
 
     /* The clock, which is one of the leaves from the start. */
     native(SECOND, dragoon_tick);
-    natives.erase(FIRST);
+    replace(FIRST, NULL);
     CHECK(is_leaf(dragoon_tick));
     cpu.x[30] = 1;
     dragoon_tick(&cpu);
@@ -175,5 +182,5 @@ int main(int argc, char **argv) {
 
     printf("%d failed\n", failed);
     fflush(stdout);
-    _exit(failed != 0);
+    _Exit(failed != 0);
 }

@@ -13,8 +13,6 @@
 
 #include "host.h"
 
-#define RT_EH_CODE 0xE0E4C5A0u
-
 #ifdef _WIN32
 int rt_eh_filter(struct _EXCEPTION_POINTERS *e, u64 sp, u64 lp) {
     EXCEPTION_RECORD *r = e->ExceptionRecord;
@@ -22,10 +20,15 @@ int rt_eh_filter(struct _EXCEPTION_POINTERS *e, u64 sp, u64 lp) {
     return r->ExceptionInformation[0] == lp && (r->ExceptionInformation[1] == sp || sp == ~0ull) ? EXCEPTION_EXECUTE_HANDLER
                                                                                : EXCEPTION_CONTINUE_SEARCH;
 }
+_Noreturn void rt_eh_raise(u64 lp, u64 sp) {
+    ULONG_PTR info[2] = {(ULONG_PTR)lp, (ULONG_PTR)sp};
+    RaiseException(RT_EH_CODE, 0, 2, info);
+    char name[96];
+    rt_fatal("C++ exception: no recompiled frame resumes landing pad %s (sp %#llx)", rt_describe(lp, name, sizeof name), sp);
+}
 #else
 /* Linux: the host exception is a C++ one (linux/eh.cpp throws it; recomp.h's catch asks this) */
 int rt_eh_filter(const RtEhSignal *e, u64 sp, u64 lp) { return e->lp == lp && (e->sp == sp || sp == ~0ull); }   /* (~0: a pad that sets its own sp) */
-_Noreturn void rt_eh_raise(u64 lp, u64 sp);
 #endif
 
 /* libunwind's Registers_arm64: x0-x28, fp, lr at 0, sp at 0xF8, pc at 0x100, d0-d31 at 0x110. */
@@ -36,12 +39,5 @@ void rt_unwind_jumpto(Cpu *c) {
     c->x[30] = pc;
     c->sp = ld64(r + 0xF8);
     for (int i = 0; i < 32; i++) { c->v[i].d[0] = ld64(r + 0x110 + 8ull * i); c->v[i].d[1] = 0; }
-#ifdef _WIN32
-    ULONG_PTR info[2] = {(ULONG_PTR)pc, (ULONG_PTR)c->sp};
-    RaiseException(RT_EH_CODE, 0, 2, info);
-#else
-    rt_eh_raise(pc, c->sp);   /* (a frame takes it; if none does, linux/eh.cpp reports that) */
-#endif
-    char name[96];
-    rt_fatal("C++ exception: no recompiled frame resumes landing pad %s (sp %#llx)", rt_describe(pc, name, sizeof name), c->sp);
+    rt_eh_raise(pc, c->sp);   /* (a frame takes it; if none does, it reports that: on Linux, linux/eh.cpp) */
 }
