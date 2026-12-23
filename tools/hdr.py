@@ -507,7 +507,10 @@ def nro_version(data, name):
 def newer_standard(tree, keep, log=print):
     """The package's copies of OpenSmash's standard plugins (ARCropolis, Smashline, nro_hook): one that is a newer
     version than OpenSmash's replaces it (OpenSmash's kept in dump/hdr/replaced, put back when HDR is removed); the
-    same or older stays out - OpenSmash's own runs. Whether one was put in."""
+    same or older stays out - OpenSmash's own runs. So does an ARCropolis or Smashline whose version isn't known, also
+    when OpenSmash's isn't there yet: the next plugin build fetches that (needs_build says so). HDR mode's workspace
+    (tools/arc_workspace.py) knows the settings of OpenSmash's ARCropolis: with HDR 0.50.12's, HDR never came on, and
+    nothing said why. (Its nro_hook is the release OpenSmash fetches.) Whether one was put in."""
     std = std_plugins.folder(tree.root)
     put = False
     for name in sorted(std_plugins.PLUGINS):
@@ -525,9 +528,9 @@ def newer_standard(tree, keep, log=print):
             log(f"HDR's {name}: the same as OpenSmash's")
             continue
         new, old = nro_version(data, name), (nro_version(mine, name) if mine else ()) or _version(std_plugins.PLUGINS[name][0])
-        if mine and not (new and old and new > old):
+        if (mine or name != "libnro_hook.nro") and not (new and old and new > old):
             log(f"HDR's {name} ({'.'.join(map(str, new)) or 'no version in it'}): not newer than OpenSmash's "
-                f"({'.'.join(map(str, old)) or '?'}): OpenSmash's kept")
+                f"({'.'.join(map(str, old)) or '?'}): OpenSmash's {'kept' if mine else 'is fetched with the next plugin build'}")
             continue
         backup = os.path.join(folder(tree), "replaced")
         if mine and not os.path.isfile(os.path.join(backup, name)):
@@ -536,7 +539,8 @@ def newer_standard(tree, keep, log=print):
         os.makedirs(std, exist_ok=True)
         shutil.copyfile(theirs, ours)
         put = True
-        log(f"HDR's {name} {'.'.join(map(str, new))}: newer than OpenSmash's ({'.'.join(map(str, old)) or 'none'}): put in its place")
+        log(f"HDR's {name} {'.'.join(map(str, new))}: newer than OpenSmash's ({'.'.join(map(str, old))}): put in its place"
+            if new and old and new > old else f"HDR's {name}: put in, OpenSmash's isn't there")
     for name in std_plugins.PLUGINS:   # (only HDR's stage plugins are kept with it)
         if os.path.isfile(os.path.join(keep, name)):
             os.remove(os.path.join(keep, name))

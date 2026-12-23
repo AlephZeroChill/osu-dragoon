@@ -378,6 +378,20 @@ class HdrOnly(unittest.TestCase):
         hdr.remove(self.tree, lambda s: None)
         self.assertEqual((std / 'libarcropolis.nro').read_bytes(), b'\0ARCropolis v4.1.1\0')   # (ours back)
 
+    def test_the_package_s_standard_plugins_stay_out_when_opensmash_s_are_not_there_yet(self):
+        self.package(self.root / 'pkg')
+        d = self.root / 'pkg' / 'skyline' / 'plugins'
+        (d / 'libarcropolis.nro').write_bytes(b'no version')
+        (d / 'libsmashline_plugin.nro').write_bytes(b'\0smashline 2.0.0\0')   # (the one OpenSmash fetches, or built otherwise)
+        std, said = self.root / 'skyline' / 'plugins', []
+        for name in 'libarcropolis.nro', 'libsmashline_plugin.nro', 'libnro_hook.nro':
+            (std / name).unlink(missing_ok=True)
+        hdr.install(self.tree, str(self.root / 'pkg'), said.append)
+        self.assertFalse((std / 'libarcropolis.nro').exists())   # (fetched with the next plugin build)
+        self.assertFalse((std / 'libsmashline_plugin.nro').exists())
+        self.assertEqual((std / 'libnro_hook.nro').read_bytes(), b'NRO')   # (the same release as OpenSmash's)
+        self.assertTrue(any('libarcropolis.nro' in line and 'next plugin build' in line for line in said), said)
+
 
 class Stopped(BaseException):
     """The launcher's Cancel (the process killed): nothing after it runs, no except clause catches it."""
