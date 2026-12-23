@@ -21,6 +21,7 @@ typedef struct RbnPad { uint64_t buttons; int16_t lx, ly, rx, ry, lt, rt; } RbnP
 /* ---- the input queues ---- */
 void rbn_reset(int nplayers, int local, int delay);   /* a match starts: frames from 1 */
 int rbn_delay(void);
+void rbn_set_delay(int delay);
 RbnPad rbn_rest(RbnPad p);                             /* sticks and triggers as both sides store them */
 int rbn_same(const RbnPad *a, const RbnPad *b);
 /* the local pad read at `frame`: kept for frame + delay; returns the one for `frame` (none in the first frames) */

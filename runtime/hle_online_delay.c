@@ -22,6 +22,7 @@
 #define DELAY_MAX 25
 
 static volatile LONG last_auto = -1;   /* the game's own choice at the last set-up, for the menu */
+static volatile LONG delay_gen;
 
 /* -1: auto (the game's), else 0..25 */
 int online_delay_setting(void) {
@@ -33,6 +34,8 @@ int online_delay_setting(void) {
 }
 
 int online_delay_last_auto(void) { return (int)last_auto; }
+int online_delay_gen(void) { return (int)InterlockedCompareExchange(&delay_gen, 0, 0); }
+void online_delay_changed(void) { InterlockedIncrement(&delay_gen); }
 
 /* the delay put in place of the game's, -1: none. With rollback on this game alone (hle_rb_solo.h) the game's stays, the
  * other games counting on it, and the number chosen is what that rollback plays with */

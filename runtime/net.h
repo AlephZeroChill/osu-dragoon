@@ -122,6 +122,8 @@ int net_rollback_default(void);
  * rollback match hle_rb_core.c own_delay_pick) and the game's own choice at the last match set-up (-1 none yet). */
 int online_delay_setting(void);
 int online_delay_last_auto(void);
+int online_delay_gen(void);
+void online_delay_changed(void);
 
 /* LAN discovery: a game hosting a private room announces it on the local network (multicast
  * 239.255.13.13 and broadcast, UDP NET_LAN_PORT, every second; not while direct connections are off

@@ -2070,6 +2070,7 @@ static void change(const Row *row, int dir)
         char v[8];
         snprintf(v, sizeof v, "%d", d);
         settings_line_write(config_path(CONFIG_ONLINE_DELAY), d < 0 ? "auto" : v);
+        online_delay_changed();
         break;
     }
     case R_NET_ROLLBACK:

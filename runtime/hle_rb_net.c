@@ -51,6 +51,7 @@ void rbn_reset(int n, int local, int d) {
     memset(N.hyst, 0, sizeof N.hyst);
 }
 int rbn_delay(void) { return delay; }
+void rbn_set_delay(int d) { delay = d < 0 ? 0 : d > 15 ? 15 : d; }
 int rbn_players(void) { return nplayers; }
 int rbn_local_player(void) { return local_player; }
 
@@ -67,7 +68,8 @@ int rbn_same(const RbnPad *a, const RbnPad *b) {
 RbnPad rbn_local(uint32_t frame, RbnPad now) {
     static const RbnPad none;
     uint32_t at = frame + (uint32_t)delay;
-    for (uint32_t f = local_newest + 1; f < at; f++) { local_pad[f & MASK] = none; local_at[f & MASK] = f; }   /* the first frames: nothing held */
+    RbnPad fill = local_newest && local_at[local_newest & MASK] == local_newest ? local_pad[local_newest & MASK] : none;
+    for (uint32_t f = local_newest + 1; f < at; f++) { local_pad[f & MASK] = fill; local_at[f & MASK] = f; }   /* (first frames: none; raising delay mid-match: hold last pad) */
     if (at > local_newest) {
         /* (a stick held off the middle wavers by a few units frame to frame; each change sent was a wrong guess on the other
          * game - a rollback - though no move came of it. A stick value is kept until it moves more than RBN_HYST, as SSBU

@@ -42,6 +42,7 @@ static volatile LONG64 solo_packets_on;
 static struct { u64 at; u16 id; int over; } solo_pk[64];
 static SRWLOCK solo_pk_lock = SRWLOCK_INIT;
 int online_delay_setting(void);      /* (hle_online_delay.c: -1 auto) */
+int online_delay_gen(void);          /* (hle_online_delay.c: bumped on menu edits) */
 int online_gn_match_now(void);
 
 static struct {
@@ -51,6 +52,7 @@ static struct {
     int idx[8];                              /* the game's player slot -> hle_rb_net.c's player, -1: none */
     int slot[RBN_PLAYERS], station[RBN_PLAYERS], nth[RBN_PLAYERS];   /* ... and back; its station, the how-manieth there */
     int e, e_want, e_game;                   /* the own delay now, wanted, and what the game's own comes to */
+    int set_last, set_gen;                   /* the last online_delay_setting() seen, and menu generation */
     int sent;                                /* (after the fight) own pads sent for frames to come */
     int tail;                                /* the fight is over: the frames it ran are still to be released */
     int hold_end, hold_io; double hold_t0;   /* no new frame: the fight looks over on guesses; a thread's event waits */
@@ -212,6 +214,17 @@ static int solo_idle_fight(void) {
     u64 self = solo_step_object();
     return !SO.saw_match && !online_gn_match_now() && (!self || ld8(self + 98) != 4);
 }
+static double solo_trip(int station);
+static int solo_delay_target(int set) {
+    double trip = -1;
+    for (int s = 0; s < 16; s++) { double t = solo_trip(s); if (t > trip) trip = t; }
+    if (trip <= 0) { u32 worst = ld32(SO.self + 20); float ms; memcpy(&ms, &worst, 4); trip = ms > 0 && ms < 2000 ? ms : 0; }
+    int want = set >= 0 ? (set < 1 ? 1 : set) : 2;
+    int least = (int)((trip > 0 && trip < 2000 ? trip / SO_FRAME : 0) + SO_SPARE + 0.999) - SO.e_game - (set >= 0 ? 6 : 4);
+    if (want < least) want = least;
+    if (want > SO.e_game) want = SO.e_game;
+    return want;
+}
 /* GO!: this fight's players and numbers. 1: played with rollback here */
 static int solo_begin(void) {
     u64 self = solo_step_object(), pc = ld64(PAD_FRAME_CTRL);
@@ -251,12 +264,11 @@ static int solo_begin(void) {
     const char *ev = getenv("SSBU_RB_OWN_DELAY");
     if (ev && *ev) set = *ev >= '0' && *ev <= '9' ? atoi(ev) : -1;
     SO.e_game = ld8(self + 65) + 1;
-    SO.e_want = set >= 0 ? (set < 1 ? 1 : set) : 2;
-    int least = (int)((trip > 0 && trip < 2000 ? trip / SO_FRAME : 0) + SO_SPARE + 0.999) - SO.e_game - (set >= 0 ? 6 : 4);
-    if (SO.e_want < least) SO.e_want = least;
-    if (SO.e_want > SO.e_game) SO.e_want = SO.e_game;
+    SO.e_want = solo_delay_target(set);
     SO.e = SO.e_game;
-    net_own_delay = SO.e_want; net_own_fixed = set >= 0;
+    SO.set_last = set; SO.set_gen = online_delay_gen();
+    net_own_delay = SO.e; net_own_fixed = set >= 0;
+    InterlockedIncrement(&rb_ping_gen);
     SO.tail = SO.sent = SO.hold_end = SO.hold_io = 0; SO.pre = 0;
     SO.sent136 = (i64)ld64(self + 136); SO.sent144 = (i64)ld64(self + 144); SO.sent_new = 0;
     memset(solo_raw, 0, sizeof solo_raw); solo_loaded = 0;
@@ -396,6 +408,7 @@ static void solo_waited(void) {
         if (SO.wait_n >= 4 && t - SO.wait_ms[(SO.wait_n - 4) & 7] < 10000 && SO.e < SO.e_game) {   /* (again and again: a longer trip than thought) */
             SO.e++; if (SO.e_want < SO.e) SO.e_want = SO.e;
             SO.wait_n = 0;
+            net_own_delay = SO.e; InterlockedIncrement(&rb_ping_gen);
             fprintf(stderr, "[rb] solo: the other player's pads came too late 4 times in 10 s: this game's input delay %d from now on\n", SO.e);
         }
     }
@@ -610,10 +623,10 @@ static void solo_pace(u32 key) {
         if (SO.q_n[s] < n) n = SO.q_n[s];
     }
     if (SO.drops > 0 || SO.turn != 0) {
-        if (SO.drops > 0 && (int)key - SO.dropped_at >= 4) { SO.dropped_at = (int)key; SO.drops--; if (SO.e > SO.e_want) SO.e--; }   /* (not two in a row: a short press falls in none) */
+        if (SO.drops > 0 && (int)key - SO.dropped_at >= 4) { SO.dropped_at = (int)key; SO.drops--; if (SO.e > SO.e_want) { SO.e--; net_own_delay = SO.e; InterlockedIncrement(&rb_ping_gen); } }   /* (not two in a row: a short press falls in none) */
         if (SO.turn > 0) {
             ex = SO.fast ? 0.8 : 0.28;
-            if (SO.e > SO.e_want + SO.drops && (SO.gain += ex / SO_FRAME) >= 1) { SO.gain -= 1; SO.e--; }
+            if (SO.e > SO.e_want + SO.drops && (SO.gain += ex / SO_FRAME) >= 1) { SO.gain -= 1; SO.e--; net_own_delay = SO.e; InterlockedIncrement(&rb_ping_gen); }
             SO.turn -= ex / SO_FRAME; if (SO.turn < 0) SO.turn = 0;
             ex = -ex;
         } else if (SO.turn < 0) {
@@ -624,8 +637,31 @@ static void solo_pace(u32 key) {
     } else if (n < 1000 && n >= (SO.e > SO.e_want ? 15 : 45)) { solo_look(key); if (!SO.drops && SO.turn == 0) solo_window(); }
     if (ex) { pace_excused = 1; if (display_tick_stretch(ex)) InterlockedIncrement(&rb_vsync_skip); }
 }
+/* (solo_frame) pick up a mid-match Online > Input delay change immediately (or within 1 s if the file was edited directly) */
+static void solo_delay_poll(u32 key) {
+    const char *ev = getenv("SSBU_RB_OWN_DELAY");
+    if (ev && *ev) return;
+    int g = online_delay_gen();
+    if (g == SO.set_gen && key % 60 != 0) return;
+    SO.set_gen = g;
+    int set = online_delay_setting();
+    if (set == SO.set_last) return;
+    int was_e = SO.e, was_want = SO.e_want;
+    SO.set_last = set;
+    SO.e_want = solo_delay_target(set);
+    net_own_fixed = set >= 0;
+    SO.lead_said = 0; SO.wait_n = 0;
+    SO.gain = 0; SO.drops = 0; SO.turn = 0;
+    if (SO.e < SO.e_want) SO.e = SO.e_want;
+    net_own_delay = SO.e;
+    SO.mark = SO.sent_new; solo_window();
+    InterlockedIncrement(&rb_ping_gen);
+    fprintf(stderr, "[rb] solo: frame %u: input delay setting changed to %s (target %d, was %d; now %d, was %d, the game's own: %d)\n",
+            key, set >= 0 ? "fixed" : "auto", SO.e_want, was_want, SO.e, was_e, SO.e_game);
+}
 /* (net_step) a frame shown is saved: the pace, a line a second, and an event of another thread that waits for real pads */
 static void solo_frame(u32 key) {
+    solo_delay_poll(key);
     solo_pace(key);
     SO.hold_io = io_on && io_want && !io_confirmed(key + 1);
     if (!SO.hold_io) rb_io_gate(key);

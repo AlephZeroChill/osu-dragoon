@@ -351,6 +351,7 @@ static void badge(float w) {
  * taken twice a second (rb_net_ping_view); a frame only makes the quads from that text: nothing is formatted or
  * allocated per frame. Off (SSBU_NET_PING=0, display.ini net_ping = 0): nothing is asked or drawn. */
 int rb_net_ping_view(NetPingView *v);   /* (hle_rb_core.c) */
+int rb_net_ping_gen(void);              /* (hle_rb_core.c: bumped when delay/mode changes) */
 static struct {
     int n, local, ms[NET_PING_PLAYERS], tlen[NET_PING_PLAYERS], dlen;
     char t[NET_PING_PLAYERS][8], delay[16];
@@ -358,12 +359,15 @@ static struct {
 static int fight_ping_wanted(void) {
     static u64 next;
     if (!display_net_ping()) return 0;
+    static int last_gen = -1;
     u64 t = GetTickCount64();
-    if (t >= next) {   /* (twice a second) */
+    int gen = rb_net_ping_gen();
+    if (t >= next || gen != last_gen) {   /* (twice a second, or immediately on a delay/mode change) */
         static char said[16] = "-";
         NetPingView v;
         int was = fp.n;
         next = t + 500;
+        last_gen = gen;
         fp.n = rb_net_ping_view(&v);
         if (fp.n) {
             fp.local = v.local;

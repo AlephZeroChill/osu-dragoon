@@ -56,7 +56,7 @@ static void *rb_main_kthread;
 static int rb_on = 1, net_mode = 2, net_online = 1, net_done, net_own_delay, net_own_fixed, rb_fast, rb_load_anyframe, we_sp_ok, pace_excused, io_on, io_want;
 static int solo_armed, solo_live, solo_loaded, solo_own = -1; static u32 solo_done, solo_loading;
 static long long net_rollbacks, net_depth[16], net_again, net_again_bad, rb_save_count, rb_load_count, rb_save_gpu_pages, rb_save_gpu_overrun, rb_gdef_saves, rb_gdef_inline, rb_gdef_pages;
-static double rb_save_parts[8], rb_load_parts[8], rb_gdef_wait_ms; static u32 pre_frames; static LONG rb_vsync_skip;
+static double rb_save_parts[8], rb_load_parts[8], rb_gdef_wait_ms; static u32 pre_frames; static LONG rb_vsync_skip, rb_ping_gen;
 static double clock_now; static double now_ms(void) { return clock_now; }
 static void sm_pre_reset(void) {}
 static void dcd_pre_drop(const char *w) { (void)w; }
@@ -66,6 +66,7 @@ static int io_confirmed(u32 k) { (void)k; return 1; }
 static void rb_io_gate(u32 k) { (void)k; }
 static double stretch; static int display_tick_stretch(double ms) { stretch += ms; return 1; }
 static int own_set = -1; int online_delay_setting(void) { return own_set; }
+static int own_gen; int online_delay_gen(void) { return own_gen; }
 static int in_match = 1; int online_gn_match_now(void) { return in_match; }
 static int solo_players(void);
 static u32 net_remote_low(void) {

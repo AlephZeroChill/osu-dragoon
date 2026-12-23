@@ -52,6 +52,7 @@ int rb_online_match_now(void) { return 0; }   /* (hle_online_delay.c) */
 int rb_net_fight_now(void) { return 0; }      /* (ipc_vi.c: low_latency's hold) */
 #include "net_ping.h"
 int rb_net_ping_view(NetPingView *v) { memset(v, 0, sizeof *v); return 0; }   /* (gpu_overlay.c: no online rollback fight here) */
+int rb_net_ping_gen(void) { return 0; }
 int rb_sd_hold_now(void) { return 0; }        /* (hle_online_delay.c) */
 int rb_online_match_reported(void) { return 0; }   /* (hle_online_delay.c) */
 int rb_online_self_cut(void) { return 0; }    /* (hle_online_delay.c) */
@@ -1476,7 +1477,9 @@ static u64 now_us(void) { return (u64)(now_ms() * 1000.0); }
  * game runs that much ahead instead (rbn_sync_lead), and the frames guessed are its own.
  * The number of the settings menu's Online > Input delay (config/online_delay.txt), at least 1 and at most 15; Auto: the
  * agreed one. SSBU_RB_OWN_DELAY=<1-15> or auto: over the setting, and in the modes without a menu (tests). */
-static int net_own_delay = 2, net_own_fixed;   /* (this fight's; 1: a number set by hand) */
+static int net_own_delay = 2, net_own_fixed, net_own_gen;   /* (this fight's; 1: a number set by hand; online_delay_gen seen) */
+static volatile LONG rb_ping_gen;                           /* (bumped when delay/mode changes: gpu_overlay.c refreshes immediately) */
+int online_delay_gen(void);
 static int own_delay_pick(void) {
     int online_delay_setting(void);        /* (hle_online_delay.c: -1 auto, else 0-25) */
     const char *e = getenv("SSBU_RB_OWN_DELAY");
@@ -2636,6 +2639,8 @@ static void net_step(Cpu *c, u64 frame) {
                     measured ? "" : " (no round trip measured)");
         }
         if (!solo_live) net_own_delay = net_mode == 2 ? own_delay_pick() : net_delay;
+        net_own_gen = online_delay_gen();
+        InterlockedIncrement(&rb_ping_gen);
         if (net_own_delay != net_delay && !solo_live) fprintf(stderr, "[rb] net mode: this game's own input delay %d (the setting; agreed: %d)\n", net_own_delay, net_delay);
         if (solo_live) { rbn_reset(solo_players(), solo_own, 0); solo_seed(); }
         else rbn_reset(net_mode == 2 ? net_n : 2, net_mode == 2 ? net_local : 0, net_own_delay);
@@ -2990,6 +2995,29 @@ static void net_step(Cpu *c, u64 frame) {
          * shown twice, a hitch the player saw, both games taking turns. SSBU_RB_TS=frames (or SSBU_RB_NET_HOLD=sleep):
          * whole frames, as before. */
         if (net_ts_frames < 0) { const char *e = getenv("SSBU_RB_TS"); net_ts_frames = e && !strcmp(e, "frames"); }
+        if (net_online) {
+            const char *env_d = getenv("SSBU_RB_OWN_DELAY");
+            int g = online_delay_gen();
+            if (!(env_d && *env_d) && (g != net_own_gen || S.frames % 60 == 0)) {
+                net_own_gen = g;
+                int was_d = net_own_delay, was_f = net_own_fixed;
+                int want = own_delay_pick();
+                if (want != was_d || net_own_fixed != was_f) {
+                    net_own_delay = want;
+                    rbn_set_delay(want);
+                    if (net_own_delay >= net_delay) rbn_sync_lead(0);
+                    else {
+                        double trip = net_rtt_n > 30 ? net_rtt_sum / net_rtt_n : 0;
+                        for (int p = 0; p < net_n; p++) if (p != net_local && hs_rtt_n[p] > 0 && hs_rtt_min[p] > trip) trip = hs_rtt_min[p];
+                        double lead = trip / 2 / (1000.0 / 60) + 1 - net_own_delay, most = net_delay - net_own_delay;
+                        rbn_sync_lead(lead < 0 ? 0 : lead > most ? most : lead);
+                    }
+                    InterlockedIncrement(&rb_ping_gen);
+                    fprintf(stderr, "[rb] net mode: frame %u: this game's own input delay %d -> %d (%s; agreed: %d)\n",
+                            key, was_d, net_own_delay, net_own_fixed ? "the setting" : "auto", net_delay);
+                }
+            }
+        }
         if (net_ts_frames || net_hold_sleep) {
             if (rbn_sync_wait(key + 1)) {
                 net_sync_waits++; pace_excused = 1;
@@ -5193,7 +5221,8 @@ int rb_online_match_now(void) { return net_mode == 2 && net_online && online_mat
  * the frames before its first safe point and after its end are left out (rb_on is fixed at boot, the hold follows this) */
 int rb_net_fight_now(void) { return net_mode == 2 && (net_armed || solo_live) && S.in_fight && !ra_engaged; }
 static int solo_ping_view(NetPingView *v);
-/* (gpu_overlay.c, the render thread, twice a second) the ping overlay's numbers: players 0 outside an online rollback fight */
+/* (gpu_overlay.c, the render thread, twice a second or on delay/mode change) the ping overlay's numbers */
+int rb_net_ping_gen(void) { return (int)InterlockedCompareExchange(&rb_ping_gen, 0, 0); }
 int rb_net_ping_view(NetPingView *v) {
     memset(v, 0, sizeof *v);
     if (solo_live) return solo_ping_view(v);
