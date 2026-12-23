@@ -18,11 +18,14 @@ extern int rb_on;
 
 int draw_late_kick(Cpu *c);                                      /* (hle_latency.c: SSBU_DRAW_LATE) */
 void draw_late_run(Cpu *c, u64 lr, void (*kick)(Cpu *));
+void vi_double_wait(void);                                       /* (ipc_vi.c: SSBU_VI_DOUBLE) */
+extern volatile LONG rb_fast;
 
 /* FUN 0x7103549720: kicks the task workers. Right after the main loop's call to it returns is
  * the safe point where states are saved and loaded. */
 /* signature: 16 words, sha256 d1a578dd945f0fbd */
 HLE_WRAP(7103549720) {
+    if (c->x[30] == 0x710374a0d4ull && rb_fast <= 0) vi_double_wait();
     if (draw_late_kick(c)) return;
     rb_job_kick(c, f_7103549720_orig);
 }

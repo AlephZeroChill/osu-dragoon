@@ -41,11 +41,11 @@ static int only_for_rollback(u64 addr) {
     for (u32 i = 0; i < sizeof ALL / sizeof *ALL; i++) if (ALL[i] == addr) return 1;
     return 0;
 }
-/* Two of them work without rollback too: pictures drawn sooner (hle_latency.c: SSBU_DRAW_LATE). */
+/* Two of them work without rollback too: pictures drawn and shown sooner (hle_latency.c: SSBU_DRAW_LATE; ipc_vi.c: SSBU_VI_DOUBLE). */
 static int for_pictures_too(u64 addr) {
     if (addr != 0x7103549720 && addr != 0x7103725030) return 0;
-    const char *late = getenv("SSBU_DRAW_LATE");
-    return !(late && *late == '0');
+    const char *late = getenv("SSBU_DRAW_LATE"), *two = getenv("SSBU_VI_DOUBLE");
+    return !(late && *late == '0' && two && *two == '0');
 }
 
 static RtGameFn *native(const char *name, const RtGameFunc **row) {

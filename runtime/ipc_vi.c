@@ -307,6 +307,99 @@ static int vi_turn_pick(u64 freemask, int lowest) {
                 nx, st, lowest, vi_order_fallbacks);
     return lowest;
 }
+/* ---- As with two buffers, no picture waits behind the one shown next (on; SSBU_VI_DOUBLE=0 turns it off) -------------
+ * The game's speed is set by its buffers: a pass of its main loop queues its picture, asks for the next buffer - and waits
+ * there for a refresh to free one -, submits the drawing of the picture just queued, reads the pads and runs the logic
+ * frame. With three buffers one finished picture always waits in the queue, so each is shown a refresh later than it could
+ * be. And with only two the drawing itself would come after the refresh it is for. So here, in a fight, the next buffer is
+ * there at once, the picture queued is drawn at once, and the wait comes after that, right before the pads are read
+ * (vi_double_wait, at the main loop's safe point): one pass a refresh (double_turns). A refresh shows the newest picture
+ * drawn and lets go the older ones: the picture made after a refresh is on the screen at the next.
+ * Two pictures queued with the newer one not drawn yet (as before the fight, or after a pass that took longer than a
+ * refresh) stay two for good, the game waiting for a buffer before it draws: then the game leaves out one refresh, at most
+ * once in DOUBLE_DRAIN_MS (it is time that an online match has to make up for). The price: nothing hides a picture that
+ * comes late, the one before stays for a refresh; so when that happens often (DOUBLE_LATE_MOST in a second) the queue is
+ * left as the game makes it for a while (DOUBLE_REST_MS). Not with frame_rate above 60 or run-ahead (not tried there).
+ * (The idea is the "double buffering" of Bluejay's ssbusync; no code taken.) */
+enum { DOUBLE_LATE_MOST = 6, DOUBLE_REST_MS = 5000, DOUBLE_DRAIN_MS = 1000 };
+static int double_turns, double_drain;   /* (under the queue's lock) */
+static volatile int double_now;           /* (this refresh: on, in a fight, not resting) */
+static u64 double_rest_until, double_late_from, double_drained_at, double_let_go, double_lates, double_rests, double_drains;
+static int double_late;
+static int double_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("SSBU_VI_DOUBLE");
+        on = !(e && *e == '0') && !speed_mode;
+        if (on) fprintf(stderr, "[display] in a fight no picture waits behind the one shown next (SSBU_VI_DOUBLE=0: as before)\n");
+    }
+    return on;
+}
+static void double_turn(void) {   /* (vsync thread: the game may go on with its next picture) */
+    if (!double_now) return;
+    queue_lock();
+    if (double_drain) double_drain = 0; else double_turns = 1;
+    queue_unlock();
+    WakeAllConditionVariable(&queue.freed);
+}
+/* (hle_rb_wraps.c, the game's main thread at its safe point, not in a frame run again) */
+void vi_double_wait(void) {
+    if (!double_now) return;
+    ULONGLONG until = GetTickCount64() + 100;
+    queue_lock();
+    while (double_now && double_turns <= 0) {
+        ULONGLONG now = GetTickCount64();
+        if (now >= until) break;   /* (never held for long) */
+        queue_holder = 0;   /* (asleep, not holding it) */
+        SleepConditionVariableSRW(&queue.freed, &queue.lock, (DWORD)(until - now), 0);
+        queue_held_since = GetTickCount64();
+        queue_holder = GetCurrentThreadId();
+    }
+    if (double_now && double_turns > 0) double_turns--;
+    queue_unlock();
+}
+static void double_refresh(void) {   /* (vsync thread, at a refresh, before its picture is taken) */
+    int game_fight_on(void);   /* (hle_fight_test.c) */
+    extern volatile LONG rt_refresh_mult;   /* (kernel.c) */
+    if (!double_on()) return;
+    u64 now = GetTickCount64();
+    int on = game_fight_on() && now >= double_rest_until && rt_refresh_mult <= 1 && !display_runahead();
+    if (!on) {
+        if (double_now) { double_now = 0; WakeAllConditionVariable(&queue.freed); }
+        return;
+    }
+    int newest = -1, let_go = 0, queued = 0;
+    queue_lock();
+    if (!double_now) { double_turns = 0; double_now = 1; double_drained_at = 0; }
+    for (int i = 0; i < SLOTS; i++) queued += queue.slots[i].state == QUEUED;
+    for (int i = 0; i < SLOTS; i++)
+        if (queue.slots[i].state == QUEUED && (newest < 0 || queue.slots[i].queued_at > queue.slots[newest].queued_at) && vi_slot_drawn(i)) newest = i;
+    if (newest >= 0)
+        for (int i = 0; i < SLOTS; i++)
+            if (queue.slots[i].state == QUEUED && queue.slots[i].queued_at < queue.slots[newest].queued_at) {
+                if (queue.slots[i].keep) { queue.slots[i].keep = 0; keep_pending = 0; }
+                queue.slots[i].state = FREE;
+                let_go++;
+            }
+    if (queued >= 2 && !let_go && now - double_drained_at >= DOUBLE_DRAIN_MS) { double_drain = 1; double_drained_at = now; double_drains++; }
+    queue_unlock();
+    if (let_go) { double_let_go += (u64)let_go; WakeAllConditionVariable(&queue.freed); kernel_signal_event(queue.buffer_event); }
+    if (newest < 0) {   /* (none queued, or not drawn yet) */
+        double_lates++;
+        if (now - double_late_from > 1000) { double_late_from = now; double_late = 0; }
+        if (++double_late >= DOUBLE_LATE_MOST) {
+            double_rest_until = now + DOUBLE_REST_MS; double_late = 0;
+            if (++double_rests <= 5) fprintf(stderr, "[display] SSBU_VI_DOUBLE: pictures come late, one waits again for %d s\n", DOUBLE_REST_MS / 1000);
+        }
+    }
+    static u64 said;
+    if (now - said >= 30000) {
+        if (said) fprintf(stderr, "[display] SSBU_VI_DOUBLE: %llu pictures let go, %llu refreshes left out, %llu with no picture ready, %llu rests so far\n",
+                          (unsigned long long)double_let_go, (unsigned long long)double_drains, (unsigned long long)double_lates, (unsigned long long)double_rests);
+        said = now;
+    }
+}
+
 static int take_oldest_held(int hold);
 static int take_oldest(void) { return take_oldest_held(0); }
 static int take_oldest_held(int hold) {
@@ -694,6 +787,8 @@ static DWORD WINAPI vsync_thread(LPVOID unused) {
             if (m != rt_refresh_mult) { InterlockedExchange(&rt_refresh_mult, m); queue_lock(); ll_count = ll_next = ll_draw_count = ll_draw_next = 0; queue_unlock(); }   /* (low_latency measures again) */
         }
         if (!fast && rb_vsync_skip > 0) { InterlockedDecrement(&rb_vsync_skip); InterlockedIncrement64(&rb_vsync_skipped); ll_prev_release = 0; continue; }
+        int double_held = display_low_latency() && !display_pacing_vrr();   /* (low_latency: the turn comes with the late release, below) */
+        if (!fast) { double_refresh(); if (!double_held) double_turn(); }
         int not_drawn = !fast && vi_ready_skip();   /* (SSBU_VI_READY=1: the oldest picture is not drawn yet: show nothing new) */
         LONG64 d = fast ? 0 : ll_delay();
         int hold = d > 0 && ll_hold_on();
@@ -750,6 +845,7 @@ static DWORD WINAPI vsync_thread(LPVOID unused) {
             if (ll_said) fprintf(stderr, "[display] low_latency: the refresh signal waited for the frame end %llu times (%llu hit the 2 ms limit)\n", (unsigned long long)fe_waits, (unsigned long long)fe_timeouts);
             ll_said = GetTickCount64();
         }
+        if (!fast && double_held) double_turn();
         queue_lock();
         ll_release = ll_prev_release = fast ? 0 : qpc_now();
         queue_unlock();
