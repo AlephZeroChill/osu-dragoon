@@ -37,13 +37,16 @@ static int only_for_rollback(u64 addr) {
         0x7103549720, 0x710361d5f0, 0x7103618c80, 0x7103864cb0, 0x7103619630, 0x7103619130, 0x7103632e00, 0x710361ed90,
         0x71035c1980, 0x7103576550, 0x7103576210, 0x7103576970, 0x71035941f0, 0x7103785da0, 0x71036f31b0, 0x71036f32f0,
         0x71036e73b0, 0x71036f79c0, 0x71036194a0, 0x710356dd50, 0x71022df110, 0x71022dec30, 0x71022dc3d0, 0x7101357e20,
-        0x7101358ef0, 0x710375f020, 0x7103725030, 0x7102275320, 0x71022756c0};
+        0x7101358ef0, 0x710375f020, 0x7103725030, 0x7102275320, 0x71022756c0, 0x710355baf0};
     for (u32 i = 0; i < sizeof ALL / sizeof *ALL; i++) if (ALL[i] == addr) return 1;
     return 0;
 }
-/* Two of them work without rollback too: pictures drawn and shown sooner (hle_latency.c: SSBU_DRAW_LATE; ipc_vi.c: SSBU_VI_DOUBLE). */
+/* Some of them work without rollback too: pictures drawn and shown sooner (hle_latency.c: SSBU_DRAW_LATE; ipc_vi.c: SSBU_VI_DOUBLE). */
 static int for_pictures_too(u64 addr) {
-    if (addr != 0x7103549720 && addr != 0x7103725030) return 0;
+    static const u64 THEM[] = {0x7103549720, 0x7103725030, 0x710356dd50, 0x710361d5f0, 0x7103618c80, 0x7103619130, 0x710355baf0};
+    u32 i = 0;
+    while (i < sizeof THEM / sizeof *THEM && THEM[i] != addr) i++;
+    if (i == sizeof THEM / sizeof *THEM) return 0;
     const char *late = getenv("SSBU_DRAW_LATE"), *two = getenv("SSBU_VI_DOUBLE");
     return !(late && *late == '0' && two && *two == '0');
 }

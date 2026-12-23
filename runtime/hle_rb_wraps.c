@@ -17,6 +17,9 @@ void rb_gc_step(Cpu *c, GuestFn *orig);                 /* the Lua collector's s
 extern int rb_on;
 
 int draw_late_kick(Cpu *c);                                      /* (hle_latency.c: SSBU_DRAW_LATE) */
+int draw_late_effect(Cpu *c);
+int draw_late_camera(Cpu *c);
+int draw_late_effects(Cpu *c);
 void draw_late_run(Cpu *c, u64 lr, void (*kick)(Cpu *));
 void vi_double_wait(void);                                       /* (ipc_vi.c: SSBU_VI_DOUBLE) */
 extern volatile LONG rb_fast;
@@ -36,15 +39,15 @@ static void kick_now(Cpu *c) { rb_job_kick(c, f_7103549720_orig); }
  * 32 dynamic resolution, 64 the effect emitters' tick. */
 #define LITE(a, group, ret) do { if (rb_lite_skip(c, group)) { c->x[0] = (ret); return; } f_##a##_orig(c); } while (0)
 /* signature: 16 words, sha256 f789212bc42da8c1 */
-HLE_WRAP(710361d5f0) { LITE(710361d5f0, 1, 0); }
+HLE_WRAP(710361d5f0) { if (draw_late_camera(c)) return; LITE(710361d5f0, 1, 0); }
 /* signature: 16 words, sha256 e34905d68bcf5199 */
-HLE_WRAP(7103618c80) { LITE(7103618c80, 1, 0); }
+HLE_WRAP(7103618c80) { if (draw_late_camera(c)) return; LITE(7103618c80, 1, 0); }
 /* signature: 16 words, sha256 37f50293dde03309 */
 HLE_WRAP(7103864cb0) { LITE(7103864cb0, 1, 0); }
 /* signature: 16 words, sha256 6b0f9737340e8575 */
 HLE_WRAP(7103619630) { LITE(7103619630, 1, 0); }
 /* signature: 16 words, sha256 5464bb21a5206c20 */
-HLE_WRAP(7103619130) { LITE(7103619130, 1, 0); }
+HLE_WRAP(7103619130) { if (draw_late_camera(c)) return; LITE(7103619130, 1, 0); }
 /* signature: 16 words, sha256 9299926a178c8cb0 */
 HLE_WRAP(7103632e00) { LITE(7103632e00, 2, 0); }
 /* signature: 16 words, sha256 f920f7346c89bda2 */
@@ -72,7 +75,9 @@ HLE_WRAP(71036f79c0) { LITE(71036f79c0, 16, 1); }
 /* signature: 16 words, sha256 1c1d0f746c9a475b */
 HLE_WRAP(71036194a0) { LITE(71036194a0, 32, 0); }
 /* signature: 16 words, sha256 3f29e611e32ef3b3 */
-HLE_WRAP(710356dd50) { LITE(710356dd50, 64, 0); }
+HLE_WRAP(710356dd50) { if (draw_late_effect(c)) return; LITE(710356dd50, 64, 0); }
+/* signature: 16 words, sha256 cc2369c077f7deb5 */
+HLE_WRAP(710355baf0) { if (draw_late_effects(c)) return; f_710355baf0_orig(c); }
 
 /* (SSBU Arena's SKIPF, 4774203 + f9b673b; the 13.0.5 addresses from its table) Functions that do nothing a re-run frame
  * needs: with SSBU_RB_SKIPF=<bits> a frame run again returns from them at once (bit 0 the first here, ... bit 5 the last).

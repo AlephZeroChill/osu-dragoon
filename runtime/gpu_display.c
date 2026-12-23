@@ -436,8 +436,8 @@ int display_refresh_mult(void) {
     load();
     int fps = display_frame_rate(), m = fps >= 240 ? 4 : fps >= 120 ? 2 : 1;
     if (m == 1 || display_frame_rate_refused) return 1;
-#ifndef _WIN32
-    return 1;   /* (120/240 are Windows-only for now: net_match_now() does not see every networked match elsewhere) */
+#if !defined(_WIN32) && !defined(__linux__)
+    return 1;   /* (not on macOS: net_match_now() sees no networked match there) */
 #endif
     static int runahead = -1;
     if (runahead < 0) { const char *e = getenv("SSBU_RUNAHEAD"); runahead = e && *e ? atoi(e) > 0 : 0; }
