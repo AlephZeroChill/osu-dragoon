@@ -712,7 +712,7 @@
     "The folder with prod.keys and title.keys": "包含 prod.keys 和 title.keys 的文件夹",
     "The frame rate and a graph of frame times (F1 shows or hides it while playing; F2 adds details).": "显示帧率及帧时间图表（游戏时按 F1 显示或隐藏，按 F2 显示详情）。",
     "The frame rate in the corner. F1 shows or hides it while playing.": "角落中的帧率显示。游戏中按 F1 显示或隐藏。",
-    "The frames the game's own netcode waits before your inputs count online (Auto: its own choice, from the connection). Fewer frames answer sooner but stutter on a slow connection. Counts from the next match.": "游戏原生联机代码等待多少帧后应用输入（自动：根据连接情况决定）。帧数越少，响应越快，但网络较差时可能卡顿。从下一局开始生效。",
+    "The frames before your inputs count online (Auto: chosen from the connection). A number is yours alone, the other player keeps theirs. Fewer frames mean more rollbacks on a slow connection; with rollback netcode off, the match stutters instead. Counts from the next match.": "联机时输入延迟多少帧后生效（自动：根据连接情况决定）。手动设定的帧数只对自己有效，对方保持其原有延迟。帧数越少，连接较慢时回滚越多；关闭回滚联机代码时，对局则会卡顿。从下一局开始生效。",
     "The game closed before startup completed. Open Connection log for details, then try again.": "游戏在启动完成前已关闭，请查看连接日志后重试。",
     "The game exited before its window opened.": "游戏在窗口打开前已退出。",
     "The game is not built yet. Run the installer first.": "游戏尚未构建，请先运行安装程序。",

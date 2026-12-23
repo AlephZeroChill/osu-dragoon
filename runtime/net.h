@@ -118,8 +118,8 @@ int net_join_state(char *why, size_t n);
  * online_server.txt not "off"), and online_rollback.txt (the settings menu's Online > Rollback
  * netcode) not "off". Read from the files and variables alone, so it may be asked before main. */
 int net_rollback_default(void);
-/* (hle_online_delay.c) The game's own netcode's online input delay: the setting (-1 auto, else 0-25 frames,
- * config/online_delay.txt) and the game's own choice at the last match set-up (-1 none yet). */
+/* (hle_online_delay.c) The online input delay: the setting (-1 auto, else 0-25 frames, config/online_delay.txt; in a
+ * rollback match hle_rb_core.c own_delay_pick) and the game's own choice at the last match set-up (-1 none yet). */
 int online_delay_setting(void);
 int online_delay_last_auto(void);
 

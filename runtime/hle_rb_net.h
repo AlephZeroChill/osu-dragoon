@@ -187,6 +187,12 @@ int rbn_sync_wait(uint32_t frame);                              /* frames to wai
  * frame. Returns this frame's extra time in ms (0: none). frame_ms: one frame's period. */
 #define RBN_TS_EVERY 30
 #define RBN_TS_MAX_MS 4.0
+#define RBN_TS_FAST_MS 0.8    /* (rbn_sync_lead) at most this much sooner a frame while the lead is built */
+#define RBN_TS_FAST_FRAMES 6   /* ... and so many frames' time in all, less what was given back since: two games that both mean to lead do not run away */
+/* the frames this game means to run ahead of the others (0: in step). With an input delay of its own under the agreed one, its
+ * pads would reach the others later than agreed; run that much ahead, they come in time, and the frames guessed are this
+ * game's. rbn_sync_extra_ms then keeps to that lead: under it, a frame comes a little sooner (a negative result). */
+void rbn_sync_lead(double frames);
 double rbn_sync_extra_ms(uint32_t frame, double frame_ms);
 double rbn_sync_gap_ms(void);                                   /* (the newest estimate: > 0 this game is ahead) */
 int rbn_players(void);

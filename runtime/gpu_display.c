@@ -1160,8 +1160,9 @@ static double tick_owed;   /* (display pacing: what is owed short of one of the 
  * rb_vsync_skip, which this file does not link against). */
 int display_tick_stretch(double ms) {
     load();
-    if (ms <= 0) return 0;
+    if (ms == 0) return 0;
     int hz = (int)vblank_hz;   /* (0: the clock paces the ticks - clock or vrr, or display pacing fallen back to it) */
+    if (ms < 0 && cfg.pacing == PACING_DISPLAY && hz) return 0;   /* (a monitor's refresh comes no sooner) */
     if (cfg.pacing == PACING_DISPLAY && hz) {   /* (held to the monitor: whole refreshes, the monitor's own where it is faster than 60 Hz) */
         double step = hz >= 118 ? 1000.0 / hz : 1000.0 / 60;
         tick_owed += ms;
@@ -1234,7 +1235,7 @@ void display_wait_tick(void) {
     }
     ticks++;
     {   LONG64 st = InterlockedExchange64(&tick_stretch_us, 0);   /* (rollback's time sync: this refresh and the next ones later) */
-        if (st > 0) base.QuadPart += st * freq.QuadPart / 1000000; }
+        if (st) base.QuadPart += st * freq.QuadPart / 1000000; }
     long long due = base.QuadPart + ticks * freq.QuadPart / rate;
     for (;;) {
         QueryPerformanceCounter(&now);

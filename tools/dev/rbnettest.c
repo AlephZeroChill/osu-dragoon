@@ -335,6 +335,21 @@ int main(int argc, char **argv) {
             }
         }
         printf("time sync: a game ahead slowed by fractions of a frame, one behind or level not at all\n");
+        /* (rbn_sync_lead: a game with an input delay of its own keeps ahead by the lead: behind it, sooner by RBN_TS_FAST_MS a
+         * frame at most and by RBN_TS_FAST_FRAMES frames in all - the other may mean to lead too; at it, nothing; past it, slower) */
+        static const struct { int32_t diff; double lead, want; } leads[] = {{4, 2, 0}, {0, 2, -2 * 1000.0 / 60 / 2 / RBN_TS_EVERY}, {-20, 2, -RBN_TS_FAST_MS},
+                                                                            {8, 2, 2 * 1000.0 / 60 / 2 / RBN_TS_EVERY}, {0, 0, 0}, {-4, -1, 0}};
+        for (size_t k = 0; k < sizeof leads / sizeof leads[0]; k++) {
+            rbn_reset(2, 0, 2); rbn_sync_reset(); rbn_sync_lead(leads[k].lead);
+            for (int i = 0; i < 30; i++) rbn_sync_sample(1, leads[k].diff, 0);
+            double got = rbn_sync_extra_ms(RBN_TS_EVERY, 1000.0 / 60);
+            if (got < leads[k].want - 1e-6 || got > leads[k].want + 1e-6) { fprintf(stderr, "FAIL: a lead of %.0f, case %zu: %.4f ms a frame, not %.4f\n", leads[k].lead, k, got, leads[k].want); return 1; }
+        }
+        rbn_reset(2, 0, 2); rbn_sync_reset(); rbn_sync_lead(2);
+        double gained = 0;
+        for (uint32_t f = 1; f <= 60 * 60; f++) { rbn_sync_sample(1, -4, 0); gained -= rbn_sync_extra_ms(f, 1000.0 / 60); }
+        if (gained < 4 * 1000.0 / 60 || gained > (RBN_TS_FAST_FRAMES + 2) * 1000.0 / 60) { fprintf(stderr, "FAIL: a lead never reached gained %.1f ms in a minute\n", gained); return 1; }
+        printf("time sync: a game that leads keeps its lead, and stops hurrying when the other never falls behind (%.0f ms gained)\n", gained);
         rbn_reset(2, 0, 2); rbn_sync_reset();
     }
     {   /* the stick hysteresis (rbn_local): a stick wavering by less than RBN_HYST sends the same value; the middle at once */
