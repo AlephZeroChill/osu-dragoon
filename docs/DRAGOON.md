@@ -98,17 +98,25 @@ Beside the recompiled game, on the same computer with the same save, shaders and
 - **The same fights.** Seven of them with a fixed seed, 26 fighters and seven stages, gave the same `SSBU_FIGHT_HASH` log, 49,600
   lines. At normal speed player 1's scripted buttons came two or three frames later in the recompiled game. Without them the
   logs were the same there too.
-- **Speed.** Mario against Link with `SSBU_SPEED=0`, the mean of 8 runs of each in turns, with the lowest and highest:
+- **Speed.** Mario against Link with `SSBU_SPEED=0` and `SSBU_CORES=0`, the mean of 4 runs of each in turns, with the lowest and
+  highest. All gave the same `SSBU_FIGHT_HASH` log:
 
 | | Dragoon | Recompiled | Dragoon ÷ recompiled |
 | :--- | ---: | ---: | ---: |
-| Frames a second | 219 (212-225) | 253 (243-259) | 0.87 |
-| Processor time per frame | 14.3 ms (14.0-14.6) | 13.1 ms (12.8-13.6) | 1.09 |
-| Of that, the game's own threads | 7.5 ms (7.3-7.7) | 6.3 ms (6.1-6.6) | 1.18 |
-| Memory | 4.3 GB | 3.2 GB | 1.36 |
-| From the start to the fight | 12.8 s (12.1-13.4) | 9.4 s (9.1-10.0) | 1.35 |
+| Frames a second | 326 (322-334) | 340 (333-345) | 0.96 |
+| Processor time per frame | 10.8 ms (10.7-10.9) | 10.6 ms (10.4-10.9) | 1.01 |
+| Of that, the game's own threads | 5.2 ms (5.2-5.3) | 5.1 ms (5.0-5.2) | 1.03 |
+| Memory | 4.5 GB | 3.3 GB | 1.39 |
+| From the start to the fight | 10.8 s (10.6-11.3) | 8.6 s (8.4-8.9) | 1.26 |
 
-At normal speed both keep 60 frames a second. In 4 runs each, 2 frames of a fight took over 25 ms with Dragoon and 1 recompiled.
+The first version of this fork had 205 (195-212) frames a second in the same set of runs. Most of the difference is in the
+runtime, and the recompiled game gains from that as well: the renderer keeps models on the graphics card (`SSBU_MODELS`), the write
+watch leaves the game's memory in large pages (`SSBU_LARGE_PAGES`), and the Lua collector has no more than its share of a frame.
+With the threads on separate L3 caches (`SSBU_CORES`), where the processor has them, Dragoon has 346 (343-351) and the recompiled
+game 366 (358-371).
+
+At normal speed both keep 60 frames a second. In 4 runs each of the first version, 2 frames of a fight took over 25 ms with Dragoon
+and 1 recompiled.
 
 ## Speed
 
