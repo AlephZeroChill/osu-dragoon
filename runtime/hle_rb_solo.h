@@ -67,11 +67,15 @@ static struct {
     double q_min[16], q_sum[16]; int q_n[16]; u32 acked[16], mark;   /* pads sent after `mark`: how long until they were used */
     double o_sum; int o_n;                   /* how many frames ahead the others' pads were here */
     int drops, dropped_at, fast; double turn, gain;   /* frames of own delay to leave out; of the pace to make good (+) or give back */
-    double early, here; int lead_said;       /* (the log's: frames this game's pads are early there, theirs here) */
+    double early, jitter, here; int lead_said;       /* (the log's: frames this game's pads are early there, jitter, theirs here) */
     double wait_ms[8]; int wait_n;
     long long waits, waits_s, rolled, frames, refused; int deep_s, waiting;
     double t0, t_line, stood_t0, stood_ms; long long shown;   /* (stood_ms: how long it stood still in all) */
     volatile int trip[16];                   /* (ms, -1 not known: solo_ping_view) */
+    FILE *trace;                             /* (SSBU_RB_SOLO_TRACE: per-frame pace trace for replay) */
+    int ab_sec, ab_mode, ab_seg;             /* (SSBU_RB_SOLO_AB: in-match ABBA toggle between patched and solo_sync) */
+    u32 ab_t0; long long ab_rb0, ab_w0, ab_co0, ab_d11_0;
+    double ab_e_sum, ab_e_min, ab_h_sum; int ab_n, ab_rec;
 } SO;
 
 #define SO_RAW 128                   /* (frames of the others kept as they came: solo_refill) */
@@ -207,6 +211,7 @@ static void solo_end(const char *why) {
             SO.e, SO.e_game, SO.cmp_ok, SO.cmp_bad, SO.put_bad, SO.refused, SO.apart, SO.cmp_bad ? " (the games went apart)" : "");
     fprintf(stderr, "[rb] solo: net check: %lld frames hashed again after a rollback with their pads all real, %lld of them DIFFERENT\n", net_again, net_again_bad);
     if (SO.cmp_bad) fprintf(stderr, "[rb] solo: the first different one at frame %u\n", SO.cmp_first_bad);
+    if (SO.trace) { fclose(SO.trace); SO.trace = NULL; }
     { void net_rb_counts_report(void); net_rb_counts_report(); }
 }
 /* the fight running now is the practice one of the search: the match found has no lockstep of its own yet */
@@ -275,9 +280,11 @@ static int solo_begin(void) {
     memset(SO.sent_key, 0, sizeof SO.sent_key); memset(SO.rng_key, 0, sizeof SO.rng_key); memset(SO.cmp_key, 0, sizeof SO.cmp_key);
     memset(SO.put_key, 0, sizeof SO.put_key); SO.put_bad = SO.apart = 0; SO.wr_n = 0; memset(SO.wr, 0, sizeof SO.wr);
     SO.cmp_ok = SO.cmp_bad = 0; SO.cmp_first_bad = 0;
-    SO.gain = SO.turn = SO.early = SO.here = 0; SO.drops = SO.dropped_at = SO.fast = SO.lead_said = 0; SO.wait_n = 0;
+    SO.gain = SO.turn = SO.early = SO.jitter = SO.here = 0; SO.drops = SO.dropped_at = SO.fast = SO.lead_said = 0; SO.wait_n = 0;
     for (int s = 0; s < 16; s++) { SO.acked[s] = 0; SO.trip[s] = -1; }
     SO.mark = 1; solo_window();
+    { const char *tp = getenv("SSBU_RB_SOLO_TRACE"); if (SO.trace) { fclose(SO.trace); SO.trace = NULL; } if (tp && *tp) SO.trace = fopen(tp, "w"); }
+    { const char *ab = getenv("SSBU_RB_SOLO_AB"); SO.ab_sec = ab && *ab ? atoi(ab) : 0; SO.ab_mode = 0; SO.ab_seg = 0; SO.ab_t0 = 0; SO.ab_rec = 0; }
     SO.waits = SO.waits_s = SO.rolled = SO.frames = SO.refused = 0; SO.deep_s = SO.waiting = 0; SO.shown = 0; SO.stood_ms = 0; SO.t0 = SO.t_line = now_ms();
     AcquireSRWLockExclusive(&solo_pk_lock);
     memset(solo_pk, 0, sizeof solo_pk);
@@ -408,6 +415,7 @@ static void solo_waited(void) {
         if (SO.wait_n >= 4 && t - SO.wait_ms[(SO.wait_n - 4) & 7] < 10000 && SO.e < SO.e_game) {   /* (again and again: a longer trip than thought) */
             SO.e++; if (SO.e_want < SO.e) SO.e_want = SO.e;
             SO.wait_n = 0;
+            SO.drops = 0; SO.gain = 0; SO.turn = 0;
             net_own_delay = SO.e; InterlockedIncrement(&rb_ping_gen);
             fprintf(stderr, "[rb] solo: the other player's pads came too late 4 times in 10 s: this game's input delay %d from now on\n", SO.e);
         }
@@ -578,13 +586,14 @@ static double solo_trip(int station) {
     return ms > 0 && ms < 5000 ? ms : -1;
 }
 static void solo_look(u32 key) {
-    double over = 1e9;
+    double over = 1e9, raw = 1e9;
     for (int s = 0; s < 16; s++) {
         double trip = SO.q_n[s] ? solo_trip(s) : -1;
         if (trip < 0) continue;
         double early = (SO.q_min[s] - trip) / SO_FRAME, jitter = (SO.q_sum[s] / SO.q_n[s] - SO.q_min[s]) / SO_FRAME;
         double o = early - SO_SPARE - (jitter > 3 ? 3 : jitter);
-        if (o < over) { over = o; SO.early = early; }
+        if (o < over) { over = o; SO.early = early; SO.jitter = jitter; }
+        if (early - SO_SPARE < raw) raw = early - SO_SPARE;   /* (a stall inflates mean(q)-min(q): never speed up for it) */
     }
     if (over > 1e8 || !SO.o_n) return;
     SO.here = SO.o_sum / SO.o_n;
@@ -594,10 +603,10 @@ static void solo_look(u32 key) {
         SO.drops = spare < left ? spare : left;
         SO.turn = left - SO.drops + (over - SO.drops < 0 ? SO.drops - over : 0); SO.fast = 1;
         if (SO.drops == left && SO.turn < 0.5) SO.turn = 0;
-    } else if (over < -0.5) { SO.turn = over < -4 ? 4 : -over; SO.fast = over < -2; }
+    } else if (raw < -0.5) { SO.turn = raw < -4 ? 4 : -raw; SO.fast = raw < -2; }
     else if (over > 0.8 && SO.here < 1) {
         double back = over - 0.3 < 1.2 - SO.here ? over - 0.3 : 1.2 - SO.here;
-        SO.turn = back > 4 ? -4 : -back;
+        SO.turn = back > 8 ? -8 : -back;
     }
     if (left <= 0 && !SO.lead_said) {
         SO.lead_said = 1;
@@ -605,7 +614,94 @@ static void solo_look(u32 key) {
                 key, SO.e, SO.e_game, SO.early, SO.here);
     }
 }
+/* Textbook GGPO-style continuous time sync (behind SSBU_RB_SOLO_SYNC=1, or toggled by SSBU_RB_SOLO_AB):
+ * unused pads of ours at the other game = newest sent - newest used - round trip in frames. */
+static double solo_ts_e[64], solo_ts_h[64]; static u32 solo_ts_n;
+static double solo_sync_early(u32 *out_used, double *out_trip) {
+    double least = 1e9, t_out = -1; u32 u_out = 0;
+    for (int i = 0; i < SO.n; i++) {
+        int s = SO.station[i];
+        if (SO.nth[i] || s == SO.own_station || rbn_gone_after(i)) continue;
+        double trip = solo_trip(s); if (trip < 0) continue;
+        u32 used = solo_key_of(ld16(SO.self + SO_STATION * (u64)s + 38728)) - 1;
+        double q = (double)(i32)(rbn_local_newest() - used) - trip / SO_FRAME;
+        if (q < least) { least = q; u_out = used; t_out = trip; }
+    }
+    if (out_used) *out_used = u_out;
+    if (out_trip) *out_trip = t_out;
+    return least;
+}
+static int solo_sync_wanted(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("SSBU_RB_SOLO_SYNC"); on = !(e && *e == '0'); }
+    return SO.ab_sec > 0 ? SO.ab_mode : on;
+}
+static void solo_sync(u32 key) {
+    double least = solo_sync_early(NULL, NULL);
+    if (least > 1e8) return;
+    static int env = -1, win; static double gain, target;
+    if (env < 0) {
+        const char *e = getenv("SSBU_RB_SOLO_TS");
+        win = 20; gain = 0.5; target = 1.5;
+        if (e && *e) sscanf(e, "%d,%lf,%lf", &win, &gain, &target);
+        if (win < 1) win = 1; if (win > 64) win = 64;
+        env = 1;
+    }
+    solo_ts_e[solo_ts_n % 64] = least;
+    solo_ts_h[solo_ts_n % 64] = (double)(i32)(net_remote_low() - key);
+    solo_ts_n++;
+    if (solo_ts_n < (u32)win) return;
+    double lo = 1e9, h = 0;
+    for (int k = 1; k <= win; k++) { double v = solo_ts_e[(solo_ts_n - k) % 64]; if (v < lo) lo = v; h += solo_ts_h[(solo_ts_n - k) % 64] / win; }
+    SO.early = lo; SO.here = h; SO.jitter = 0; SO.turn = lo - target;
+    double err = lo - target, ex = 0;
+    if (err > 0.4 && h < 1) { ex = err * gain; if (ex > 1.5) ex = 1.5; }   /* (0.4: catches lo == 2.0 when RTT is an exact multiple of a frame) */
+    else if (err < -0.5) { ex = err * gain; if (ex < -0.8) ex = -0.8; }
+    if (ex != 0) { pace_excused = 1; if (display_tick_stretch(ex)) InterlockedIncrement(&rb_vsync_skip); }
+}
+static long long solo_d11(void) { long long s = 0; for (int d = 11; d < 16; d++) s += catch_d_n[d]; return s; }
+static void solo_ab_tick(u32 key) {
+    if (SO.ab_sec <= 0 || SO.e > SO.e_want || SO.drops) return;
+    static const int order[4] = {0, 1, 1, 0};   /* ABBA */
+    u32 len = (u32)SO.ab_sec * 60u;
+    if (!SO.ab_t0) {
+        SO.ab_t0 = key; SO.ab_mode = order[SO.ab_seg & 3]; SO.ab_rec = 0;
+        solo_ts_n = 0; SO.turn = 0; SO.mark = SO.sent_new; solo_window();
+        fprintf(stderr, "[rb] solo AB: seg %d start at frame %u mode=%s\n", SO.ab_seg, key, SO.ab_mode ? "sync" : "patched");
+        return;
+    }
+    u32 age = key - SO.ab_t0;
+    if (!SO.ab_rec && age >= 120) {   /* (count from +2 s into each segment, right when the segment's stall lands) */
+        SO.ab_rec = 1; SO.ab_rb0 = net_rollbacks; SO.ab_w0 = SO.waits; SO.ab_co0 = catch_over; SO.ab_d11_0 = solo_d11();
+        SO.ab_e_sum = 0; SO.ab_e_min = 1e9; SO.ab_h_sum = 0; SO.ab_n = 0;
+    }
+    if (SO.ab_rec) {
+        double q = solo_sync_early(NULL, NULL);
+        if (q < 1e8) { SO.ab_e_sum += q; if (q < SO.ab_e_min) SO.ab_e_min = q; }
+        SO.ab_h_sum += (double)(i32)(net_remote_low() - key); SO.ab_n++;
+    }
+    if (age >= len) {
+        if (SO.ab_rec && SO.ab_n)
+            fprintf(stderr, "[rb] solo AB: seg %d DONE mode=%s frames=%u..%u rb=%lld waits=%lld catch_over=%lld d11=%lld early=%.2f(min %.1f) here=%.2f\n",
+                    SO.ab_seg, SO.ab_mode ? "sync" : "patched", SO.ab_t0 + 120, key, net_rollbacks - SO.ab_rb0, SO.waits - SO.ab_w0,
+                    catch_over - SO.ab_co0, solo_d11() - SO.ab_d11_0, SO.ab_e_sum / SO.ab_n, SO.ab_e_min, SO.ab_h_sum / SO.ab_n);
+        SO.ab_seg++; SO.ab_t0 = key; SO.ab_mode = order[SO.ab_seg & 3]; SO.ab_rec = 0;
+        solo_ts_n = 0; SO.turn = 0; SO.mark = SO.sent_new; solo_window();
+        fprintf(stderr, "[rb] solo AB: seg %d start at frame %u mode=%s\n", SO.ab_seg, key, SO.ab_mode ? "sync" : "patched");
+    }
+}
+static void solo_trace_row(u32 key) {
+    if (!SO.trace) return;
+    u32 used = 0; double trip = -1;
+    solo_sync_early(&used, &trip);
+    fprintf(SO.trace, "%u %u %u %.2f %u %lld %lld %d\n", key, rbn_local_newest(), used, trip, net_remote_low(), net_rollbacks, SO.waits, SO.e);
+    if (key % 60 == 0) fflush(SO.trace);
+}
 static void solo_pace(u32 key) {
+    solo_ab_tick(key);
+    solo_trace_row(key);
+    if (solo_sync_wanted() && SO.e <= SO.e_want && !SO.drops) { SO.turn = 0; solo_sync(key); return; }
+    solo_ts_n = 0;
     double t = now_ms(), ex = 0;
     int n = 1000;
     for (int i = 0; i < SO.n; i++) {
@@ -630,11 +726,11 @@ static void solo_pace(u32 key) {
             SO.turn -= ex / SO_FRAME; if (SO.turn < 0) SO.turn = 0;
             ex = -ex;
         } else if (SO.turn < 0) {
-            ex = SO.here > -2 ? 0.07 : SO.here > -4 ? 0.17 : 0.5;
+            ex = SO.turn < -3 ? 1.5 : SO.turn < -1.5 ? 0.8 : 0.3;
             SO.turn += ex / SO_FRAME; if (SO.turn > 0) SO.turn = 0;
         }
         if (SO.drops <= 0 && SO.turn == 0) { SO.gain = 0; SO.mark = SO.sent_new; solo_window(); }
-    } else if (n < 1000 && n >= (SO.e > SO.e_want ? 15 : 45)) { solo_look(key); if (!SO.drops && SO.turn == 0) solo_window(); }
+    } else if (n < 1000 && n >= (SO.e > SO.e_want ? 15 : 20)) { solo_look(key); if (!SO.drops && SO.turn == 0) solo_window(); }
     if (ex) { pace_excused = 1; if (display_tick_stretch(ex)) InterlockedIncrement(&rb_vsync_skip); }
 }
 /* (solo_frame) pick up a mid-match Online > Input delay change immediately (or within 1 s if the file was edited directly) */
@@ -667,8 +763,8 @@ static void solo_frame(u32 key) {
     if (!SO.hold_io) rb_io_gate(key);
     if (++SO.shown % 60 == 0) {
         fprintf(stderr, "[rb] solo, fight frame %lld (%u), the last 60 shown in %.0f ms: the lockstep %d frames behind this game, the newest guess %d ahead of the real pads at most; %lld rollbacks, stood still %lld times "
-                "(%lld in the last second); own delay %d; its pads %.1f frames early there, theirs %.1f here; checks alike %lld, different %lld; packet numbers kept %lld times; a save %.2f ms, a load %.2f ms\n",
-                S.frames, key, now_ms() - SO.t_line, (i16)((u16)(SO.base + key + 1) - ld16(SO.self + 2)), SO.deep_s, net_rollbacks, SO.waits, SO.waits_s, SO.e, SO.early, SO.here, SO.cmp_ok, SO.cmp_bad,
+                "(%lld in the last second); own delay %d; its pads %.1f frames early there (jit %.1f), theirs %.1f here (turn %.1f); checks alike %lld, different %lld; packet numbers kept %lld times; a save %.2f ms, a load %.2f ms\n",
+                S.frames, key, now_ms() - SO.t_line, (i16)((u16)(SO.base + key + 1) - ld16(SO.self + 2)), SO.deep_s, net_rollbacks, SO.waits, SO.waits_s, SO.e, SO.early, SO.jitter, SO.here, SO.turn, SO.cmp_ok, SO.cmp_bad,
                 (long long)solo_packets_on, rb_save_count ? rb_save_parts[3] / (double)rb_save_count : 0.0, rb_load_count ? rb_load_parts[5] / (double)rb_load_count : 0.0);
         SO.waits_s = 0; SO.deep_s = 0; SO.t_line = now_ms();
         for (int s = 0; s < 16; s++) SO.trip[s] = (int)(solo_trip(s) + 0.5);

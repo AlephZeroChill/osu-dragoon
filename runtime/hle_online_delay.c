@@ -707,5 +707,23 @@ HLE_WRAP(71016d7730) {
         if (solo) rb_solo_step_after(self);
         if (!solo || !rb_solo_step_again(self)) break;
     }
+    {   /* (test-only SSBU_NET_WAIT_LOG=1: count state-4 steps where the lockstep released no new frame on a delay peer) */
+        static int wl = -1, was_s4; static u16 last_rel; static long calls_s4, waits_s4;
+        if (wl < 0) { const char *e = getenv("SSBU_NET_WAIT_LOG"); wl = e && *e == '1'; }
+        if (wl) {
+            u8 st = ld8(self + 0x62);
+            u16 rel = ld16(self + 2);
+            if (st == 4) {
+                if (was_s4 && rel == last_rel) waits_s4++;
+                else if (!was_s4) { calls_s4 = waits_s4 = 0; }
+                last_rel = rel; calls_s4++; was_s4 = 1;
+                if (calls_s4 % 60 == 0)
+                    fprintf(stderr, "[net] delay waits: calls=%ld waits=%ld rel=%u\n", calls_s4, waits_s4, rel);
+            } else if (was_s4) {
+                fprintf(stderr, "[net] delay waits: end calls=%ld waits=%ld rel=%u\n", calls_s4, waits_s4, last_rel);
+                was_s4 = 0;
+            }
+        }
+    }
     online_pads_local(self, 1);
 }

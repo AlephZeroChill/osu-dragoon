@@ -28,8 +28,8 @@ class SoloTests(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.dir, ignore_errors=True)
 
-    def run_one(self, *args, seed=None):
-        env = dict(os.environ, **({} if seed is None else {'SEED': str(seed)}))
+    def run_one(self, *args, seed=None, extra_env=None):
+        env = dict(os.environ, **({} if seed is None else {'SEED': str(seed)}), **(extra_env or {}))
         r = subprocess.run([self.exe, *map(str, args)], capture_output=True, text=True, timeout=60, env=env)
         m = re.search(r'rollbacks (\d+), stood still (\d+), the others (\d+), speed ([\d.]+) %', r.stdout)
         return r.returncode, r.stdout, m and (int(m[1]), int(m[2]), int(m[3]), float(m[4]))
@@ -44,7 +44,8 @@ class SoloTests(unittest.TestCase):
                 self.assertEqual(code, 0, out)
                 code, out, solo = self.run_one(*line, 'solo', clock)
                 self.assertEqual(code, 0, out)
-                self.assertGreater(solo[0], 0, out)
+                if line[0] >= 20:   # (at 5 ms one-way with delay 3 there is room for zero rollbacks)
+                    self.assertGreater(solo[0], 0, out)
                 self.assertEqual(solo[1], 0, out)
                 self.assertLessEqual(solo[2], alone[2] + 2, out)
                 self.assertGreater(solo[3], 99.8, out)
@@ -72,10 +73,35 @@ class SoloTests(unittest.TestCase):
                 code, out, _ = self.run_one(*case, 'solo')
                 self.assertEqual(code, 0, out)
 
+    def test_recurring_stalls_recover(self):
+        # 72 ms one-way, 8 ms jitter, game delay 7, own delay 5, recurring opponent stalls every ~6 s (32-112 ms):
+        # once pace recovers promptly (without false speed-ups), rollbacks stay well below the stuck-ahead baseline (~330).
+        totals = []
+        for seed in range(1, 7):
+            code, out, solo = self.run_one(72, 8, 0, 7, 5, 2, 'solo', seed=seed, extra_env={'STALLS': '6:80'})
+            self.assertEqual(code, 0, out)
+            self.assertEqual(solo[2], 0, out)   # the other game never waits
+            totals.append(solo[0])
+        self.assertLess(sum(totals) / len(totals), 180, f'mean rollbacks {sum(totals)/len(totals):.1f}: {totals}')
+
+    def test_mid_match_delay_raise_pulls_back(self):
+        # Raising own delay 2 -> 6 at frame 1500 lets the 20-ack look order the right pull-back without overshooting:
+        # 03f0f77 stays near ~198 rollbacks, queued turn -= delta overshoots (~230 and peer waits).
+        totals = []
+        for seed in range(1, 25):
+            code, out, solo = self.run_one(72, 8, 0, 7, 2, 2, 'solo', seed=seed, extra_env={'MID_DELAY': '1500:6'})
+            self.assertEqual(code, 0, out)
+            self.assertEqual(solo[1], 0, out)
+            self.assertEqual(solo[2], 0, out)
+            totals.append(solo[0])
+        self.assertLess(sum(totals) / len(totals), 180, f'mean rollbacks {sum(totals)/len(totals):.1f}: {totals}')
+
     def test_the_test_can_fail(self):
         for bug in ('packets', 'pads', 'checks', 'end'):
             with self.subTest(bug=bug):
-                code, out, _ = self.run_one(41, 3, 1, 5, 2, 2, bug)
+                # (bug='end' needs guesses at fight end; at 41 ms with improved pacing the end is already real)
+                line = (95, 8, 1, 8, 1, 2) if bug == 'end' else (41, 3, 1, 5, 2, 2)
+                code, out, _ = self.run_one(*line, bug)
                 self.assertNotEqual(code, 0, out)
 
 

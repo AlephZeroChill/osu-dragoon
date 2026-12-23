@@ -55,7 +55,7 @@ static unsigned GetCurrentThreadId(void) { return 1; }
 static void *rb_main_kthread;
 static int rb_on = 1, net_mode = 2, net_online = 1, net_done, net_own_delay, net_own_fixed, rb_fast, rb_load_anyframe, we_sp_ok, pace_excused, io_on, io_want;
 static int solo_armed, solo_live, solo_loaded, solo_own = -1; static u32 solo_done, solo_loading;
-static long long net_rollbacks, net_depth[16], net_again, net_again_bad, rb_save_count, rb_load_count, rb_save_gpu_pages, rb_save_gpu_overrun, rb_gdef_saves, rb_gdef_inline, rb_gdef_pages;
+static long long net_rollbacks, net_depth[16], net_again, net_again_bad, rb_save_count, rb_load_count, rb_save_gpu_pages, rb_save_gpu_overrun, rb_gdef_saves, rb_gdef_inline, rb_gdef_pages, catch_over, catch_d_n[16];
 static double rb_save_parts[8], rb_load_parts[8], rb_gdef_wait_ms; static u32 pre_frames; static LONG rb_vsync_skip, rb_ping_gen;
 static double clock_now; static double now_ms(void) { return clock_now; }
 static void sm_pre_reset(void) {}
@@ -285,6 +285,42 @@ int main(int argc, char **argv) {
         if (clock_now > 200000) break;
         receive(); stretch = 0; pass();
         next[g] += period[g] + (g ? 0 : stretch);
+        {   static double next_stall = -1; static u32 sq = 12345;
+            const char *st = getenv("STALLS"); double ev, ms;
+            if (g == 1 && st && sscanf(st, "%lf:%lf", &ev, &ms) == 2 && ev > 0) {
+                if (next_stall < 0) next_stall = 6000;
+                if (clock_now > next_stall) {
+                    sq = sq * 1664525u + 1013904223u; next[g] += ms * (0.4 + (sq >> 8) % 1000 / 1000.0);
+                    sq = sq * 1664525u + 1013904223u; next_stall = clock_now + ev * 1000 * (0.5 + (sq >> 8) % 1000 / 1000.0);
+                }
+            }
+        }
+        {   static int stall_done; const char *st = getenv("STALL"); int at; double ms;
+            if (g == 1 && st && !stall_done && sscanf(st, "%d:%lf", &at, &ms) == 2 && ld32(TOY + 8) >= (u32)at) {
+                stall_done = 1; next[g] += ms;
+            }
+        }
+        {   static int md_done; const char *md = getenv("MID_DELAY"); int at, val;
+            if (!g && md && !md_done && sscanf(md, "%d:%d", &at, &val) == 2 && ld32(TOY + 8) >= (u32)at) {
+                md_done = 1; own_set = val; own_gen++;
+            }
+        }
+        {   /* (REPLAY_TRIP=<trace file from SSBU_RB_SOLO_TRACE>: feed recorded RTT ms per frame into station 1) */
+            static FILE *tf; static int tf_init; static u32 tf_k; static double tf_trip = -1;
+            if (!tf_init) { const char *p = getenv("REPLAY_TRIP"); tf = p && *p ? fopen(p, "r") : NULL; tf_init = 1; }
+            if (!g && tf && solo_live) {
+                u32 f = solo_done;
+                while (tf_k < f) {
+                    u32 k, nw, us, rl; double tr;
+                    if (fscanf(tf, "%u %u %u %lf %u %*d %*d %*d", &k, &nw, &us, &tr, &rl) != 5) { fclose(tf); tf = NULL; break; }
+                    tf_k = k; tf_trip = tr;
+                }
+                if (tf_trip > 0 && tf_trip < 5000) {
+                    float ms = (float)tf_trip;
+                    memcpy(at_(SELF + 16344ull * 1 + 38748, 4), &ms, 4);
+                }
+            }
+        }
         if (!g) { u32 f = ld32(TOY + 8); if (f == GO + 300 && !t_go) t_go = clock_now; if (f == (u32)(GO + fight_len) && !t_over) t_over = clock_now; }
         int all = 1; for (int i = 0; i < games; i++) all &= ran[i] >= TOTAL;
         if (all) break;
@@ -293,8 +329,8 @@ int main(int argc, char **argv) {
     if (!lockstep_only && dropped) { printf("%s: FAILED: the others dropped %ld packets numbered as older ones\n", mode, dropped); return 1; }
     double speed = t_over > t_go ? (fight_len - 300) * 1000.0 / 60 / (t_over - t_go) * 100 : 0;
     long theirs = 0; for (int i = 1; i < games; i++) theirs += fight_waits[i];
-    printf("%s: frames run %u %u, first different %u, checks alike %lld different %lld, rollbacks %ld, stood still %ld, the others %ld, speed %.2f %%, own delay %d, packets dropped %ld\n",
-           mode, ran[0], ran[1], bad, SO.cmp_ok, SO.cmp_bad, loads, fight_waits[0], theirs, speed, SO.e, dropped);
+    printf("%s: frames run %u %u, first different %u, checks alike %lld different %lld, rollbacks %ld, stood still %ld, the others %ld, speed %.2f %%, own delay %d, packets dropped %ld, deep6plus %lld\n",
+           mode, ran[0], ran[1], bad, SO.cmp_ok, SO.cmp_bad, loads, fight_waits[0], theirs, speed, SO.e, dropped, net_depth[6] + net_depth[7] + net_depth[8]);
     if (ran[0] < TOTAL || ran[1] < TOTAL) { puts("FAILED: the games did not get to the end"); return 1; }
     if (bad) { puts("FAILED: the games went apart"); return 1; }
     if (!lockstep_only && (SO.cmp_bad || SO.cmp_ok < 1000)) { puts("FAILED: the checks"); return 1; }
