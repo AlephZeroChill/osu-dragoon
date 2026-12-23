@@ -1,7 +1,7 @@
 /* runtime/dragoon.cpp by itself, with a few guest functions: native functions that go on with the game's own code
  * (dragoon_last, dragoon_wrapped_last), and those that compiled code calls directly (dragoon_leaf). tests/test_dragoon.py
  * builds and runs it. Arguments: a folder for its files, and `refused` for a leaf that runs the guest's code, which must end the
- * program. */
+ * program, or `marked` for the marks of what the guest writes (runtime/rt_marks.h). */
 #include "dragoon.cpp"
 #include <stdarg.h>
 
@@ -15,8 +15,10 @@ static void replace(u64 addr, GuestFn *fn) {   /* (NULL: the game's own code aga
     while (natives[i].addr && natives[i].addr != addr) i++;
     natives[i] = {addr, fn};
 }
-static int inline_hooks;
+static int inline_hooks, marked, passed;
 extern "C" {
+int kernel_rb_switch(void) { return marked; }
+void kernel_rb_passed(void *) { passed++; }
 _Noreturn void rt_fatal(const char *fmt, ...) {
     va_list a;
     va_start(a, fmt);
@@ -76,7 +78,7 @@ static void native(u64 at, GuestFn *fn) {
 }
 
 static Cpu cpu;
-static u64 stack[512];
+static u64 own_stack[512], *stack = own_stack;
 /* Runs the loop that often. How many times it entered compiled code. */
 static u64 loop(u64 times) {
     memset(cpu.x, 0, sizeof cpu.x);
@@ -108,11 +110,28 @@ static void runs_the_guest(Cpu *c) { first_own(c); }
 
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
+    marked = argc > 2 && !strcmp(argv[2], "marked");
     dragoon_start(argv[1]);
     guest();
     first_own = dragoon_original(FIRST);
     second_own = dragoon_original(SECOND);
     const u64 N = 1000;
+
+    /* The loop puts two registers on the stack, here the last ones of a block of memory that a mark stands for. */
+    CHECK((rt_marks != NULL) == marked);
+    if (marked) {
+        const u64 at = RT_MARKED + 0x10000;
+        u8 *mark = rt_marks + ((at - RT_MARKED) >> RT_MARK_SHIFT);
+        CHECK(VirtualAlloc((void *)at, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == (void *)at);
+        CHECK(VirtualAlloc(rt_marks, 0x1000, MEM_COMMIT, PAGE_READWRITE) == rt_marks);
+        stack = (u64 *)(at + 8 * RT_MARK_BLOCK) - 500;
+        passed = 0;
+        CHECK(loop(N) < 20 && cpu.x[0] == N && passed);
+        for (int i = 0; i < 16; i++) CHECK(mark[i] == (i == 7));
+        printf("%d failed\n", failed);
+        fflush(stdout);
+        _Exit(failed != 0);
+    }
 
     CHECK(loop(N) < 20);
     CHECK(cpu.x[0] == N && cpu.x[1] == N);

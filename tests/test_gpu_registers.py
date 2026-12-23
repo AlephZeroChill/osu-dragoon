@@ -41,6 +41,7 @@ void gpu_rb_wrote(u64 guest, u64 bytes) { (void)guest; (void)bytes; }
 void gpu_rb_semaphore(u64 guest) { (void)guest; }
 int kernel_rb_gpu_clock(u64 *fixed_ns, i64 *off) { *fixed_ns = 0; *off = 0; return 1; }
 u64 rt_now_ns(void) { return 0; }
+_Noreturn void rt_fatal(const char *fmt, ...) { puts(fmt); exit(1); }
 u64 rt_clock_ns(void) { return 0; }
 u32 gpu_syncpt_min[SYNCPT_MAX], gpu_syncpt_max[SYNCPT_MAX];
 

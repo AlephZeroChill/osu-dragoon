@@ -77,6 +77,7 @@ typedef struct KThread {
     CONDITION_VARIABLE woken;   /* what this thread sleeps on (kwait): wakes go to the threads concerned */
     struct KThread *next_dead;   /* (recycling) the next thread waiting for its host thread to end */
     volatile int rb_state;   /* (rollback, SSBU_RB) 1 while asleep in kwait: kernel_rb_census */
+    RbPasses *passes;        /* (rollback) see rb_passes */
 } KThread;
 
 /* refs: handles open on it; waits: WaitSynchronization calls holding it; gen: how often its slot
@@ -93,9 +94,11 @@ static CRITICAL_SECTION klock;
 static KThread *threads[1024];
 static u32 nthreads;
 static KObject objects[4096];
+static u32 objects_top = 1;                  /* those from here on were never used */
 #define REGIONS 16384
 static Region regions[REGIONS];
 static u32 region_count;
+volatile int kernel_rb_map_changed = 1;   /* (rollback: hle_rb_state.c clears it) a region came, went or changed since */
 static struct { u64 dst, src, size; } maps[1024];
 static u64 heap_size, tlr_next = KERNEL_BASE, next_thread_id = 1;
 #define TLR_AREA 0x1000000ull                /* thread-local regions: a page each from KERNEL_BASE */
@@ -132,10 +135,31 @@ static u64 deadline_of(i64 timeout_ns) { return timeout_ns < 0 ? ~0ull : now_ns(
  * after hle_rb_state.c has set kernel_rb_park. */
 volatile int rb_hold;
 void (*kernel_rb_park)(void *kthread);
+void (*kernel_rb_sleep)(void *kthread, CONDITION_VARIABLE *woken, CRITICAL_SECTION *lock, DWORD ms);   /* (rollback with Dragoon: hle_rb_state.c rb_sleep) */
+/* (rollback with Dragoon: hle_rb_marked.h's early pass) A number for each guest thread: odd while it runs, even while it
+ * waits, and another one after each system call, each wait and each native function that compiled code calls. What a thread
+ * wrote before it changed, everyone sees after.
+ * (Not a savestate's: a load leaves each thread where it waits, as at the save.) */
+RbPasses rb_passes[1024];
+volatile LONG rb_npasses;
+static void pass(KThread *t, u32 by) { if (t->passes) __atomic_store_n(&t->passes->n, t->passes->n + by, __ATOMIC_RELEASE); }
+void kernel_rb_pass(void *kthread) { pass(kthread, 1); }     /* (hle_net.c) into a wait, or out of it */
+void kernel_rb_passed(void *kthread) { pass(kthread, 2); }   /* (dragoon.cpp) out of compiled code */
+static RbPasses *new_passes(void) {
+    for (LONG i = 0; i < 1024; i++) {
+        if (rb_passes[i].used || InterlockedExchange(&rb_passes[i].used, 1)) continue;
+        for (LONG n; (n = rb_npasses) <= i;) InterlockedCompareExchange(&rb_npasses, i + 1, n);
+        return &rb_passes[i];
+    }
+    rt_fatal("kernel: too many guest threads");
+}
 static void rb_park(KThread *me) {
     LeaveCriticalSection(&klock);
+    pass(me, 1);
     if (kernel_rb_park) kernel_rb_park(me);
+    pass(me, 1);
     EnterCriticalSection(&klock);
+    me->rb_state = 0;   /* (a load can have brought it here from its sleep in kwait) */
 }
 
 /* (rollback) Frames still to run again after a load (hle_rb_core.c sets it; the vsync thread,
@@ -156,10 +180,13 @@ static int kwait(KThread *me, u64 deadline) {
         ms = (DWORD)((deadline - now + 999999) / 1000000);
     }
     me->rb_state = 1;
+    pass(me, 1);
     if ((void *)me == rb_main_kthread) rb_main_wait_since = now_ns();
     u64 w0 = rb_fast > 0 && (void *)me == rb_main_kthread ? now_ns() : 0;
-    SleepConditionVariableCS(&me->woken, &klock, ms);
+    if (kernel_rb_sleep) kernel_rb_sleep(me, &me->woken, &klock, ms);
+    else SleepConditionVariableCS(&me->woken, &klock, ms);
     if (w0) { rb_main_wait_ns += now_ns() - w0; rb_main_waits++; }   /* (the profile of re-run frames: the main thread's waits) */
+    pass(me, 1);
     me->rb_state = 0;
     if ((void *)me == rb_main_kthread) rb_main_wait_since = 0;
     if (rb_hold) rb_park(me);
@@ -336,6 +363,7 @@ static u32 new_handle(int type, KThread *t) {
             /* (the queue stays: without recycling a wait on a handle closed meanwhile waits on the
              * slot's next object, as when waits matched handle values) */
             objects[i] = (KObject){type, 0, t, NULL, gen, 1, 0, objects[i].first, objects[i].last};
+            if (i >= objects_top) objects_top = i + 1;
             if (recycle && i >= 2048 && !said_half_full) say_half_full();
             return recycle ? gen << 15 | i : 0xA000 + i;
         }
@@ -407,13 +435,14 @@ static int merges(u32 state) { return state == GM_HEAP || state == GM_STACK || s
 
 static u32 insert_region(u64 base, u64 size, u32 state, u32 perm) {
     if (region_count == REGIONS) rt_fatal("kernel: too many memory regions");
+    kernel_rb_map_changed = 1;
     u32 i = region_count++;
     for (; i > 0 && regions[i - 1].base > base; i--) regions[i] = regions[i - 1];
     regions[i] = (Region){base, size, state, perm};
     return i;
 }
 
-static void erase_region(u32 i) { memmove(&regions[i], &regions[i + 1], (--region_count - i) * sizeof *regions); }
+static void erase_region(u32 i) { kernel_rb_map_changed = 1; memmove(&regions[i], &regions[i + 1], (--region_count - i) * sizeof *regions); }
 
 /* Forget [base, base + size): regions inside it go, regions straddling its ends are trimmed. */
 static void unmap_range(u64 base, u64 size) {
@@ -555,13 +584,13 @@ static void watch_drain(KWatch *a, u64 lo, u64 hi) {
     for (u64 at = lo; at < hi;) {
         ULONG_PTR n = 65536;
         ULONG granularity;
-        if (GetWriteWatch(0, G2H(at), hi - at, watch_asked, &n, &granularity) != 0 || !n) return;
+        if (GetWriteWatch(0, G2V(at), hi - at, watch_asked, &n, &granularity) != 0 || !n) return;
         for (ULONG_PTR k = 0; k < n;) {
             u64 from = H2G(watch_asked[k]), to = from + WATCH_PAGE;
             for (k++; k < n && H2G(watch_asked[k]) <= to + WATCH_BRIDGE; k++) to = H2G(watch_asked[k]) + WATCH_PAGE;
             for (u64 t = from; t < to;) {
                 ULONG_PTR m = 65536;
-                if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, G2H(t), to - t, watch_taken, &m, &granularity) != 0 || !m) break;
+                if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, G2V(t), to - t, watch_taken, &m, &granularity) != 0 || !m) break;
                 for (ULONG_PTR j = 0; j < m; j++) watch_mark(a, H2G(watch_taken[j]));
                 if (m < 65536) break;
                 t = H2G(watch_taken[m - 1]) + WATCH_PAGE;
@@ -588,7 +617,7 @@ UINT kernel_watch_query(int who, DWORD flags, PVOID base, SIZE_T size, PVOID *ad
         if (!w) { i = (i | 63) + 1; continue; }
         i += (u64)__builtin_ctzll(w);
         if (i >= end) break;
-        addresses[n++] = G2H(a->base + i * WATCH_PAGE);
+        addresses[n++] = G2V(a->base + i * WATCH_PAGE);
         if (flags & WRITE_WATCH_FLAG_RESET) bits[i >> 6] &= ~(1ull << (i & 63));
         i++;
     }
@@ -618,12 +647,17 @@ int kernel_rb_online;
  * Windows yes; Linux only with SSBU_RB_LINUX=1 (0.6.1), as up to 0.5.9. 0.6.0 turned it on there with the Online setting
  * (PR #737), and the first rollback of a Linux player's first online fight crashed - a guest thread in thread_on_scratch's
  * wait, hle_rb_state.c (CRASH_060_START_1412.md). SSBU_RB=1 turns it on anywhere, as before. The settings menu's Online >
- * Rollback netcode says so (gpu_menu.c). macOS: no (its program has the rollback stand-ins). */
+ * Rollback netcode says so (gpu_menu.c). macOS: no (its program has the rollback stand-ins).
+ * With Dragoon, Linux yes as well, unless SSBU_RB_LINUX=0 (docs/DRAGOON.md, "Rollback"): that crash came from a thread sleeping
+ * on a stack that linux/win32.c did not know, and matches against the recompiled game were played with it. */
 int kernel_rb_auto_allowed(void) {
 #if defined(_WIN32)
     return 1;
 #elif defined(__linux__)
     const char *l = getenv("SSBU_RB_LINUX");
+#ifdef SSBU_DRAGOON
+    if (!l || !*l) return 1;
+#endif
     return l && *l && *l != '0';
 #else
     return 0;
@@ -730,7 +764,7 @@ static void guard_source(u32 i) {
     u64 lo = (maps[i].src + HOST_PAGE - 1) & ~(HOST_PAGE - 1), hi = (maps[i].src + maps[i].size) & ~(HOST_PAGE - 1);
     DWORD old;
     if (lo >= hi || !read_write(maps[i].src, maps[i].size) || (maps[i].src < ALIAS_BASE + ALIAS_SIZE && ALIAS_BASE < maps[i].src + maps[i].size) ||
-        !VirtualProtect(G2H(lo), hi - lo, PAGE_NOACCESS, &old))
+        !VirtualProtect(G2V(lo), hi - lo, PAGE_NOACCESS, &old))
         return;
     guarded[i].lo = lo; guarded[i].hi = hi;
     maps_guarded++;
@@ -745,7 +779,7 @@ static int map_guarded(u64 addr, u64 size) {
 
 static void unguard_source(u32 i) {
     DWORD old;
-    if (guarded[i].hi && !VirtualProtect(G2H(guarded[i].lo), guarded[i].hi - guarded[i].lo, PAGE_READWRITE, &old))
+    if (guarded[i].hi && !VirtualProtect(G2V(guarded[i].lo), guarded[i].hi - guarded[i].lo, PAGE_READWRITE, &old))
         rt_fatal("kernel: cannot make the source of the mapping at %#llx accessible again (error %lu)", maps[i].dst, (unsigned long)GetLastError());
     guarded[i].lo = guarded[i].hi = 0;
 }
@@ -778,6 +812,9 @@ void rb_mem_note(u64 at, u64 size) {   /* (host.c too: modules loaded) */
     if (!rb_switch) return;
 #ifdef _WIN32
     rb_shadow_note(at, size);
+#endif
+#ifdef SSBU_DRAGOON
+    rb_marks_away(at, size);
 #endif
     LONG i = InterlockedIncrement(&rb_mem_nchanged) - 1;
     if (i < RB_CHANGES) { rb_mem_changed[i][0] = at; rb_mem_changed[i][1] = size; }
@@ -850,7 +887,7 @@ int kernel_fault_report(void (*line)(const char *), u64 g) {
 static void *commit(u64 at, u64 size, const char *what) {
     kernel_mem_event('C', at, size);
     rb_mem_note(at, size);
-    void *p = VirtualAlloc(G2H(at), size, MEM_COMMIT, PAGE_READWRITE);
+    void *p = VirtualAlloc(G2V(at), size, MEM_COMMIT, PAGE_READWRITE);
     if (!p) rt_fatal("kernel: cannot commit %llu KiB at %#llx for %s (error %lu)", size >> 10, at, what, (unsigned long)GetLastError());
     return p;
 }
@@ -972,7 +1009,7 @@ static int dcd_mapped(uint64_t i, void *ctx) {
     while (lo < hi) { u32 m = (lo + hi) / 2; if (regions[m].base <= a) lo = m + 1; else hi = m; }
     return lo && a < regions[lo - 1].base + regions[lo - 1].size;
 }
-static void dcd_clear(uint64_t i, uint64_t j, void *ctx) { (void)ctx; memset(G2H(ALIAS_BASE + (i << 12)), 0, (size_t)((j - i) << 12)); }
+static void dcd_clear(uint64_t i, uint64_t j, void *ctx) { (void)ctx; memset(G2W(ALIAS_BASE + (i << 12), (size_t)((j - i) << 12)), 0, (size_t)((j - i) << 12)); }
 /* (svc MapPhysicalMemory, after the commit and before the region is added; klock held) The pages given back in
  * this fight that it maps anew are cleared: zeros, as a fresh commit. A plain write, which the write watch and
  * the state map see as any other (the commit's rb_mem_note has the ring take the range whole anyway). */
@@ -1004,7 +1041,7 @@ static void dcd_release(uint64_t i, uint64_t j, void *ctx) {   /* (the fight's e
     watch_decommitting(at, size);
     rb_mem_note(at, size);
     kernel_mem_event('D', at, size);
-    VirtualFree(G2H(at), size, MEM_DECOMMIT);
+    VirtualFree(G2V(at), size, MEM_DECOMMIT);
 }
 /* (hle_rb_state.c rb_save, a save while not held: a fight's or its set-up's first; hle_rb_core.c, a fight's end) on: the
  * pages SSBU_DCDEFER_ALL kept outside a fight that the game has not taken again are decommitted for real now, as
@@ -1163,6 +1200,7 @@ static KThread *new_thread(u64 entry, u64 arg, u64 stack_top, i32 priority, i32 
     threads[nthreads++] = t;
     InitializeConditionVariable(&t->woken);
     t->entry = entry; t->arg = arg; t->stack_top = stack_top; t->priority = priority; t->core = core;
+    t->passes = new_passes();
     t->mask = (u32)core < 3 ? 1ull << core : CORES;   /* (any core without SSBU_CORE_MASKS) */
     t->processor = (u32)core < 3 ? core : 0;
     t->id = next_thread_id++;
@@ -1176,7 +1214,7 @@ static KThread *new_thread(u64 entry, u64 arg, u64 stack_top, i32 priority, i32 
     if (recycle) reap();
     if (nspare_tlrs) {
         t->tlr = spare_tlrs[--nspare_tlrs];
-        memset(G2H(t->tlr), 0, 0x1000);   /* (a new thread's starts zeroed) */
+        memset(G2W(t->tlr, 0x1000), 0, 0x1000);   /* (a new thread's starts zeroed) */
     } else {
         if (tlr_next == KERNEL_BASE + TLR_AREA) rt_fatal("kernel: out of thread-local regions");
         t->tlr = tlr_next;
@@ -1212,6 +1250,9 @@ static _Noreturn void exit_thread(KThread *t) {
     sleep_thread_cleanup();
     EnterCriticalSection(&klock);
     t->exited = 1;
+    pass(t, 1);
+    t->passes->used = 0;
+    t->passes = NULL;
     objects[index_of(t->handle)].signaled = 1;
     notify(&objects[index_of(t->handle)]);
     if (recycle) release(index_of(t->handle));   /* (freed now if its handle was closed already) */
@@ -1239,6 +1280,7 @@ static DWORD WINAPI thread_main(LPVOID param) {
     if (rt_cores_game) rt_cores_game();
 #endif
     if (host_priorities) follow_priority(t);
+    pass(t, 1);
 #ifndef _WIN32
     jmp_buf out;
     exit_point = &out;
@@ -1255,6 +1297,7 @@ Cpu *kernel_main_thread(u32 *handle) {
     kernel_add_region(top - MAIN_STACK, MAIN_STACK, GM_STACK, 3);
     KThread *t = new_thread(0, 0, top, 44, 0);
     t->started = 1;
+    pass(t, 1);
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &t->host, 0, FALSE, DUPLICATE_SAME_ACCESS);
     LeaveCriticalSection(&klock);
     if (host_priorities) follow_priority(t);
@@ -1457,6 +1500,7 @@ static void system_call(Cpu *c, u32 n) {
     KThread *me = c->thread;
     KObject *o;
     u64 *x = c->x;
+    pass(me, 2);
     if (rt_trace) fprintf(stderr, "[svc %#04x] thread %llu x0=%#llx x1=%#llx x2=%#llx x3=%#llx\n", n, me->id, x[0], x[1], x[2], x[3]);
 
     void skyline_note_sleep(void);
@@ -1507,7 +1551,7 @@ static void system_call(Cpu *c, u32 n) {
         void *s = kernel_session_of(h);
         if (!s) { x[0] = R_INVALID_HANDLE; return; }
         x[0] = ipc_request(c, s, n == 0x21 ? c->tpidrro : x[0], n == 0x21 ? 0x100 : x[1]);
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
         {   /* (rollback: the display buffer was handed out or refused - hle_rb_core.c rb_wait_point; no lock is held here) */
             extern volatile LONG rb_vi_point; void rb_wait_point(Cpu *c);
             if (rb_vi_point) rb_wait_point(c);
@@ -1536,7 +1580,7 @@ static void system_call(Cpu *c, u32 n) {
         if (i == 1024) rt_fatal("kernel: too many memory mappings");
         commit(x[0], x[2], "a memory mapping");
         u64 t0 = now_ns();
-        memcpy(G2H(x[0]), G2H(x[1]), x[2]);
+        memcpy(G2W(x[0], x[2]), G2H(x[1]), x[2]);
         map_copy_ns += now_ns() - t0;
         maps[i].dst = x[0]; maps[i].src = x[1]; maps[i].size = x[2];
         if (map_guard) guard_source(i);
@@ -1552,13 +1596,13 @@ static void system_call(Cpu *c, u32 n) {
             if (maps[i].size && maps[i].dst == x[0]) {
                 unguard_source(i);
                 u64 t0 = now_ns();
-                memcpy(G2H(maps[i].src), G2H(maps[i].dst), maps[i].size);
+                memcpy(G2W(maps[i].src, maps[i].size), G2H(maps[i].dst), maps[i].size);
                 map_copy_ns += now_ns() - t0;
                 gpu_memory_unmapping(maps[i].dst, maps[i].size);   /* (queued GPU work and the renderer may read it) */
                 watch_decommitting(maps[i].dst, maps[i].size);
                 rb_mem_note(maps[i].dst, maps[i].size);
                 kernel_mem_event('U', maps[i].dst, maps[i].size);
-                VirtualFree(G2H(maps[i].dst), maps[i].size, MEM_DECOMMIT);
+                VirtualFree(G2V(maps[i].dst), maps[i].size, MEM_DECOMMIT);
                 unmap_range(maps[i].dst, maps[i].size);
                 maps[i].size = 0;
                 maps_live--;
@@ -1695,7 +1739,7 @@ static void system_call(Cpu *c, u32 n) {
         watch_decommitting(x[0], x[1]);
         rb_mem_note(x[0], x[1]);
         kernel_mem_event(kept ? 'K' : 'D', x[0], x[1]);
-        if (!kept) { dcd_forget(x[0], x[1]); VirtualFree(G2H(x[0]), x[1], MEM_DECOMMIT); }
+        if (!kept) { dcd_forget(x[0], x[1]); VirtualFree(G2V(x[0]), x[1], MEM_DECOMMIT); }
         unmap_range(x[0], x[1]);
         x[0] = R_OK;
         break;
@@ -1850,7 +1894,8 @@ int kernel_rb_park_guest(void *kthread) {
  * counters, every thread's record and guest registers. A thread's host handle and the condition
  * variable it sleeps on are host objects and stay as they are. A load needs the same threads. */
 typedef struct KSnap {
-    u32 nthreads, region_count;
+    struct KSnap *next_spare;
+    u32 nthreads, region_count, objects_top;
     KThread *ptr[1024];
     KThread th[1024];
     Cpu cpu[1024];
@@ -1884,20 +1929,33 @@ int kernel_rb_strict(void) {
     return rb_strict;
 }
 
-void *kernel_rb_save(void) {
-    KSnap *s = malloc(sizeof *s);
-    if (!s) return NULL;
+/* (2 MB, of which a fight's state fills a tenth: only what is in use is copied, and the memory stays for the next one, as to get
+ * it from the system page by page took longer than the copies) */
+static KSnap *spare_snaps;   /* (under the lock) */
+void kernel_rb_free(void *p) {
+    KSnap *s = p;
+    if (!s) return;
     EnterCriticalSection(&klock);
+    s->next_spare = spare_snaps;
+    spare_snaps = s;
+    LeaveCriticalSection(&klock);
+}
+void *kernel_rb_save(void) {
+    EnterCriticalSection(&klock);
+    KSnap *s = spare_snaps;
+    if (s) spare_snaps = s->next_spare;
+    else if (!(s = malloc(sizeof *s))) { LeaveCriticalSection(&klock); return NULL; }
     s->nthreads = nthreads; s->region_count = region_count;
     for (u32 i = 0; i < nthreads; i++) { s->ptr[i] = threads[i]; s->th[i] = *threads[i]; s->cpu[i] = *threads[i]->cpu; s->waitkey[i] = rb_wait_key(threads[i]); }
-    memcpy(s->objects, objects, sizeof objects);
-    memcpy(s->regions, regions, sizeof regions);
+    s->objects_top = objects_top;
+    memcpy(s->objects, objects, objects_top * sizeof *objects);
+    memcpy(s->regions, regions, region_count * sizeof *regions);
     memcpy(s->maps, maps, sizeof maps);
     s->maps_live = maps_live;
-    memcpy(s->queue_pool, queue_pool, sizeof queue_pool);
+    memcpy(s->queue_pool, queue_pool, queues_made * sizeof *queue_pool);
     memcpy(s->queues, queues, sizeof queues);
     s->spare_queues = spare_queues; s->queues_made = queues_made;
-    memcpy(s->spare_tlrs, spare_tlrs, sizeof spare_tlrs);
+    memcpy(s->spare_tlrs, spare_tlrs, nspare_tlrs * sizeof *spare_tlrs);
     s->nspare_tlrs = nspare_tlrs;
     s->heap_size = heap_size; s->tlr_next = tlr_next; s->next_thread_id = next_thread_id;
     s->clock_fixed = rb_clock_fixed; s->vtick = rb_vtick; s->clock_off = rb_clock_off;
@@ -1937,14 +1995,17 @@ void kernel_rb_load(const void *p) {
         t->host = host; t->woken = woken; t->rb_state = state; t->band = band; t->next_dead = next_dead;
         *t->cpu = s->cpu[i];
     }
-    memcpy(objects, s->objects, sizeof objects);
-    memcpy(regions, s->regions, sizeof regions);
+    memcpy(objects, s->objects, s->objects_top * sizeof *objects);
+    if (objects_top > s->objects_top) memset(objects + s->objects_top, 0, (objects_top - s->objects_top) * sizeof *objects);
+    objects_top = s->objects_top;
+    memcpy(regions, s->regions, s->region_count * sizeof *regions);
+    kernel_rb_map_changed = 1;
     memcpy(maps, s->maps, sizeof maps);
     maps_live = s->maps_live;
-    memcpy(queue_pool, s->queue_pool, sizeof queue_pool);
+    memcpy(queue_pool, s->queue_pool, s->queues_made * sizeof *queue_pool);
     memcpy(queues, s->queues, sizeof queues);
     spare_queues = s->spare_queues; queues_made = s->queues_made;
-    memcpy(spare_tlrs, s->spare_tlrs, sizeof spare_tlrs);
+    memcpy(spare_tlrs, s->spare_tlrs, s->nspare_tlrs * sizeof *spare_tlrs);
     nspare_tlrs = s->nspare_tlrs;
     region_count = s->region_count;
     heap_size = s->heap_size; tlr_next = s->tlr_next; next_thread_id = s->next_thread_id;
@@ -2076,8 +2137,8 @@ void kernel_init(void) {
     if (rb_switch && getenv("SSBU_ROLLBACK_RING") && *getenv("SSBU_ROLLBACK_RING"))
         fprintf(stderr, "[kernel] SSBU_ROLLBACK_RING left off: SSBU_RB's savestates use the write watch\n");
     for (u32 i = 0; i < sizeof areas / sizeof *areas; i++) {
-        DWORD watch = areas[i].renderer || ring || rb_switch ? MEM_WRITE_WATCH : 0;
-        if (VirtualAlloc(G2H(areas[i].base), areas[i].size, MEM_RESERVE | watch, PAGE_READWRITE) != G2H(areas[i].base))
+        DWORD watch = areas[i].renderer || ring || (rb_switch && !rt_marks_wanted()) ? MEM_WRITE_WATCH : 0;
+        if (VirtualAlloc(G2V(areas[i].base), areas[i].size, MEM_RESERVE | watch, PAGE_READWRITE) != G2H(areas[i].base))
             rt_fatal("kernel: cannot reserve the %s area at %#llx (Windows error %lu)", areas[i].what, areas[i].base, GetLastError());
         if (ring) watch_add(areas[i].base, areas[i].size, (areas[i].renderer ? 1u << WATCH_RENDERER : 0) | 1u << WATCH_RING);
     }

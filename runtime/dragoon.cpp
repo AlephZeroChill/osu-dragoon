@@ -31,6 +31,7 @@ extern "C" {
 void rt_unwind_jumpto(Cpu *c);
 void rt_inline_hook(Cpu *c, u64 at);
 int rt_code_patches_on(void);
+int kernel_rb_switch(void);   /* (kernel.c) */
 int test_fixed_clock(u64 lr);   /* (hle_fight_test.c) */
 GuestFn hle_longjmp, hle__longjmp;
 GuestFn hle_memcpy, hle_memmove, hle_memset, hle_memcmp, hle_memchr, hle_strlen, hle_strcmp, hle_strncmp, hle_strchr, hle_strcpy;
@@ -54,6 +55,31 @@ static u8 *table_space(size_t bytes) {
 
 static void table_part(u8 *part, size_t bytes) {
     if (!VirtualAlloc(part, bytes, MEM_COMMIT, PAGE_READWRITE)) rt_fatal("no memory for Dragoon's tables");
+}
+
+/* ---- what was written -------------------------------------------------------------- */
+static dragoon_marks marks_of;
+static const dragoon_marks *marks;   /* NULL: nothing is noted */
+u8 *rt_marks;
+
+int rt_marks_wanted(void) {
+    const char *e = getenv("SSBU_RB_MARKS");
+    return kernel_rb_switch() && !(e && *e == '0');
+}
+
+/* The table: for every address the guest can write to, but most of it never used: it gets memory where it is touched
+ * (rb_marks_fault). Compiled code has its address in its instructions, so it lies in the lower 2 GiB. */
+static void marks_start(void) {
+    if (!rt_marks_wanted()) return;
+    const u64 bytes = RT_MARKED_SIZE >> RT_MARK_SHIFT;
+    u64 at = 0x10000000;
+    while (at + bytes <= 0x7fff0000 && !VirtualAlloc((void *)at, bytes, MEM_RESERVE, PAGE_READWRITE)) at += 0x1000000;
+    if (at + bytes > 0x7fff0000) rt_fatal("no room for the savestates' marks below 2 GB");
+    rt_marks = (u8 *)at;
+    marks_of.table = (int32_t)((i64)at - (i64)(RT_MARKED >> RT_MARK_SHIFT));
+    marks_of.shift = RT_MARK_SHIFT;
+    marks_of.beyond = RT_MARK_BEYOND;
+    marks = &marks_of;
 }
 
 /* ---- the game's code --------------------------------------------------------------- */
@@ -211,7 +237,7 @@ static u64 maybe_back(void *patch, void *state, u64 pc) {
     if (!p) return DRAGOON_ORIGINAL;
     for (u32 i = 0; i < p->count; i++) {
         c->pc = pc;
-        if (dragoon_arm64_interpret(&registers, c, &c->pc, p->words[i]).kind != DRAGOON_ARM64_DONE)
+        if (dragoon_arm64_interpret(&registers, marks, c, &c->pc, p->words[i]).kind != DRAGOON_ARM64_DONE)
             rt_fatal("a code patch at %#llx has an instruction that it cannot have", (unsigned long long)pc);
     }
     return pc + 4;
@@ -304,7 +330,7 @@ void dragoon_watch(u64 addr, GuestFn *fn) {
 /* An instruction that Dragoon leaves to the emulator. */
 static void system_instruction(Cpu *c, u64 pc) {
     u32 w = ld32(pc);
-    dragoon_arm64_step s = dragoon_arm64_interpret(&registers, c, &c->pc, w);
+    dragoon_arm64_step s = dragoon_arm64_interpret(&registers, marks, c, &c->pc, w);
     switch (s.kind) {
     case DRAGOON_ARM64_DONE: return;
     case DRAGOON_ARM64_SYSTEM: {
@@ -343,6 +369,7 @@ static void go_on(Cpu *c, const u64 back, const u64 bottom, bool original) {
         }
         dragoon_event e = original ? dragoon_run_original(engine, c) : dragoon_run(engine, c);
         original = false;
+        if (marks) kernel_rb_passed(c->thread);   /* (compiled code has written all that it has marked) */
         const u64 pc = c->pc;
         if (pc == back && c->sp == bottom) return;
         if (e.kind == DRAGOON_STOPPED || e.kind == DRAGOON_DEADLINE) continue;
@@ -615,7 +642,8 @@ void dragoon_start(const char *dir) {
     options.memory = (size < 2047 ? size : 2047) << 20;
     options.threads = ahead;
     options.begin = begin;
-    engine = dragoon_arm64_new(&options, &registers, DRAGOON_CODE);
+    marks_start();
+    engine = dragoon_arm64_new(&options, &registers, marks, DRAGOON_CODE);
     if (!engine) rt_fatal("Dragoon did not start");
     read_known(dir);
     atexit(dragoon_end);

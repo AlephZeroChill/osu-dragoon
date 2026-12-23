@@ -97,6 +97,65 @@ Environment variables, all optional:
 - **Threads.** Each of the guest's is one of the host's. Its atomic instructions become the host's, and the order that ARM
   promises for memory accesses is kept.
 
+## Rollback
+
+[Rollback](MULTIPLAYER.md#rollback-in-online-mode) keeps the game's state at each frame that a guess went into, and goes back
+to one of them when a guess was wrong. [TECHNICAL.md](TECHNICAL.md#rollback-netplay-ssbu_rb) describes how. With Dragoon it works
+the same way and with the same other games, but it finds what was written since the last state in another way, which is the
+same on Linux and Windows.
+
+- **Marks** ([`runtime/rt_marks.h`](../runtime/rt_marks.h)). There is a byte for every 256 bytes of the game's memory. Dragoon's code
+  sets it with each store (`dragoon_marks`), and native code sets it where it writes to the game's memory. `P` and `G2H` give
+  pointers that can only be read, and [a test](../tests/dragoon/guest_writes.py) finds native code that writes through one. No
+  memory of the game is write-protected, and the system isn't asked what was written.
+- **A save** ([`runtime/hle_rb_marked.h`](../runtime/hle_rb_marked.h)) looks at the marked blocks, about 8 MB in a fight's frame, and copies those
+  that changed, about 3 MB. It looks only at the marks that can be set: they are write-protected in pages, one for each megabyte of
+  the game's memory, until the first one in a page is set. In a fight that is about 390 of the game's 2,000 megabytes.
+- **Before a save**, eight threads begin to copy while the game still runs, and look again at what was written after that. While
+  the game waits for the display, they also take back the marks of blocks that were written and are the same as before.
+- **Going back** writes the blocks that changed since then. Drawing that was handed over for those frames, but not begun, is dropped.
+- **The game's threads** sleep on stacks that no state includes, so a save or a load doesn't have to wake them.
+- **Linux.** Rollback is on, as on Windows, where the recompiled game has it off. The crash behind that came from the bounds that
+  [`runtime/linux/win32.c`](../runtime/linux/win32.c) gave for a thread's stack. Loads begin while the game waits for the display, as on Windows.
+- **Memory.** With rollback on, there is a copy of all the game's memory: about 2 GB more.
+
+| Variable | What it does |
+| :--- | :--- |
+| `SSBU_RB=0`, or *Online > Rollback netcode* off | No rollback: the game's own netcode |
+| `SSBU_RB_LINUX=0` | Linux: rollback only with `SSBU_RB=1`, as in the recompiled game |
+| `SSBU_RB_MARKS=0` | What was written is found as in the recompiled game: slower, but without the copy |
+| `SSBU_RB_NET_SAVE_EVERY=<n>` | A state only at every n-th guessed frame. Default: 1 with marks, 2 without |
+| `SSBU_RB_CUT=0` | The drawing of frames that are run again isn't dropped |
+| `SSBU_RB_EARLY=0` | Nothing is copied before the save |
+| `SSBU_RB_CHECKLOAD=3` | For tests: after every save and load, all memory is compared with what it should be. Slow |
+
+**How long it takes.** Mario against Fox on Battlefield, on the computer of [The real game](#the-real-game), with a second player
+whose buttons take 3 frames on the way and 2 frames of input delay, so that about every ninth frame goes back. 900 frames, the mean of 4
+runs of each in turns, with the lowest and highest, in milliseconds. "Recompiled" has the same fix for its threads' stacks, without which it can
+crash with rollback on Linux:
+
+| | Dragoon | Dragoon, `SSBU_RB_MARKS=0` | Recompiled |
+| :--- | ---: | ---: | ---: |
+| A save | 0.15 (0.14-0.15) | 2.7 (2.6-2.7) | 2.8 (2.6-3.3) |
+| Going back | 0.23 (0.22-0.24) | 2.9 (2.9-2.9) | 5.6 (5.4-6.0) |
+| A frame with a save | 4.3 (4.1-4.4) | 7.6 (7.0-8.0) | 7.2 (6.7-7.5) |
+| A frame that goes back and runs two again, median | 6.2 (5.7-6.6) | 8.7 (8.5-8.9) | 11.7 (11.5-11.9) |
+
+These are the times that the game waits. What the eight threads copy before a save is not in them.
+
+**What was tried**, on one computer:
+
+- **Two games against each other**, on the direct link and through a lobby server of our own, with made-up lag, jitter and
+  lost packets, and buttons from a script. Dragoon against Dragoon and Dragoon against the recompiled game had the same state in
+  every frame that both had settled: up to 5,900 frames and 1,000 rollbacks in a run.
+- **Every state compared** (`SSBU_RB_CHECKLOAD=3`) in 440 rollbacks with 2 to 8 frames on the way, some with lost
+  packets: no byte was other than at the save.
+- **Dropped drawing.** 386 pictures after a rollback were compared with those of a game that drops none, and nothing was missing.
+- **The Windows program**, with Wine: the same bench once took 0.17 ms for a save, 0.26 ms for going back and 6.5 ms for a frame
+  that goes back. With every state compared, 97 rollbacks had no byte other than at the save.
+
+Not tried: the official lobbies, Quickplay, more than two players, and people.
+
 ## The real game
 
 Version 13.0.5 with every fighter, drawn with Direct3D 11 through DXVK on Linux x86-64 (AVX2, integrated Radeon
@@ -205,7 +264,7 @@ To compare with the recompiled build, `tests/dragoon/made_up_game.py --recompile
 
 - How the real game sounds, and hours of play by hand. Of its modes only Smash was played, not the adventure or Classic Mode.
 - Real plugins and mods. The made-up game calls Skyline's functions, but no plugin of the community was loaded.
-- Online play and the rollback ring. The registers Dragoon keeps are in `Cpu`, but restoring an earlier moment wasn't tried.
+- Online play against people, and through the official lobbies. What was tried is under [Rollback](#rollback).
 - The installer's steps before the build, which need the game. The build step itself was run with the made-up game.
 - Windows itself: see [Windows](#windows).
 - Other Linux distributions beyond the primary test host.

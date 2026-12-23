@@ -270,12 +270,12 @@ static int changed_vectors_same(const Entry *old, const Entry *next, const Entry
 static int readable(u64 address, u32 bytes) {
     if (material_deadline && GetTickCount64() > material_deadline) return 0;
     if (address < 0x10000 || address >= 0x8000000000ull || bytes > 0x8000000000ull - address) return 0;
-    u8 *p = G2H(address), *end = p + bytes;
+    const u8 *p = G2H(address), *end = p + bytes;
     while (p < end) {
         MEMORY_BASIC_INFORMATION m;
         if (!VirtualQuery(p, &m, sizeof m) || m.State != MEM_COMMIT ||
             (m.Protect & (PAGE_GUARD | PAGE_NOACCESS))) return 0;
-        u8 *next = (u8 *)m.BaseAddress + m.RegionSize;
+        const u8 *next = (const u8 *)m.BaseAddress + m.RegionSize;
         if (next <= p) return 0;
         p = next;
     }
@@ -313,7 +313,7 @@ static u64 effective_variant(u64 object, u64 node, u32 id) {
     u64 variant = node + 0x20;
     if (field) {
         if (!readable(object + field, 8)) return 0;
-        u64 cached = mm_u64((u8 *)G2H(object) + field);
+        u64 cached = mm_u64((const u8 *)G2H(object) + field);
         if (cached) variant = cached;
     }
     return readable(variant, 24) && mm_u32(G2H(variant)) == 5 ? variant : 0;
@@ -326,7 +326,7 @@ static int texture_handle_valid(const u8 *variant) {
 }
 static u64 live_texture(u64 object, u32 id) {
     u64 node = node_for(object, id);
-    return node && readable(node + 0x20, 40) && texture_handle_valid((u8 *)G2H(node) + 0x20) ? node : 0;
+    return node && readable(node + 0x20, 40) && texture_handle_valid((const u8 *)G2H(node) + 0x20) ? node : 0;
 }
 static int texture_donor(File file, Blob name, u64 *object, u64 *node) {
     for (u32 e = 0; e < file.count; e++) {
@@ -373,14 +373,14 @@ static int matches(u64 object, const Entry *old, const Entry *next) {
 
 static void trace_material_value(const char *phase, u64 object, u64 node, u32 id) {
     if (!readable(node + 0x28, 16) || !readable(object + 0xd8 + (id / 64) * 8, 8)) return;
-    float v[4]; memcpy(v, (u8 *)G2H(node) + 0x28, 16);
-    u64 dirty = mm_u64((u8 *)G2H(object) + 0xd8 + (id / 64) * 8);
+    float v[4]; memcpy(v, (const u8 *)G2H(node) + 0x28, 16);
+    u64 dirty = mm_u64((const u8 *)G2H(object) + 0xd8 + (id / 64) * 8);
     fprintf(stderr, "[mods] propagation %s object=%llx id=%u vector=(%g,%g,%g,%g) dirty=%llx bit=%d\n", phase,
             (unsigned long long)object, id, v[0], v[1], v[2], v[3], (unsigned long long)dirty,
             (dirty & (1ull << (id & 63))) != 0);
     u64 effective = effective_variant(object, node, id);
     if (effective) {
-        memcpy(v, (u8 *)G2H(effective) + 8, 16);
+        memcpy(v, (const u8 *)G2H(effective) + 8, 16);
         fprintf(stderr, "[mods] propagation %s effective_variant=%llx vector=(%g,%g,%g,%g)\n", phase,
                 (unsigned long long)effective, v[0], v[1], v[2], v[3]);
     }
@@ -416,9 +416,9 @@ static void apply_override(Cpu *c) {
     for (LONG i = 0; i < override_count; i++) {
         if (overrides[i].object != c->x[0]) continue;
         /* The original setter reads these live arguments too; never query mappings per frame. */
-        u32 id = mm_u32((u8 *)G2H(c->x[1]) + 8);
+        u32 id = mm_u32((const u8 *)G2H(c->x[1]) + 8);
         if (overrides[i].id != id) continue;
-        u8 *variant = G2H(c->x[2]), *value = variant + 8;
+        u8 *variant = G2W(c->x[2], 40), *value = variant + 8;
         if (overrides[i].source) {
             if (mm_u32(variant) == 11 && !memcmp(variant + 8, overrides[i].texture_old + 8, 32))
                 memcpy(variant, overrides[i].texture_value, 40);
@@ -432,11 +432,11 @@ static void apply_override(Cpu *c) {
 static void material_setter(Cpu *c) {
     if (__atomic_load_n(&override_count, __ATOMIC_ACQUIRE) && c->x[30] == rt_module_main.base + RESET_CALLER) apply_override(c);
     if (material_trace && trace_setter_remaining && c->x[0] == trace_followup.object &&
-        readable(c->x[1], 12) && mm_u32((u8 *)G2H(c->x[1]) + 8) == trace_followup.id) {
+        readable(c->x[1], 12) && mm_u32((const u8 *)G2H(c->x[1]) + 8) == trace_followup.id) {
         trace_setter_remaining--;
         float value[4] = {0};
         u32 tag = readable(c->x[2], 24) ? mm_u32(G2H(c->x[2])) : ~0u;
-        if (tag == 5) memcpy(value, (u8 *)G2H(c->x[2]) + 8, 16);
+        if (tag == 5) memcpy(value, (const u8 *)G2H(c->x[2]) + 8, 16);
         fprintf(stderr, "[mods] reset source material=%llx id=%u caller=%llx variant=%llx tag=%u value=(%g,%g,%g,%g) mode=%llu r19=%llx r20=%llx r21=%llx\n",
                 (unsigned long long)c->x[0], trace_followup.id, (unsigned long long)c->x[30],
                 (unsigned long long)c->x[2], tag, value[0], value[1], value[2], value[3],
@@ -457,28 +457,28 @@ static int trace_string(u64 address, char *out, u32 capacity) {
 static void trace_uniform_buffers(u64 pack, u32 id) {
     if (!readable(pack, 0x28)) return;
     char name[128];
-    if (!trace_string(mm_u64((u8 *)G2H(pack) + 8), name, sizeof name)) return;
-    u64 descriptor = mm_u64((u8 *)G2H(pack) + 0x10), map = mm_u64((u8 *)G2H(pack) + 0x20);
+    if (!trace_string(mm_u64((const u8 *)G2H(pack) + 8), name, sizeof name)) return;
+    u64 descriptor = mm_u64((const u8 *)G2H(pack) + 0x10), map = mm_u64((const u8 *)G2H(pack) + 0x20);
     if (!readable(descriptor, 16) || !readable(map, 0x20)) return;
-    u64 stages = mm_u64((u8 *)G2H(descriptor) + 8); u32 slots = 0, mapped = 0;
+    u64 stages = mm_u64((const u8 *)G2H(descriptor) + 8); u32 slots = 0, mapped = 0;
     for (u32 stage = 0; stage < 6; stage++) {
         u64 slot = stages + stage * 32;
         if (!readable(slot + 0x48, 8)) continue;
-        u64 shader = mm_u64((u8 *)G2H(slot) + 0x48);
+        u64 shader = mm_u64((const u8 *)G2H(slot) + 0x48);
         if (!shader || !readable(shader + 0xa8, 0x20)) continue;
-        u64 entry = mm_u64((u8 *)G2H(shader) + 0xb8);
+        u64 entry = mm_u64((const u8 *)G2H(shader) + 0xb8);
         for (u32 n = 0; entry && n < 512; n++) {
             if (!readable(entry, 0x50)) break;
             if (guest_string(entry + 0x10, name)) {
-                u32 buffer_id = mm_u32((u8 *)G2H(entry) + 0x44), offset = mm_u32((u8 *)G2H(entry) + 0x48);
+                u32 buffer_id = mm_u32((const u8 *)G2H(entry) + 0x44), offset = mm_u32((const u8 *)G2H(entry) + 0x48);
                 slots++;
-                u64 node = mm_u64((u8 *)G2H(map) + 0x10);
+                u64 node = mm_u64((const u8 *)G2H(map) + 0x10);
                 for (u32 b = 0; node && b < 512; b++) {
                     if (!readable(node, 0x28)) break;
-                    if (mm_u32((u8 *)G2H(node) + 0x10) == stage && mm_u32((u8 *)G2H(node) + 0x14) == buffer_id) {
-                        u64 buffer = mm_u64((u8 *)G2H(node) + 0x20);
+                    if (mm_u32((const u8 *)G2H(node) + 0x10) == stage && mm_u32((const u8 *)G2H(node) + 0x14) == buffer_id) {
+                        u64 buffer = mm_u64((const u8 *)G2H(node) + 0x20);
                         if (!readable(buffer, 0x60)) break;
-                        u64 base = mm_u64((u8 *)G2H(buffer) + 0x58);
+                        u64 base = mm_u64((const u8 *)G2H(buffer) + 0x58);
                         if (!base || offset > 0x100000 || !readable(base + offset, 16)) break;
                         float v[4]; memcpy(v, G2H(base + offset), 16); mapped++;
                         fprintf(stderr, "[mods] UBO trace id=%u name=%s stage=%u buffer=%u base=%llx offset=%u address=%llx vector=(%g,%g,%g,%g)\n",
@@ -500,7 +500,7 @@ static void uniform_trace(Cpu *c) {
     if (t) {
         t->current = 0;
         if (readable(c->x[2], 12)) {
-            u32 id = mm_u32((u8 *)G2H(c->x[2]) + 8);
+            u32 id = mm_u32((const u8 *)G2H(c->x[2]) + 8);
             for (u32 i = 0; i < t->count; i++) if (t->ids[i] == id) {
                 t->current = id + 1; t->uniforms++;
                 fprintf(stderr, "[mods] UBO trace material=%llx id=%u target=%llx variant=%llx\n",
@@ -588,15 +588,15 @@ static void material_render(Cpu *c) {
         if (p->source) {
             valid = live_index(p->source) != ~0u && texture_handle_valid(p->texture_value) &&
                     live_texture(object, p->id) == p->node && effective &&
-                    !memcmp((u8 *)G2H(effective) + 8, p->texture_old + 8, 32);
-        } else valid = effective && !memcmp((u8 *)G2H(effective) + 8, p->old, 16);
+                    !memcmp((const u8 *)G2H(effective) + 8, p->texture_old + 8, 32);
+        } else valid = effective && !memcmp((const u8 *)G2H(effective) + 8, p->old, 16);
         if (!node || node != p->node || !valid) {
             fprintf(stderr, "[mods] queued material parameter invalidated before render; reload the fighter\n");
             cancel_request(p->request); i = 0; continue;
         }
         u8 variant[40] = {5}; memcpy(variant + 8, p->value, 16);
         if (p->source) memcpy(variant, p->texture_value, 40);
-        memcpy(G2H(scratch), variant, sizeof variant);
+        memcpy(G2W(scratch, sizeof variant), variant, sizeof variant);
         *c = saved; c->sp = scratch;
         c->x[0] = object; c->x[1] = node + 0x10; c->x[2] = scratch; c->x[3] = 1;
         Pending applying = *p;
@@ -613,8 +613,8 @@ static void material_render(Cpu *c) {
             trace_material_value("after setter", object, node, p->id);
         }
         effective = p->source ? node + 0x20 : effective_variant(object, node, p->id);
-        if (!effective || (p->source ? memcmp((u8 *)G2H(effective) + 8, p->texture_value + 8, 32) :
-                                       memcmp((u8 *)G2H(effective) + 8, p->value, 16))) {
+        if (!effective || (p->source ? memcmp((const u8 *)G2H(effective) + 8, p->texture_value + 8, 32) :
+                                       memcmp((const u8 *)G2H(effective) + 8, p->value, 16))) {
             fprintf(stderr, "[mods] material setter did not update the live parameter; request canceled\n");
             cancel_request(p->request); i = 0; continue;
         }
@@ -630,7 +630,7 @@ static void material_render(Cpu *c) {
         fprintf(stderr, "[mods] applied queued material parameter %u at render update\n", p->id);
         i = 0;
     }
-    if (have_scratch) memcpy(G2H(scratch), scratch_was, sizeof scratch_was);
+    if (have_scratch) memcpy(G2W(scratch, sizeof scratch_was), scratch_was, sizeof scratch_was);
     *c = saved;
     ReleaseSRWLockExclusive(&material_lock);
     GpuTrace trace = {.object = object, .ids = trace_ids, .count = trace_count}, *previous = gpu_trace;
@@ -727,7 +727,7 @@ int mod_material_refresh(Cpu *c, const ModMaterialFile *files, u32 count, u32 ta
                         if (n->type != 5 || same(old.attrs[a].value, n->value)) continue;
                         u64 node = readable(object, 0x138) ? node_for(object, n->id) : 0;
                         if (node && readable(node + 0x28, 16)) {
-                            float v[4]; memcpy(v, (u8 *)G2H(node) + 0x28, 16);
+                            float v[4]; memcpy(v, (const u8 *)G2H(node) + 0x28, 16);
                             fprintf(stderr, " id=%u node=%llx vector=(%g,%g,%g,%g)", n->id,
                                     (unsigned long long)node, v[0], v[1], v[2], v[3]);
                         }
@@ -761,14 +761,14 @@ int mod_material_refresh(Cpu *c, const ModMaterialFile *files, u32 count, u32 ta
         Pending *p = &pending[pending_count++];
         memset(p, 0, sizeof *p);
         p->object = plan[i].object; p->node = plan[i].node;
-        p->id = mm_u32((u8 *)G2H(p->node) + 0x18);
+        p->id = mm_u32((const u8 *)G2H(p->node) + 0x18);
         p->request = slot;
         p->source = plan[i].source;
         if (p->source) {
-            memcpy(p->texture_old, (u8 *)G2H(p->node) + 0x20, 40);
-            memcpy(p->texture_value, (u8 *)G2H(plan[i].source_node) + 0x20, 40);
+            memcpy(p->texture_old, (const u8 *)G2H(p->node) + 0x20, 40);
+            memcpy(p->texture_value, (const u8 *)G2H(plan[i].source_node) + 0x20, 40);
         } else {
-            memcpy(p->old, (u8 *)G2H(effective_variant(p->object, p->node, p->id)) + 8, 16);
+            memcpy(p->old, (const u8 *)G2H(effective_variant(p->object, p->node, p->id)) + 8, 16);
             memcpy(p->value, plan[i].value, 16);
         }
     }

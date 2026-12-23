@@ -56,6 +56,10 @@ u64 gpu_rb_bytes_cut(void);   /* (a save: the count; the writes after it go in n
 int gpu_rb_bytes_at(u64 i, u64 *guest, u64 *bytes);       /* entry i; 0: overwritten since (GPU thread, or it idle) */
 int gpu_queue_after(u64 mark, void (*fn)(void));          /* fn on the GPU thread once `mark` submissions ran; 0: ran already */
 void gpu_queue_after_wait(void);                          /* until that fn has returned */
+void gpu_queue_round(void);                               /* (at the safe point) what is submitted from here on is another frame's */
+void gpu_queue_cut(void);                                 /* (a load) the work of the frame since is not wanted any more, done or not: it stops */
+void gpu_channels_keep(void);                             /* (gpu.c, the GPU thread) the registers as they are */
+void gpu_channels_back(void);                             /* and as they were then */
 void gpu_memory_unmapping(u64 addr, u64 size);            /* guest memory about to be decommitted (hle_nv.c) */
 /* Until sync point `id` reaches `threshold` (or `timeout_ms` passes; ~0u: no limit): 1 reached. */
 int gpu_syncpt_wait(u32 id, u32 threshold, u32 timeout_ms);

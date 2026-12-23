@@ -282,6 +282,21 @@ static void note_busy(u64 id) {
     if (S.nb < 16) { S.busy[S.nb].id = id; S.busy[S.nb++].n = 1; }
 }
 
+/* The main thread waits at the safe point for the others, or no longer. With Dragoon most of the save that may follow is done
+ * meanwhile, if this thread, too, says that it writes nothing (kernel.c rb_passes). */
+static int save_comes(u32 key);   /* (both below) */
+static int net_spacing(void);
+static void early_pass(Cpu *c, int waits) {   /* (2: a look, rb_wait_point) */
+#ifdef SSBU_DRAGOON
+    void rb_early_pass(int look);   /* (hle_rb_marked.h) */
+    void kernel_rb_pass(void *kthread);
+    kernel_rb_pass(c->thread);
+    if (waits) rb_early_pass(waits == 2);
+#else
+    (void)c; (void)waits;
+#endif
+}
+
 /* The profile of re-run frames (SSBU_RB_RING): per frame run again, k = 0 for those whose
  * presentation work is left out (rb_fast > 1), 1 for the last one (all of it): the game's part
  * (from the safe point's return to the next one), the safe point's census wait, and the save's
@@ -399,12 +414,15 @@ static void safe_point(Cpu *c, uintptr_t sp) {
 
     u32 alive, waiting, sleeping, nbusy; u64 busy[16];
     double t0 = now_ms(), waited;
+    int early = 0;
     for (;;) {
         kernel_rb_census(c->thread, &alive, &waiting, &sleeping, busy, 16, &nbusy);
         waited = now_ms() - t0;
         if (!nbusy || waited >= quiet_limit_ms || rb_fast > 0 || ra_engaged || S.idle) break;   /* (no waiting in the frames of a catch-up or of run-ahead: M1's measure only) */
+        if (!early) { early = 1; early_pass(c, save_comes(pr_sp_lf)); }
         SwitchToThread();
     }
+    if (early) early_pass(c, 0);
     fp_census_last = waited;
     if (!nbusy) { S.quiet++; if (S.nq < WINDOW) S.quiet_ms[S.nq++] = waited; }
     else { S.not_quiet++; for (u32 i = 0; i < nbusy && i < 16; i++) note_busy(busy[i]); }
@@ -2808,12 +2826,7 @@ static void net_step(Cpu *c, u64 frame) {
      * run again, and only on a rollback, while a save is paid at every guessed frame (a save cost 6.7 ms on average,
      * 25 ms with the PC busy; a frame run again in a catch-up draws nothing). The ring then reaches n times as far back.
      * 1: a save at every guessed frame, as before. */
-    static int save_every = -1;
-    if (save_every < 0) {
-        const char *e = getenv("SSBU_RB_NET_SAVE_EVERY");
-        save_every = e && !strcmp(e, "auto") ? 0 : e && atoi(e) >= 1 ? atoi(e) : 2;
-        if (save_every > 4) save_every = 4;
-    }
+    const int save_every = net_spacing();
     /* (2026-11-16) SSBU_RB_NET_SAVE_EVERY=auto (experimental): the spacing is chosen each second from what this PC
      * measured (net_save_spacing): the fewer saves the fewer frames that pay one, the more frames a rollback runs again.
      * Not the default: back-to-back pairs with the GPU busy (60 ms one way, saves 12-14 ms) gave as many frames shown
@@ -3092,6 +3105,8 @@ void rb_wait_point(Cpu *c) {
     if (!on || !rb_on || !S.in_fight || !net_mode || (net_mode == 2 && !net_armed) || rb_fast > 0 || rb_catchup || !we_sp_ok || !net_got || net_done) return;
     if (GetCurrentThreadId() != S.thread || c->thread != rb_main_kthread || net_resync_pending || ra_engaged) return;
     if (kind == 2) {
+        static long long looked;
+        if (looked != S.points) { looked = S.points; early_pass(c, 2); }   /* (the wait begins) */
         if (!(inwait >= 2 || (inwait == 1 && net_mode == 2))) return;
         static double last;
         double now = now_ms();
@@ -3535,7 +3550,7 @@ static int tag_noname(u8 *head) {
                 if (!was) break;
                 memcpy(was, G2H(s), TAG_STRIDE);
                 tag_kept[tag_nkept].at = s; tag_kept[tag_nkept].was = was; tag_nkept++;
-                memcpy(G2H(s + 0x24), G2H(e + 0x24), RBN_TAG_BYTES - 0x24);
+                memcpy(G2W(s + 0x24, RBN_TAG_BYTES - 0x24), G2H(e + 0x24), RBN_TAG_BYTES - 0x24);
             }
             fprintf(stderr, "[rb] name tags: (test) this game's no-name controls set to the defaults for the match\n");
             break;
@@ -3575,7 +3590,7 @@ static void tag_mine(u64 st) {
 static void tag_restore(const char *why) {
     if (!tag_nkept) return;
     for (int i = 0; i < tag_nkept; i++) {
-        if (readable(tag_kept[i].at, TAG_STRIDE)) memcpy(G2H(tag_kept[i].at), tag_kept[i].was, TAG_STRIDE);
+        if (readable(tag_kept[i].at, TAG_STRIDE)) memcpy(G2W(tag_kept[i].at, TAG_STRIDE), tag_kept[i].was, TAG_STRIDE);
         free(tag_kept[i].was);
     }
     fprintf(stderr, "[rb] name tags: the %d slot copies written for the match put back (%s)\n", tag_nkept, why);
@@ -3600,7 +3615,7 @@ static u32 tag_place(const u8 *head, int player) {
             if (!was) break;
             memcpy(was, G2H(s), TAG_STRIDE);
             tag_kept[tag_nkept].at = s; tag_kept[tag_nkept].was = was; tag_nkept++;
-            memcpy(G2H(s), head, RBN_TAG_BYTES);
+            memcpy(G2W(s, RBN_TAG_BYTES), head, RBN_TAG_BYTES);
         }
         fprintf(stderr, "[rb] name tags: player %d's tag \"%s\" put in this PC's free slot %d for the match\n", player + 1, nm, slot);
         return (u32)slot + 1;
@@ -4546,6 +4561,31 @@ static void net_hello_wait(void) {
     } else fprintf(stderr, "[rb] handshake: no agreement after 10 min: going on (the start may differ)\n");
 }
 
+/* (SSBU_RB_NET_SAVE_EVERY, see savestates; 0: auto) With the marks a save is a tenth of a millisecond: at every guessed frame. */
+static int net_spacing(void) {
+    static int every = -1;
+    if (every < 0) {
+        const char *e = getenv("SSBU_RB_NET_SAVE_EVERY");
+#ifdef SSBU_DRAGOON
+        const int usual = rt_marks ? 1 : 2;
+#else
+        const int usual = 2;
+#endif
+        every = e && !strcmp(e, "auto") ? 0 : e && atoi(e) >= 1 ? atoi(e) : usual;
+        if (every > 4) every = 4;
+    }
+    return every;
+}
+/* Whether logic frame `key`'s safe point will save, as far as can be told before it (savestates decides, once the last pads are
+ * in): the early pass is for a save, and a load would have to undo it again. */
+static int save_comes(u32 key) {
+    if (!net_mode || !net_got || (net_mode == 2 && !net_armed)) return 1;
+    const u32 bad = rbn_peek_mismatch(), last = rb_ring_count() > 0 ? rb_ring_tag(0) : 0;
+    const int every = net_spacing();
+    if (bad && bad <= key) return 0;
+    if (net_remote_low() >= key + 1 || (last && last == key)) return 0;
+    return !(every > 1 && last && last < key && key - last < (u32)every);
+}
 static void savestates(Cpu *c, u64 frame) {
     static int ready, prev_save, prev_load;
     if (!ready) {
@@ -5386,7 +5426,7 @@ static void online_restore(void) {
     }
     int n = 0;
     for (int p = 0; p < RBN_PLAYERS; p++)
-        if (online_rec_have[p]) { memcpy(P(u8, MELEE_INFO + ONLINE_HDR + (u64)p * ONLINE_REC), online_rec[p], ONLINE_REC); n++; }
+        if (online_rec_have[p]) { memcpy(G2W(MELEE_INFO + ONLINE_HDR + (u64)p * ONLINE_REC, ONLINE_REC), online_rec[p], ONLINE_REC); n++; }
     fprintf(stderr, "[rb] online: the fight is over: the game's own match set-up back (melee mode %u, %d players' records) for its results\n",
             ld8(MELEE_INFO), n);
     { void net_rb_counts_report(void); net_rb_counts_report(); }
@@ -5895,14 +5935,14 @@ static void record_after(Cpu *c, const u64 args[8], void *ctx) {
         static Cpu keep;
         memcpy(conv_rec, P(u8, rec), ONLINE_REC);
         memcpy(conv_panel, P(u8, args[0]), 0x460);
-        memcpy(P(u8, args[0]), online_panel[idx], 0x460);
+        memcpy(G2W(args[0], 0x460), online_panel[idx], 0x460);
         keep = *c;
         for (int k = 0; k < 8; k++) c->x[k] = args[k];
         f_71017880c0_orig(c);
         *c = keep;
         memcpy(online_rec[idx], P(u8, rec), ONLINE_REC); online_rec_have[idx] = 1;
-        memcpy(P(u8, rec), conv_rec, ONLINE_REC);
-        memcpy(P(u8, args[0]), conv_panel, 0x460);
+        memcpy(G2W(rec, ONLINE_REC), conv_rec, ONLINE_REC);
+        memcpy(G2W(args[0], 0x460), conv_panel, 0x460);
     }
     if (!rb_log) return;
     fprintf(stderr, "[rb] record %d built (caller %#llx): melee mode %u, record at %#llx\n", (int)args[1],
@@ -6102,6 +6142,7 @@ __attribute__((noinline)) void rb_job_kick(Cpu *c, GuestFn *orig) {
          * began the fight with the fighters at different points of their entrances (twopc2-5)) */
         if (clock_on) rb_clock_frame(S.in_fight || (net_countdown && net_early_on()), rt_now_ns());
         savestates(c, frame);
+        if (S.in_fight && !S.idle && !ra_engaged) { void gpu_queue_round(void); gpu_queue_round(); }
         /* (after a load this runs in the save's frame: the statics, not the locals of then, are now's) */
         double out = now_ms();
         if (fp_fast && !fp_loaded) {
@@ -6425,7 +6466,9 @@ int runahead_point(Cpu *c, u64 frame) {
             static double limit = -1;
             if (limit < 0) { const char *e = getenv("SSBU_RA_JOBS_MS"); limit = e && *e ? atof(e) : 8; }
             double tw = now_ms(), w;
+            early_pass(c, 1);
             while (!ra_jobs_idle() && now_ms() - tw < limit) SwitchToThread();
+            early_pass(c, 0);
             w = now_ms() - tw;
             ra_jobs_waits++; ra_jobs_wait_ms += w;
             if (w > ra_jobs_wait_max) ra_jobs_wait_max = w;

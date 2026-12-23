@@ -50,7 +50,7 @@ class StateMap(unittest.TestCase):
     def test_system_writers(self):
         fs, net, reg, core = src('hle_fs.c'), src('hle_net.c'), src('hle_fighter_registry.c'), src('hle_rb_core.c')
         self.assertIn('rb_guest_writing(buf, size);', fs, 'file reads open their pages')
-        self.assertIn('rb_guest_writing(P(void, buf), len);', net, 'socket receives too')
+        self.assertIn('rb_guest_writing(G2V(buf), len);', net, 'socket receives too')
         self.assertIn('if (rb_page_cold(p)) return 1;', reg, 'a cold page is writable for the fighter registry')
         self.assertIn('void rb_guest_writing(void *p, u64 n) { (void)p; (void)n; }', core, 'stand-ins where rollback is not built')
         self.assertIn('int rb_page_cold(const void *p) { (void)p; return 0; }', core)

@@ -176,8 +176,7 @@ static u32 domain_add(Session *s, IpcObject *o) {
 
 u32 ipc_request(Cpu *c, void *session, u64 message, u64 size) {
     Session *s = session;
-    u32 *m = P(u32, message);
-    (void)size;
+    const u32 *m = P(u32, message);
     Ipc *ipc = calloc(1, sizeof *ipc);
     ipc->cpu = c;
     u32 type = m[0] & 0xFFFF, nx = (m[0] >> 16) & 0xF, na = (m[0] >> 20) & 0xF, nb = (m[0] >> 24) & 0xF, nw = (m[0] >> 28) & 0xF;
@@ -204,13 +203,13 @@ u32 ipc_request(Cpu *c, void *session, u64 message, u64 size) {
     if (c_flags >= 2) {
         u32 count = c_flags - 2 ? c_flags - 2 : 1;
         for (u32 i = 0; i < count && i < 8; i++) {
-            u32 *d = &m[raw_start + raw_words + 2 * i];
+            const u32 *d = &m[raw_start + raw_words + 2 * i];
             ipc->c[i].addr = d[0] | ((u64)(d[1] & 0xFFFF) << 32);
             ipc->c[i].size = d[1] >> 16;
         }
         ipc->nc = count < 8 ? count : 8;
     }
-    u8 *raw = P(u8, (message + raw_start * 4 + 15) & ~15ull);
+    const u8 *raw = P(u8, (message + raw_start * 4 + 15) & ~15ull);
     int control = type == 5 || type == 7, domain_msg = s->domain && !control;
     IpcObject *target = s->object;
     u32 token = 0;
@@ -218,22 +217,22 @@ u32 ipc_request(Cpu *c, void *session, u64 message, u64 size) {
     if (type == 2) { free(ipc); return 0; }   /* close */
     if (domain_msg) {
         u8 dtype = raw[0], nobj = raw[1];
-        u16 dsize = *(u16 *)(raw + 2);
-        u32 oid = *(u32 *)(raw + 4);
+        u16 dsize = *(const u16 *)(raw + 2);
+        u32 oid = *(const u32 *)(raw + 4);
         if (dtype == 2) {   /* close a domain object */
             if (oid < 256) { s->ids[oid] = NULL; InterlockedIncrement(&ipc_gen); }
             raw = NULL;
         } else {
             target = oid < 256 ? s->ids[oid] : NULL;
             ipc->nin_objects = nobj < 8 ? nobj : 8;
-            for (u32 i = 0; i < ipc->nin_objects; i++) ipc->in_objects[i] = *(u32 *)(raw + 16 + dsize + 4 * i);
+            for (u32 i = 0; i < ipc->nin_objects; i++) ipc->in_objects[i] = *(const u32 *)(raw + 16 + dsize + 4 * i);
             raw += 16;
         }
     }
     if (raw) {
-        if (*(u32 *)raw != SFCI) fprintf(stderr, "[ipc] %s: request without the command magic\n", target ? target->name : "?");
-        ipc->command = *(u32 *)(raw + 8);
-        token = *(u32 *)(raw + 12);
+        if (*(const u32 *)raw != SFCI) fprintf(stderr, "[ipc] %s: request without the command magic\n", target ? target->name : "?");
+        ipc->command = *(const u32 *)(raw + 8);
+        token = *(const u32 *)(raw + 12);
         ipc->in = raw + 16;
         ipc->in_size = raw_words * 4 > 32 ? raw_words * 4 - 32 : 0;
 
@@ -274,7 +273,7 @@ u32 ipc_request(Cpu *c, void *session, u64 message, u64 size) {
             ipc->move_out[ipc->nmove_out++] = kernel_new_session(listed(n));
         }
     }
-    u32 w = 0, *r = m;
+    u32 w = 0, *r = G2W(message, size);
     r[w++] = ipc->nx_out << 16;
     r[w++] = 0;
     if (ipc->ncopy_out || ipc->nmove_out) {
@@ -289,7 +288,7 @@ u32 ipc_request(Cpu *c, void *session, u64 message, u64 size) {
         r[w++] = (u32)a;
     }
     u32 raw_at = w;
-    u8 *out = P(u8, (message + w * 4 + 15) & ~15ull), *o = out;
+    u8 *out = G2V((message + w * 4 + 15) & ~15ull), *o = out;
     if (domain_msg) {   /* domain response header: number of objects returned */
         memset(o, 0, 16);
         *(u32 *)o = nids;

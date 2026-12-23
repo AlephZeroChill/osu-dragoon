@@ -4,6 +4,11 @@
 
 #include "dragoon_exit.h"
 #include "module.h"
+#include "rt_marks.h"
+typedef struct RbPasses { volatile u32 n; volatile LONG used; u8 unused[56]; } RbPasses;   /* (kernel.c rb_passes: a cache line each) */
+extern RbPasses rb_passes[1024];
+extern volatile LONG rb_npasses;
+void kernel_rb_passed(void *kthread);
 
 /* ---- guest address space ---------------------------------------------------------
  * Everything the guest can see lives below 2^39, as on the console. */
@@ -48,8 +53,11 @@ void dragoon_wrapped_last(Cpu *c, u64 addr, GuestFn *orig);
 /* Guest memory is mapped RT_MEMBASE above the guest's addresses (recomp.h: 0 but on macOS), so
  * a guest address handed to the host - as a pointer, to the C library, to the OS - goes through
  * these, as recomp.h's ld and st helpers do. */
-#define P(T, addr) ((T *)RT_HOST(addr))                     /* guest pointer -> host pointer */
-#define G2H(addr) RT_HOST(addr)                              /* guest address -> host pointer (void *) */
+#define P(T, addr) ((const T *)RT_HOST(addr))               /* guest pointer -> host pointer, to read */
+#define G2H(addr) ((const void *)RT_HOST(addr))              /* guest address -> host pointer, to read */
+#define PW(T, addr) ((T *)rt_writing(addr, sizeof(T)))       /* the same to write one T (rt_marks.h) */
+#define G2W(addr, bytes) rt_writing(addr, bytes)             /* and to write so many bytes */
+#define G2V(addr) RT_HOST(addr)                              /* for calls about the memory itself (VirtualAlloc ...) */
 #define H2G(ptr) ((u64)(uintptr_t)(ptr) - RT_MEMBASE)        /* host pointer -> guest address */
 #define RESULT(module, desc) ((u32)(module) | ((u32)(desc) << 9))
 typedef struct HleEntry { const char *name; GuestFn *fn; } HleEntry;

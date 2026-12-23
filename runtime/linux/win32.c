@@ -201,6 +201,7 @@ typedef struct Obj {
     pthread_mutex_t m;
     pthread_cond_t cv;
     int signaled, manual;          /* events; threads: signaled once finished */
+    volatile int grouped;          /* how many WaitForMultipleObjects wait for it now */
     pthread_t thread;
     volatile RtTid tid;
     LPTHREAD_START_ROUTINE fn;
@@ -253,11 +254,16 @@ static void obj_release(Obj *o) {
     free(o);
 }
 
+/* What the threads in WaitForMultipleObjects sleep on: moves on when an object that one of them waits for is signaled. */
+static CONDITION_VARIABLE group_cv;
+
 static void obj_signal(Obj *o) {
     pthread_mutex_lock(&o->m);
     o->signaled = 1;
     pthread_cond_broadcast(&o->cv);
+    int grouped = o->grouped;   /* (counted under the lock: a waiter not counted yet looks at `signaled` after this) */
     pthread_mutex_unlock(&o->m);
+    if (grouped) WakeAllConditionVariable(&group_cv);
 }
 
 BOOL CloseHandle(HANDLE h) {
@@ -345,22 +351,32 @@ DWORD WaitForSingleObject(HANDLE h, DWORD ms) {
     return got ? WAIT_OBJECT_0 : WAIT_TIMEOUT;
 }
 
-/* The handles at once, as the kernel's waits and gpu_vk_landing.c's start wait do: poll the
- * objects (none of them blocks on a signal), return the first ready one's index - or n-1 when all
- * are ready and `all` says so - or WAIT_TIMEOUT when the deadline passes. Threads are signaled
- * once finished and are not reset (join semantics); events auto-reset on consume (manual ones
- * stay signaled); timers are ready when due and one-shot. Windows' MAXIMUM_WAIT_OBJECTS is 64. */
+/* The handles at once (gpu_vk_landing.c's start wait, the threads held for a savestate): returns the first ready one's
+ * index - or n-1 when all are ready and `all` says so - or WAIT_TIMEOUT when the deadline passes. Threads are signaled
+ * once finished and are not reset (join semantics); events auto-reset on consume (manual ones stay signaled); timers are
+ * ready when due and one-shot. Windows' MAXIMUM_WAIT_OBJECTS is 64. */
+static void group_count(Obj **objs, DWORD n, int by) {
+    for (DWORD i = 0; i < n; i++) {
+        pthread_mutex_lock(&objs[i]->m);
+        objs[i]->grouped += by;
+        pthread_mutex_unlock(&objs[i]->m);
+    }
+}
 DWORD WaitForMultipleObjects(DWORD n, const HANDLE *hs, BOOL all, DWORD ms) {
     enum { MAX_OBJECTS = 64 };
     if (!n || n > MAX_OBJECTS) { last_error = ERROR_INVALID_PARAMETER; return WAIT_FAILED; }
     Obj *objs[MAX_OBJECTS];
     u64 until = ms == INFINITE ? ~0ull : monotonic_ns() + (u64)ms * 1000000ull;
+    int timers = 0;
     for (DWORD i = 0; i < n; i++) {
         Obj *o = obj_of(hs[i], 0);
         if (!o) { last_error = ERROR_INVALID_HANDLE; return WAIT_FAILED; }
         objs[i] = o;
+        timers |= o->type == H_TIMER;
     }
+    group_count(objs, n, 1);
     for (;;) {
+        int seq = __atomic_load_n(&group_cv.seq, __ATOMIC_SEQ_CST);   /* (before the objects: a signal after a look at one moves it on) */
         int first = -1, all_ready = 1;
         u64 now = monotonic_ns();
         for (DWORD i = 0; i < n; i++) {
@@ -382,10 +398,14 @@ DWORD WaitForMultipleObjects(DWORD n, const HANDLE *hs, BOOL all, DWORD ms) {
                 else if (o->type == H_TIMER) o->armed = 0;
                 pthread_mutex_unlock(&o->m);
             }
+            group_count(objs, n, -1);
             return WAIT_OBJECT_0 + pick;
         }
-        if (ms != INFINITE && monotonic_ns() >= until) return WAIT_TIMEOUT;
-        Sleep(1);
+        now = monotonic_ns();
+        if (now >= until) { group_count(objs, n, -1); return WAIT_TIMEOUT; }
+        /* (a timer signals nothing when it is due: looked at each millisecond) */
+        DWORD left = timers ? 1 : ms == INFINITE ? INFINITE : (DWORD)((until - now + 999999) / 1000000);
+        cv_wait(&group_cv, seq, left);
     }
 }
 
@@ -489,7 +509,11 @@ void rt_thread_signal_stack(void) {
     if (ss.ss_sp != MAP_FAILED) sigaltstack(&ss, NULL);
 }
 
+/* Where the frames of a thread that CreateThread made begin (NtCurrentTeb) */
+static __thread void *thread_first;
+
 static void *thread_start(void *arg) {
+    thread_first = __builtin_frame_address(0);
     Obj *o = arg;
     o->tid = self_tid();
 #ifndef __APPLE__
@@ -953,11 +977,57 @@ BOOL VirtualProtect(LPVOID address, SIZE_T size, DWORD protect, PDWORD old) {
     return mprotect((void *)(uintptr_t)lo, hi - lo, prot_of(protect)) ? fail_errno() : TRUE;
 }
 
+/* (linux/fs.h of 6.11; the sysroot's headers predate it) One mapping, without the text of all of them: a microsecond, not half
+ * a millisecond. Rollback asks for each range that the game gives back or takes, with every thread held. */
+struct rt_map_query {
+    u64 size, flags, address, start, end, vma_flags, page_size, offset, inode;
+    u32 major, minor, name_size, build_id_size;
+    u64 name, build_id;
+};
+#define RT_PROCMAP_QUERY _IOWR('f', 17, struct rt_map_query)
+/* 1: q holds the mapping at a, or the first one after it; 0: there is none; -1: this kernel can't say. */
+static int map_at(u64 a, struct rt_map_query *q) {
+    static volatile int maps = -1;
+    int fd = maps;
+    if (fd == -2) return -1;
+    if (fd < 0) {
+        fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return -1;
+        if (InterlockedCompareExchange((volatile LONG *)&maps, fd, -1) != -1) { close(fd); fd = maps; if (fd < 0) return -1; }
+    }
+    memset(q, 0, sizeof *q);
+    q->size = sizeof *q; q->flags = 0x10; q->address = a;   /* (0x10: covering, or next) */
+    if (!ioctl(fd, RT_PROCMAP_QUERY, q)) return 1;
+    if (errno == ENOENT) return 0;
+    maps = -2;
+    return -1;
+}
+
 /* From /proc/self/maps: the mapping holding the address (committed, if readable or writable),
  * or the free gap before the next one. */
 SIZE_T VirtualQuery(LPCVOID address, MEMORY_BASIC_INFORMATION *info, SIZE_T length) {
     if (length < sizeof *info) return 0;
     u64 a = (u64)(uintptr_t)address & ~(PAGE - 1);
+    struct rt_map_query q;
+    const int found = map_at(a, &q);
+    if (found >= 0) {
+        memset(info, 0, sizeof *info);
+        if (!found) return 0;
+        if (a < q.start) {
+            info->BaseAddress = (void *)(uintptr_t)a;
+            info->RegionSize = q.start - a;
+            info->State = MEM_FREE;
+            info->Protect = PAGE_NOACCESS;
+            return sizeof *info;
+        }
+        const int r = q.vma_flags & 1, w = q.vma_flags & 2;
+        info->BaseAddress = info->AllocationBase = (void *)(uintptr_t)q.start;
+        info->RegionSize = q.end - q.start;
+        info->State = r || w ? MEM_COMMIT : MEM_RESERVE;
+        info->Protect = w ? PAGE_READWRITE : r ? PAGE_READONLY : PAGE_NOACCESS;
+        info->Type = MEM_PRIVATE;
+        return sizeof *info;
+    }
     FILE *f = fopen("/proc/self/maps", "r");
     if (!f) return 0;
     char line[512];
@@ -1799,7 +1869,9 @@ void *NtCurrentTeb(void) {
             pthread_attr_destroy(&attr);
         }
         if (base) {
-            thread_base = (void *)((uintptr_t)base + size);
+            /* (glibc keeps the thread's control block and its __thread variables at the top of the stack. A rollback's load
+             * must not put those back: the kernel ends the program when it finds its part of them, rseq, changed) */
+            thread_base = thread_first ? thread_first : (void *)((uintptr_t)base + size);
             thread_limit = base;
         }
 #endif

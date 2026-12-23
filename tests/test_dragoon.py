@@ -247,6 +247,10 @@ class Runs:
         status, said = self.run_it()
         self.assertEqual((status, said.splitlines()), (0, ["0 failed"]))
 
+    def test_marks(self):
+        status, said = self.run_it("marked")
+        self.assertEqual((status, said.splitlines()), (0, ["0 failed"]))
+
     def test_a_leaf_that_runs_the_guest_is_refused(self):
         status, said = self.run_it("refused")
         self.assertEqual(status, 7, said)
@@ -283,6 +287,22 @@ class RunnerOnWindows(Runs, unittest.TestCase):
 
     def program(self):
         return [*([WINE] if self.in_wine else []), os.path.join(self.folder, "runner.exe")]
+
+
+class GuestWrites(unittest.TestCase):
+    """Rollback misses a write to guest memory that sets no mark (runtime/rt_marks.h)."""
+    def none(self, *arguments):
+        r = subprocess.run([sys.executable, "-B", os.path.join(ROOT, "tests", "dragoon", "guest_writes.py"), *arguments], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-3000:])
+
+    @unittest.skipUnless(LINUX, "needs Linux")
+    @unittest.skipIf(missing(PROGRAM), missing(PROGRAM))
+    def test_the_runtime(self):
+        self.none()
+
+    @unittest.skipIf(missing(WINDOWS_PROGRAM), missing(WINDOWS_PROGRAM))
+    def test_the_runtime_for_windows(self):
+        self.none("--windows")
 
 
 class RollbackWrappers(unittest.TestCase):

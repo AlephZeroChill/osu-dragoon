@@ -71,6 +71,7 @@ static u32 rbb_len[RBB];
  * way, rbb_cut raised by the save, rbb_in by the GPU thread while it logs. */
 static volatile LONG rbb_cut, rbb_in;
 void gpu_rb_wrote(u64 g, u64 n) {
+    if (g) rt_wrote(g, n);   /* (again: this thread's writes go on while a save looks at the marks) */
     if (!rb_on) return;   /* (no savestates: nothing logged, nothing paid) */
     if (!rbw_mine || !g || !n) return;
     {
@@ -137,6 +138,31 @@ void gpu_queue_after_wait(void) {
     ReleaseSRWLockExclusive(&lock);
 }
 
+/* (rollback) A load that runs the frames since again throws the last frame's picture away (ipc_vi.c vi_rb_load), often while it
+ * is still drawn: 1.5 ms on average that the load waited for. That frame is the one of those run again that is drawn, so all
+ * of its work comes once more, and what has not run yet can be left out. Not so the frames before it, which run again without
+ * drawing: what they drew stays. round_from: the first submission since the last safe point; cut_to: those from there to this
+ * one are left out. (Both under the lock.) */
+extern volatile int gpu_cut;   /* (gpu.c) */
+static u64 round_from = ~0ull, cut_to;
+static u64 kept_for = ~0ull;   /* (GPU thread) the round that the registers were kept for */
+long long gpu_q_cuts, gpu_q_cut_jobs;
+void gpu_queue_round(void) {
+    AcquireSRWLockExclusive(&lock);
+    round_from = queued;
+    ReleaseSRWLockExclusive(&lock);
+}
+void gpu_queue_cut(void) {
+    if (enabled != 1) return;
+    AcquireSRWLockExclusive(&lock);
+    if (done < queued && round_from < queued) {
+        gpu_q_cuts++;
+        cut_to = queued;
+        if (done >= round_from) gpu_cut = 1;   /* (the one that runs now) */
+    }
+    ReleaseSRWLockExclusive(&lock);
+}
+
 int gpu_rb_written_at(u64 i, u64 *lo, u64 *hi) {
     if (gpu_rb_written_count() - i > RBW) return 0;
     *lo = rbw_lo[i % RBW]; *hi = rbw_hi[i % RBW];
@@ -153,7 +179,10 @@ static DWORD WINAPI gpu_thread(LPVOID unused) {
         while (done == queued) SleepConditionVariableSRW(&work, &lock, INFINITE, 0);
         Job *j = &jobs[done % JOBS];
         u64 number = done;
+        if (number >= round_from && number < cut_to) gpu_cut = 1;
+        const u64 round = number == round_from && !gpu_cut ? number : ~0ull;
         ReleaseSRWLockExclusive(&lock);
+        if (round != ~0ull) { gpu_channels_keep(); kept_for = round; }
         {   void interp_probe_job_done(u64 jobs_done);   /* (SSBU_INTERP_PROBE: the pictures whose submissions have all run) */
             interp_probe_job_done(number);
             void motion_job_done(u64 jobs_done);   /* (gpu_motion.c: the pictures whose submissions have all run) */
@@ -182,7 +211,14 @@ static DWORD WINAPI gpu_thread(LPVOID unused) {
         }
         LARGE_INTEGER done_at; QueryPerformanceCounter(&done_at);
         done_qpc[done % JOBS] = (i64)done_at.QuadPart;
-        done++;
+        if (gpu_cut) {
+            gpu_q_cut_jobs++;
+            if (done + 1 >= cut_to) {   /* (the last of them) */
+                if (kept_for == round_from) gpu_channels_back();
+                gpu_cut = 0; cut_to = 0;
+            }
+        }
+        __atomic_store_n(&done, done + 1, __ATOMIC_RELEASE);
         WakeAllConditionVariable(&progress);
         ReleaseSRWLockExclusive(&lock);
     }
@@ -235,6 +271,8 @@ u64 gpu_queue_mark(void) {
 
 void gpu_queue_wait(u64 mark) {
     if (enabled != 1) return;
+    if (cut_to)   /* (what is left of a frame thrown away: a moment) */
+        for (u32 k = 0; k < 4096 && (i64)(mark - __atomic_load_n(&done, __ATOMIC_ACQUIRE)) > 0; k++) YieldProcessor();
     AcquireSRWLockExclusive(&lock);
     while ((i64)(mark - done) > 0) SleepConditionVariableSRW(&progress, &lock, INFINITE, 0);
     ReleaseSRWLockExclusive(&lock);

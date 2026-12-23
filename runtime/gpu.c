@@ -23,9 +23,9 @@ enum { CLASS_FIFO = 0xB06F, CLASS_3D = 0xB197, CLASS_COMPUTE = 0xB1C0, CLASS_DMA
 
 /* The 3D engine's macro unit (MME): small programs uploaded by the driver and called through
  * methods 0xE00+ - NVN issues its draws and much of its state through them. */
-typedef struct Mme { u32 code[0x2000]; u32 start[0x80]; u32 *params; u32 nparams, cap; u32 calling; } Mme;
+typedef struct Mme { u32 code[0x2000]; u32 start[0x80]; u32 *params; u32 nparams, cap; u32 calling; u32 uploads; } Mme;
 typedef struct Engine { u32 cls; u32 regs[0x1000]; u32 i2m_pos; Mme *mme; CbBinding cb[STAGES][18]; int indexed; } Engine;
-typedef struct Channel { Engine *sub[8]; u32 fifo[0x40]; } Channel;
+typedef struct Channel { Engine *sub[8]; u32 fifo[0x40]; int used; } Channel;
 
 static Channel channels[256];
 #define ALWAYS_INLINE inline __attribute__((always_inline))
@@ -181,7 +181,7 @@ static void i2m_load(Engine *e, u32 base, u32 arg) {   /* the I2M register block
         u64 g = guest(dst + (u64)y * pitch + x);
         if (g) {
             u32 n = line - x < 4 ? line - x : 4;
-            memcpy(P(void, g), &arg, n);
+            memcpy(G2W(g, n), &arg, n);
             gpu_rb_wrote(g, n);
             gfx_stream_wrote(dst + (u64)y * pitch + x, n);
         }
@@ -269,7 +269,7 @@ static void surface_to_guest(const DmaSurface *src) {
     for (u32 y = 0; y < h; y++)
         for (u32 x = 0; x < w; x++) {
             u64 d = guest(dma_address(&s, x * 4, y));
-            if (d) { memcpy(P(void, d), px + ((u64)y * w + x) * 4, 4); gpu_rb_wrote(d, 4); }
+            if (d) { memcpy(G2W(d, 4), px + ((u64)y * w + x) * 4, 4); gpu_rb_wrote(d, 4); }
         }
     free(px);
 #ifndef __APPLE__
@@ -311,7 +311,7 @@ static void dma_launch(Engine *e, u32 arg) {
                 u64 sv = src.base + (u64)y * src.pitch, dv = dst.base + (u64)y * dst.pitch;
                 if (gfx_copy_resident(dv, sv, (u64)line * src_bpe)) continue;
                 u64 s = guest(sv), d = guest(dv);
-                if (s && d) { memmove(P(void, d), P(void, s), (size_t)line * src_bpe); gpu_rb_wrote(d, (u64)line * src_bpe); }
+                if (s && d) { memmove(G2W(d, (size_t)line * src_bpe), P(void, s), (size_t)line * src_bpe); gpu_rb_wrote(d, (u64)line * src_bpe); }
                 gfx_resident_written(dv, (u64)line * src_bpe);
             }
         } else if (identity) {
@@ -324,7 +324,7 @@ static void dma_launch(Engine *e, u32 arg) {
                     if (!dst.pitch_linear && 16 - ((x + dst.ox) % 16) < n) n = 16 - ((x + dst.ox) % 16);
                     if (n > bytes - x) n = bytes - x;
                     u64 s = guest(dma_address(&src, x, y)), d = guest(dma_address(&dst, x, y));
-                    if (s && d) { memcpy(P(void, d), P(void, s), n); gpu_rb_wrote(d, n); }
+                    if (s && d) { memcpy(G2W(d, n), P(void, s), n); gpu_rb_wrote(d, n); }
                     x += n;
                 }
         } else {   /* remapped components, constants included: element by element */
@@ -344,7 +344,7 @@ static void dma_launch(Engine *e, u32 arg) {
                         else if (sel == 4) memcpy(out + k * csize, &e->regs[0x1C0], csize);
                         else if (sel == 5) memcpy(out + k * csize, &e->regs[0x1C1], csize);
                     }
-                    memcpy(P(void, d), out, dst_bpe);
+                    memcpy(G2W(d, dst_bpe), out, dst_bpe);
                     gpu_rb_wrote(d, dst_bpe);
                 }
         }
@@ -483,8 +483,8 @@ static void engine_method(Channel *ch, Engine *e, u32 method, u32 arg) {
             }
         }
         switch (method) {
-        case 0x046: e->mme->code[e->regs[0x45]++ & 0x1FFF] = arg; break;              /* macro upload */
-        case 0x048: e->mme->start[e->regs[0x47]++ & 0x7F] = arg; break;              /* macro start address */
+        case 0x046: e->mme->uploads++; e->mme->code[e->regs[0x45]++ & 0x1FFF] = arg; break;    /* macro upload */
+        case 0x048: e->mme->uploads++; e->mme->start[e->regs[0x47]++ & 0x7F] = arg; break;    /* macro start address */
         case 0x6C3: {   /* SET_REPORT_SEMAPHORE_D: 0 release, 2 report (counter or timestamp) */
             u64 va = (u64)e->regs[0x6C0] << 32 | e->regs[0x6C1];
             u32 op = arg & 3;
@@ -524,7 +524,7 @@ static void engine_method(Channel *ch, Engine *e, u32 method, u32 arg) {
         else if (method == 0x0AF) {   /* LAUNCH: the descriptor (QMD) can release two semaphores */
             u64 qmd = guest((u64)e->regs[0x0AD] << 8);
             if (qmd) {
-                u32 *q = P(u32, qmd);
+                const u32 *q = P(u32, qmd);
                 gpu_stat_dispatches++;
                 gfx_dispatch(e->regs, q);
                 if (q[11] & (1u << 4)) release((u64)(q[0x31] & 0xFF) << 32 | q[0x30], q[0x32], 1);
@@ -587,7 +587,7 @@ static int try_cb_batch(Engine *e, u32 mode, u32 m, const u32 *args, u32 avail) 
     if (!g) return 0;
     for (u64 off = 0x1000 - (cb & 0xFFF); off < bytes; off += 0x1000)
         if (gpu_va_to_guest(cb + off) != g + off) return 0;
-    memcpy(P(void, g), args, (size_t)bytes);
+    memcpy(G2W(g, (size_t)bytes), args, (size_t)bytes);
     gpu_rb_wrote(g, bytes);
     gfx_stream_wrote(cb, bytes);
     e->regs[0x8E3] += (u32)bytes;
@@ -598,8 +598,64 @@ static int try_cb_batch(Engine *e, u32 mode, u32 m, const u32 *args, u32 avail) 
     return 1;
 }
 
+/* (rollback: gpu_queue_cut) The submissions of a frame that a load throws away stop at their next command: the frame runs again,
+ * and submits and draws all of it anew. The guest memory they wrote goes back with the load. What else a command changes is its
+ * channel's registers, and those go back to what they were before that frame's first submission (gpu_channels_keep). */
+volatile int gpu_cut;
+static struct { Channel *ch; Channel was; Engine sub[8]; u32 uploads; u32 code[0x2000], start[0x80]; } *kept;
+static u32 nkept, kept_cap;
+void gpu_channels_keep(void) {
+    nkept = 0;
+    for (u32 i = 0; i < 256; i++) {
+        Channel *ch = &channels[i];
+        if (!ch->used) continue;
+        if (nkept == kept_cap) {
+            void *more = realloc(kept, (kept_cap + 4) * sizeof *kept);
+            if (!more) rt_fatal("gpu: out of memory (the channels' registers)");
+            kept = more;
+            memset(kept + kept_cap, 0, 4 * sizeof *kept);
+            kept_cap += 4;
+        }
+        if (kept[nkept].ch != ch) { kept[nkept].ch = ch; kept[nkept].uploads = 0; }
+        kept[nkept].was = *ch;
+        for (u32 s = 0; s < 8; s++) {
+            const Engine *e = ch->sub[s];
+            if (!e) continue;
+            kept[nkept].sub[s] = *e;
+            if (e->mme && kept[nkept].uploads != e->mme->uploads) {   /* (one 3D engine a channel) */
+                kept[nkept].uploads = e->mme->uploads;
+                memcpy(kept[nkept].code, e->mme->code, sizeof e->mme->code);
+                memcpy(kept[nkept].start, e->mme->start, sizeof e->mme->start);
+            }
+        }
+        nkept++;
+    }
+}
+void gpu_channels_back(void) {
+    for (u32 i = 0; i < nkept; i++) {
+        Channel *ch = kept[i].ch;
+        memcpy(ch->fifo, kept[i].was.fifo, sizeof ch->fifo);
+        for (u32 s = 0; s < 8; s++) {
+            Engine *e = ch->sub[s];
+            if (!e) continue;
+            Mme *m = e->mme;
+            if (!kept[i].was.sub[s]) { memset(e, 0, sizeof *e); e->mme = m; continue; }   /* (first used since) */
+            *e = kept[i].sub[s];
+            e->mme = m;
+            if (!m) continue;
+            m->nparams = 0; m->calling = 0;
+            if (m->uploads != kept[i].uploads) {
+                m->uploads = kept[i].uploads;
+                memcpy(m->code, kept[i].code, sizeof m->code);
+                memcpy(m->start, kept[i].start, sizeof m->start);
+            }
+        }
+    }
+}
+
 static void run_list(Channel *ch, const u32 *w, u64 n) {
     for (u64 i = 0; i < n;) {
+        if (__builtin_expect(gpu_cut, 0)) return;
         u32 h = w[i++];
         u32 m = h & 0x1FFF, sub = (h >> 13) & 7, count = (h >> 16) & 0x1FFF, mode = h >> 29;
         Engine *plain = ch->sub[sub];
@@ -653,6 +709,7 @@ static void run_list(Channel *ch, const u32 *w, u64 n) {
 
 void gpu_submit(u32 channel, const u64 *entries, u32 count) {
     Channel *ch = &channels[channel & 0xFF];
+    ch->used = 1;
     gpu_stat_batches++;
     acts_init();
     u64 t0 = rt_clock_ns();
