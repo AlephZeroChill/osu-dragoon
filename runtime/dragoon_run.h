@@ -17,7 +17,7 @@ extern "C" {
 /* dir: the modules' folder, which keeps a list of what was compiled (regions.bin). */
 void dragoon_start(const char *dir);
 /* A module's code is in place and may be run. */
-void dragoon_code(u64 start, u64 size);
+void dragoon_code(u64 start, u64 size, int of_plugin);
 /* Compiles the module's functions on other threads, those first that the game needed the last time. Call it when the
  * module's code is in place and what replaces it natively is known. */
 void dragoon_ahead(const RtModule *mod);

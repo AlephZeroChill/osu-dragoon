@@ -1,7 +1,7 @@
 /* runtime/dragoon.cpp by itself, with a few guest functions: native functions that go on with the game's own code
- * (dragoon_last, dragoon_wrapped_last), and those that compiled code calls directly (dragoon_leaf). tests/test_dragoon.py
- * builds and runs it. Arguments: a folder for its files, and `refused` for a leaf that runs the guest's code, which must end the
- * program, or `marked` for the marks of what the guest writes (runtime/rt_marks.h). */
+ * (dragoon_last, dragoon_wrapped_last), those that compiled code calls directly (dragoon_leaf), and a plugin whose functions
+ * return flags. tests/test_dragoon.py builds and runs it. Arguments: a folder for its files, and `refused` for a leaf that
+ * runs the guest's code, which must end the program, or `marked` for the marks of what the guest writes (runtime/rt_marks.h). */
 #include "dragoon.cpp"
 #include <stdarg.h>
 
@@ -53,6 +53,7 @@ NONE(hle_strlen) NONE(hle_strcmp) NONE(hle_strncmp) NONE(hle_strchr) NONE(hle_st
 #define LOOP DRAGOON_CODE
 #define FIRST (LOOP + 0x100)
 #define SECOND (LOOP + 0x200)
+#define PLUGIN (LOOP + PART)
 static u32 bl(u64 from, u64 to) { return 0x94000000 | ((u32)(to - from) / 4 & 0x3FFFFFF); }
 
 static void guest(void) {
@@ -69,7 +70,19 @@ static void guest(void) {
     memcpy((void *)LOOP, loop, sizeof loop);
     memcpy((void *)FIRST, first, sizeof first);
     memcpy((void *)SECOND, second, sizeof second);
-    dragoon_code(LOOP, 0x1000);
+    dragoon_code(LOOP, 0x1000, 0);
+
+    if (VirtualAlloc((void *)PLUGIN, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) != (void *)PLUGIN) rt_fatal("no memory for the plugin");
+    const u32 plugin_code[] = {
+        0xA9BF7BFD,                /* stp x29, x30, [sp, #-16]! */
+        0xD63F0060,                /* blr x3 (not bl: that function would be compiled as part of this one) */
+        0x1A9F17E0,                /* cset w0, eq */
+        0xA8C17BFD,                /* ldp x29, x30, [sp], #16 */
+        0xD65F03C0};
+    const u32 compares[] = {0xEB02003F, 0xD65F03C0};   /* cmp x1, x2, ret */
+    memcpy((void *)PLUGIN, plugin_code, sizeof plugin_code);
+    memcpy((void *)(PLUGIN + 0x100), compares, sizeof compares);
+    dragoon_code(PLUGIN, 0x1000, 1);
 }
 
 static void native(u64 at, GuestFn *fn) {
@@ -135,6 +148,15 @@ int main(int argc, char **argv) {
 
     CHECK(loop(N) < 20);
     CHECK(cpu.x[0] == N && cpu.x[1] == N);
+
+    /* A plugin's function that compares, and its caller that looks at the result. */
+    for (u64 other = 4; other < 7; other++) {
+        cpu.x[1] = 5;
+        cpu.x[2] = other;
+        cpu.x[3] = PLUGIN + 0x100;
+        rt_lookup(PLUGIN)(&cpu);
+        CHECK(cpu.x[0] == (other == 5));
+    }
 
     if (argc > 2 && !strcmp(argv[2], "refused")) {
         dragoon_leaf(runs_the_guest);

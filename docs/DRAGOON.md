@@ -93,6 +93,9 @@ Environment variables, all optional:
 - **Crash reports.** The first line of the guest's backtrace is the start of the code that was compiled together: usually the
   function that crashed, sometimes the one that calls it. The second can be an old return address, because `x30` may still be in a
   register of the host. The others come from the guest's stack and are right.
+- **Comparisons across calls.** The game's own functions neither get the result of a comparison from their callers nor return
+  one, so Dragoon leaves it out there. A plugin that was compiled to be small does both (about 1,900 of HDR's functions
+  return one), so plugin code keeps it: every module but `main`, `sdk`, `subsdk0` and `lua2cpp_*`.
 - **Hooks.** Dragoon has hooks at any instruction. Where a plugin writes into code, the regions with that code are dropped.
 - **Threads.** Each of the guest's is one of the host's. Its atomic instructions become the host's, and the order that ARM
   promises for memory accesses is kept.
@@ -263,7 +266,8 @@ To compare with the recompiled build, `tests/dragoon/made_up_game.py --recompile
 ## What was not verified
 
 - How the real game sounds, and hours of play by hand. Of its modes only Smash was played, not the adventure or Classic Mode.
-- Real plugins and mods. The made-up game calls Skyline's functions, but no plugin of the community was loaded.
+- Most plugins and mods. HewDraw Remix 0.50.12 with ARCropolis 4.1.1, Smashline 2.0.0 and the NRO hook was tried on Linux
+  only: one fight of 40 seconds against the computer and a few of 12 seconds or less. HDR online was not tried.
 - Online play against people, and through the official lobbies. What was tried is under [Rollback](#rollback).
 - The installer's steps before the build, which need the game. The build step itself was run with the made-up game.
 - Windows itself: see [Windows](#windows).

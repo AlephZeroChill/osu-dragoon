@@ -87,6 +87,11 @@ static void marks_start(void) {
 #define PARTS 256
 #define PART (DRAGOON_CODE_SIZE / PARTS)
 static u64 code_end[PARTS];
+/* Whether a plugin's code is there. Functions of the game's own follow the calling convention: they neither get the flags of
+ * a comparison nor return any, and Dragoon leaves them out there. Plugins come from other compilers, and one that was made
+ * small may have a comparison in a function that several places share, and the branch behind the call (HDR's has about
+ * 1,900 such functions: without this it could not read its own files, and stopped). */
+static bool plugin[PARTS];
 
 /* A bit for each instruction (set_bit_at), in memory only where there is code: */
 static u8 *held;      /* there is something that makes the engine look whether the run ends there */
@@ -105,12 +110,17 @@ static bool fetch(void *, u64 pc, u32 *word) {
     return true;
 }
 
-void dragoon_code(u64 start, u64 size) {
+/* (any thread. What it says of a part is there before its code is: code_end) */
+static bool passes_flags(void *, u64 pc) { return in_window(pc) && plugin[(pc - DRAGOON_CODE) / PART]; }
+
+void dragoon_code(u64 start, u64 size, int of_plugin) {
     if (!in_window(start) || !in_window(start + size) || start % PART) rt_fatal("code at %#llx, where Dragoon has none", (unsigned long long)start);
     table_part(held + BITS(start - DRAGOON_CODE), BITS(size) + 1);
     table_part(inlined + BITS(start - DRAGOON_CODE), BITS(size) + 1);
-    for (u64 at = start; at < start + size; at += PART)
+    for (u64 at = start; at < start + size; at += PART) {
+        plugin[(at - DRAGOON_CODE) / PART] = of_plugin;
         __atomic_store_n(&code_end[(at - DRAGOON_CODE) / PART], start + size, __ATOMIC_RELEASE);
+    }
 }
 
 /* ---- compiling ahead --------------------------------------------------------------------- */
@@ -643,7 +653,7 @@ void dragoon_start(const char *dir) {
     options.threads = ahead;
     options.begin = begin;
     marks_start();
-    engine = dragoon_arm64_new(&options, &registers, marks, DRAGOON_CODE);
+    engine = dragoon_arm64_new(&options, &registers, marks, DRAGOON_CODE, passes_flags);
     if (!engine) rt_fatal("Dragoon did not start");
     read_known(dir);
     atexit(dragoon_end);

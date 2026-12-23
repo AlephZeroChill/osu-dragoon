@@ -1965,7 +1965,8 @@ static void map_module(u32 m, const char *dir) {
 #endif
     }
 #ifdef SSBU_DRAGOON
-    dragoon_code(mod->base, mod->text_size);
+    const int games = !strcmp(mod->name, "main") || !strcmp(mod->name, "subsdk0") || !strcmp(mod->name, "sdk") || !strncmp(mod->name, "lua2cpp_", 8);
+    dragoon_code(mod->base, mod->text_size, !games);
     dragoon_patches(mod);
     for (u32 i = 0; i < mod->func_count; i++) dragoon_watch(mod->funcs[i].addr, mod->funcs[i].fn);
 #endif
