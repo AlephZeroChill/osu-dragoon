@@ -1019,7 +1019,8 @@ static int uffd = -1, pagemap = -1;
 #define RT_WW_AREAS 512  /* (the guest image, each NRO module, heap, stack, TLS: more than the 64 this
                           * used to hold; a run logged 46 ranges over 64 - 110 in all - which were then
                           * never watched, and the rollback's saves missed every write to them) */
-static struct WatchArea { u64 base, size; u8 *committed, *dirty; } areas[RT_WW_AREAS];   /* bitmaps: one bit a page */
+/* Bitmaps: one bit a page. `watched`: one a block of 2 MB, or NULL if the whole area is watched from the start. */
+static struct WatchArea { u64 base, size; u8 *committed, *dirty, *watched; } areas[RT_WW_AREAS];
 static int nareas;
 
 static int bit(const u8 *map, u64 i) { return map[i >> 3] >> (i & 7) & 1; }
@@ -1104,6 +1105,39 @@ const char *rt_ww_mode(void) {
     return ww_mode == WW_SCAN ? "kernel (userfaultfd + PAGEMAP_SCAN)" : "page protection (fallback)";
 }
 
+/* The game keeps everything in the watched area, but the renderer only asks about its textures and buffers. Watching takes
+ * pages of 4 KB, and with those the processor spends a tenth of the game's time looking up where they are. So each block of
+ * 2 MB has one large page until somebody asks for news of it. What was written there until then is news. (Not for rollback,
+ * which asks about all of it.) */
+#define BLOCK (2ull << 20)
+extern int rb_on __attribute__((weak));   /* (hle_rb_core.c, decided before main; not in every program with this file) */
+#define ALL_WATCHED (&rb_on && rb_on)
+static pthread_mutex_t ww_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int ww_watch(u64 lo, u64 hi) {
+    struct uffdio_register reg = {{lo, hi - lo}, UFFDIO_REGISTER_MODE_WP, 0};
+    madvise((void *)(uintptr_t)lo, hi - lo, MADV_NOHUGEPAGE);   /* (page-sized reports, not 2 MB ones) */
+    return ioctl(uffd, UFFDIO_REGISTER, &reg) == 0;
+}
+
+/* Before anybody is told anything about [lo, hi): of a block that is not watched the kernel says that nothing was written. */
+static void ww_begin(struct WatchArea *a, u64 lo, u64 hi) {
+    if (!a->watched) return;
+    u64 first = (lo - a->base) / BLOCK, end = (hi - a->base + BLOCK - 1) / BLOCK;
+    while (first < end && bit(a->watched, first)) first++;
+    if (first == end) return;
+    pthread_mutex_lock(&ww_lock);
+    for (u64 i = first, j; i < end; i = j) {
+        for (j = i; j < end && bit(a->watched, j) == bit(a->watched, i); j++) {}
+        if (bit(a->watched, i)) continue;
+        u64 to = a->base + j * BLOCK;
+        if (!ww_watch(a->base + i * BLOCK, to < a->base + a->size ? to : a->base + a->size))
+            fprintf(stderr, "[mem] %llu MB could not be watched (errno %d)\n", (unsigned long long)(j - i) * 2, errno);
+        for (u64 k = i; k < j; k++) set_bit(a->watched, k);
+    }
+    pthread_mutex_unlock(&ww_lock);
+}
+
 static void ww_register(u64 base, u64 size) {
     ww_init();
     if (nareas == RT_WW_AREAS) { fprintf(stderr, "[mem] too many write-watched areas\n"); return; }
@@ -1113,13 +1147,14 @@ static void ww_register(u64 base, u64 size) {
     a->dirty = calloc(1, pages / 8 + 1);
     a->base = base;
     a->size = size;
-    madvise((void *)(uintptr_t)base, size, MADV_NOHUGEPAGE);   /* (page-sized reports, not 2 MB ones) */
-    if (ww_mode == WW_SCAN) {
-        struct uffdio_register reg = {{base, size}, UFFDIO_REGISTER_MODE_WP, 0};
-        if (ioctl(uffd, UFFDIO_REGISTER, &reg)) {
-            fprintf(stderr, "[mem] userfaultfd registration failed (errno %d): using page protection\n", errno);
-            ww_mode = WW_PROTECT;
-        }
+    a->watched = NULL;
+    const char *large = getenv("SSBU_LARGE_PAGES");   /* 0: the whole area is watched, in small pages */
+    if (ww_mode == WW_SCAN && !ALL_WATCHED && !(base % BLOCK) && !(large && !strcmp(large, "0"))) a->watched = calloc(1, size / BLOCK / 8 + 1);
+    if (a->watched) madvise((void *)(uintptr_t)base, size, MADV_HUGEPAGE);
+    else if (ww_mode != WW_SCAN) madvise((void *)(uintptr_t)base, size, MADV_NOHUGEPAGE);
+    else if (!ww_watch(base, base + size)) {
+        fprintf(stderr, "[mem] userfaultfd registration failed (errno %d): using page protection\n", errno);
+        ww_mode = WW_PROTECT;
     }
     nareas++;
 }
@@ -1134,7 +1169,12 @@ static void ww_commit(u64 lo, u64 hi) {
         if (bit(a->committed, i)) { i++; continue; }
         u64 j = i;
         while (j < last && !bit(a->committed, j)) { set_bit(a->committed, j); clear_bit(a->dirty, j); j++; }
-        if (ww_mode == WW_SCAN) uffd_protect(a->base + i * PAGE, a->base + j * PAGE, 1);
+        if (ww_mode == WW_SCAN && !a->watched) uffd_protect(a->base + i * PAGE, a->base + j * PAGE, 1);
+        for (u64 k = i, n; ww_mode == WW_SCAN && a->watched && k < j; k = n) {   /* (only blocks that are watched already) */
+            n = (k / (BLOCK / PAGE) + 1) * (BLOCK / PAGE);
+            if (n > j) n = j;
+            if (bit(a->watched, k / (BLOCK / PAGE))) uffd_protect(a->base + k * PAGE, a->base + n * PAGE, 1);
+        }
         i = j;
     }
     if (ww_mode == WW_PROTECT)   /* (pages committed before keep their state: writable if written) */
@@ -1177,6 +1217,7 @@ UINT GetWriteWatch(DWORD flags, PVOID base, SIZE_T size, PVOID *addresses, ULONG
     if (ww_mode == WW_SCAN) {
         struct rt_page_region vec[1024];
         u64 at = lo;
+        ww_begin(a, lo, hi);
         while (at < hi && n < cap) {
             u64 end;
             long got = scan(at, hi, flags & WRITE_WATCH_FLAG_RESET, vec, 1024, cap - n, &end);
@@ -1204,7 +1245,10 @@ UINT ResetWriteWatch(LPVOID base, SIZE_T size) {
     u64 lo = (u64)(uintptr_t)base & ~(PAGE - 1), hi = ((u64)(uintptr_t)base + size + PAGE - 1) & ~(PAGE - 1);
     struct WatchArea *a = area_of(lo, hi);
     if (!a) return 1;
-    if (ww_mode == WW_SCAN) return uffd_protect(lo, hi, 1) ? 1 : 0;
+    if (ww_mode == WW_SCAN) {
+        ww_begin(a, lo, hi);
+        return uffd_protect(lo, hi, 1) ? 1 : 0;
+    }
     for (u64 i = (lo - a->base) / PAGE; i < (hi - a->base) / PAGE;) {   /* runs of written, committed pages */
         if (!bit(a->dirty, i) || !bit(a->committed, i)) { i++; continue; }
         u64 j = i;
