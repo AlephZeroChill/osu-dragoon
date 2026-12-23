@@ -142,6 +142,48 @@ class MadeUpGame(unittest.TestCase):
         self.assertIn("tools/dragoon.py", said)
 
 
+LIBRARY = os.path.join(OUT, "dragoon", "release", "libdragoon_capi.a")
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("clang++") and os.path.exists(LIBRARY), "needs Linux, clang and the program")
+class Runner(unittest.TestCase):
+    """tests/dragoon/runner.cpp: native functions that go on with the game's own code, and those that compiled code calls."""
+    @classmethod
+    def setUpClass(cls):
+        folder = tempfile.mkdtemp(prefix="opensmash-dragoon-")
+        cls.addClassCleanup(shutil.rmtree, folder, True)
+        cls.program = os.path.join(folder, "runner")
+        header = os.path.join(dragoon.folder(), "crates", "dragoon-capi", "include")
+        r = subprocess.run(["clang++", "-std=c++20", "-O1", "-w", "-D_GNU_SOURCE", "-DSSBU_DRAGOON", "-I", "runtime", "-I", "runtime/linux/include", "-I", "runtime/macos/include",
+                            "-I", header, "tests/dragoon/runner.cpp", LIBRARY, "-lpthread", "-lm", "-ldl", "-o", cls.program], cwd=ROOT, capture_output=True, text=True)
+        if r.returncode:
+            raise AssertionError("runner.cpp did not build:\n" + r.stderr[-3000:])
+
+    def test_native_functions(self):
+        r = subprocess.run([self.program], capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stdout), (0, "0 failed\n"), r.stderr)
+
+    def test_a_leaf_that_runs_the_guest_is_refused(self):
+        r = subprocess.run([self.program, "refused"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        self.assertIn("the native function at 0x7100000100 is a leaf (dragoon_leaf), but it runs the guest's code at 0x7100000100", r.stdout)
+
+
+class RollbackWrappers(unittest.TestCase):
+    """Without rollback most of runtime/hle_rb_wraps.c does nothing, so runtime/linux/dragoon_modules.c leaves those out."""
+    def setUp(self):
+        with open(os.path.join(ROOT, "runtime", "hle_rb_wraps.c"), encoding="utf-8") as f:
+            self.wraps = f.read()
+
+    def test_the_list(self):
+        with open(os.path.join(ROOT, "runtime", "linux", "dragoon_modules.c"), encoding="utf-8") as f:
+            text = f.read()
+        left_out = re.findall(r"0x(\w+)", re.search(r"static int only_for_rollback.*?\};", text, re.S).group())
+        there = re.findall(r"^HLE_WRAP\((\w+)\)", self.wraps, re.M)
+        # (a new one: does it do anything without rollback? If not, it belongs into only_for_rollback. The collector's step does)
+        self.assertEqual(sorted(left_out + ["71038fec40"]), sorted(there))
+
+
 @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("clang"), "needs Linux and clang")
 class WindowClosed(unittest.TestCase):
     """Closing the window ends the program with ExitProcess, which runs no exit handlers. The made-up game has no window, so

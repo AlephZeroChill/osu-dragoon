@@ -34,6 +34,13 @@ void dragoon_watch(u64 addr, GuestFn *fn);
 GuestFn *dragoon_enter(u64 addr);
 /* The same, but the guest's own code runs there even if the dispatch table has something else. */
 GuestFn *dragoon_original(u64 addr);
+/* orig(c) as the last thing that a native function does: the run that called it goes on with the game's own code. */
+void dragoon_last(Cpu *c, GuestFn *orig);
+/* Before dragoon_watch: this native function runs no guest code but with dragoon_last, does not wait and always comes back.
+ * Compiled code then calls it directly. */
+void dragoon_leaf(GuestFn *fn);
+/* nn::os::GetSystemTick, as its wrapper in hle_fight_test.c has it. */
+void dragoon_tick(Cpu *c);
 /* A function that calls wrap(c, orig). */
 GuestFn *dragoon_wrapper(void (*wrap)(Cpu *c, GuestFn *orig), GuestFn *orig);
 

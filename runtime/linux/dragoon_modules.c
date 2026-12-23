@@ -25,6 +25,22 @@ typedef struct Replaced { u32 offset, native, original, pad; } Replaced;
 
 extern const u64 rt_dragoon_runtime;   /* (tools/dragoon.py, compiled in) */
 
+extern int rb_on;   /* (hle_rb_core.c, decided before main) */
+void hle_wrap__ZN2nn2os13GetSystemTickEv(Cpu *c, GuestFn *orig);
+void hle_wrap_nnosGetSystemTick(Cpu *c, GuestFn *orig);
+
+/* The wrappers for rollback netplay (hle_rb_wraps.c), which only call the original while that is off. The game calls some of
+ * them hundreds of times a frame. */
+static int only_for_rollback(u64 addr) {
+    static const u64 ALL[] = {
+        0x7103549720, 0x710361d5f0, 0x7103618c80, 0x7103864cb0, 0x7103619630, 0x7103619130, 0x7103632e00, 0x710361ed90,
+        0x71035c1980, 0x7103576550, 0x7103576210, 0x7103576970, 0x71035941f0, 0x7103785da0, 0x71036f31b0, 0x71036f32f0,
+        0x71036e73b0, 0x71036f79c0, 0x71036194a0, 0x710356dd50, 0x71022df110, 0x71022dec30, 0x71022dc3d0, 0x7101357e20,
+        0x7101358ef0, 0x710375f020, 0x7103725030, 0x7102275320, 0x71022756c0};
+    for (u32 i = 0; i < sizeof ALL / sizeof *ALL; i++) if (ALL[i] == addr) return 1;
+    return 0;
+}
+
 static RtGameFn *native(const char *name, const RtGameFunc **row) {
     *row = NULL;
     if (!strcmp(name, "rt_guest_setjmp")) return (RtGameFn *)rt_guest_setjmp;
@@ -82,7 +98,14 @@ const RtModule *dragoon_module(const char *path, char *why, size_t n) {
         const RtGameFunc *row;
         RtGameFn *fn = native(strings + replaced[i].native, &row);
         if (!fn) { snprintf(why, n, "this program has no %s: run tools/dragoon.py again", strings + replaced[i].native); return NULL; }
-        if (replaced[i].original == BY_ADDRESS) *row->orig = dragoon_original(addr);
+        if (replaced[i].original == BY_ADDRESS) {
+            *row->orig = dragoon_original(addr);
+            if (!rb_on && only_for_rollback(addr)) continue;
+        }
+        if (fn == (RtGameFn *)hle_wrap__ZN2nn2os13GetSystemTickEv || fn == (RtGameFn *)hle_wrap_nnosGetSystemTick) {
+            funcs[count++] = (RtFunc){addr, dragoon_tick};
+            continue;
+        }
         if (replaced[i].original != BY_NAME) { funcs[count++] = (RtFunc){addr, (GuestFn *)fn}; continue; }
         int again = count && funcs[count - 1].addr == addr;
         GuestFn *orig = again ? funcs[--count].fn : dragoon_original(addr);

@@ -62,7 +62,9 @@ typedef struct Cpu {
     u64 pc, next, cycles, deadline;
     u64 exclusive, value[2];   /* the last exclusive load's address, and what was there */
     u64 *table;
+    u64 calls;     /* the engine's own */
     u64 back, bottom;   /* the innermost run's return address, and the stack pointer it returns with */
+    u64 called;    /* the function in whose place a native one runs now, if nothing is between them (dragoon_last) */
     u32 depth;     /* how many runs there are, one inside a native function of another */
 #endif
 } Cpu;

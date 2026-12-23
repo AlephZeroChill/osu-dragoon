@@ -18,12 +18,15 @@
 #include <unistd.h>
 
 #include "dragoon_run.h"
+#include "fight_test.h"
 
 extern "C" {
 _Noreturn void rt_fatal(const char *fmt, ...);
 void rt_unwind_jumpto(Cpu *c);
 void rt_inline_hook(Cpu *c, u64 at);
 int rt_code_patches_on(void);
+int test_fixed_clock(u64 lr);   /* (hle_fight_test.c) */
+void dragoon_wrapped_last(Cpu *c, u64 addr, GuestFn *orig);   /* (host.h) */
 GuestFn hle_longjmp, hle__longjmp;
 GuestFn hle_memcpy, hle_memmove, hle_memset, hle_memcmp, hle_memchr, hle_strlen, hle_strcmp, hle_strncmp, hle_strchr, hle_strcpy;
 }
@@ -140,6 +143,11 @@ static GuestFn *stub(void (*target)(Cpu *, u64), u64 argument) {
 /* ---- running ---------------------------------------------------------------------------- */
 static thread_local Cpu *current;   /* whose guest code this thread runs, or ran last */
 
+#define GOES_ON 1   /* (in Cpu.called: with the original. No function is there) */
+
+/* Whether the native function that has just come back ended with dragoon_last. */
+static bool went_on(Cpu *c) { return __builtin_expect(c->called == GOES_ON, 0) ? (c->called = 0, true) : (c->called = 0, false); }
+
 /* Where a run may end, compiled code calls this. It costs a few nanoseconds when it goes on. `patch`: other instructions
  * for the one that is there, or NULL. */
 static u64 maybe_back(void *patch, void *state, u64 pc) {
@@ -189,10 +197,8 @@ void dragoon_inline(u64 addr) {
     if (!is_code(addr)) return;
     pthread_mutex_lock(&hooks);
     set_bit_at(inlined, addr);
-    if (!rt_native_at(addr)) {
-        dragoon_hook_stop(engine, addr, 1);
-        set_bit_at(held, addr);
-    }
+    dragoon_hook_stop(engine, addr, 1);   /* (also instead of a leaf: only go_on calls rt_inline_hook) */
+    if (!rt_native_at(addr)) set_bit_at(held, addr);
     pthread_mutex_unlock(&hooks);
 }
 
@@ -214,22 +220,37 @@ void dragoon_patches(const RtModule *mod) {
 }
 
 /* Native functions that only look at memory and registers. Compiled code calls them without coming back here. */
+#define LEAVES 32
+static GuestFn *leaves[LEAVES] = {hle_memcpy, hle_memmove, hle_memset, hle_memcmp, hle_memchr, hle_strlen, hle_strcmp,
+                                  hle_strncmp, hle_strchr, hle_strcpy, dragoon_tick};
+
 static bool is_leaf(GuestFn *fn) {
-    static GuestFn *const LEAVES[] = {hle_memcpy, hle_memmove, hle_memset, hle_memcmp, hle_memchr,
-                                      hle_strlen, hle_strcmp, hle_strncmp, hle_strchr, hle_strcpy};
-    for (GuestFn *leaf : LEAVES) if (fn == leaf) return true;
+    for (GuestFn *leaf : leaves) if (fn == leaf) return true;
     return false;
 }
 
-static u64 call_leaf(void *fn, void *state, u64) {
+void dragoon_leaf(GuestFn *fn) {
+    if (is_leaf(fn)) return;
+    for (GuestFn *&leaf : leaves) if (!leaf) { leaf = fn; return; }
+    rt_fatal("too many native functions that compiled code calls");
+}
+
+void dragoon_tick(Cpu *c) { c->x[0] = test_fixed_clock(c->x[30]) ? FIXED_TICK : rt_ticks(); }
+
+static thread_local bool in_leaf;   /* (it must not run the guest: Dragoon's registers and stack are in use) */
+
+static u64 call_leaf(void *fn, void *state, u64 pc) {
     Cpu *c = (Cpu *)state;
     u64 back = c->x[30];
+    c->called = pc;
+    in_leaf = true;
     ((GuestFn *)fn)(c);
-    return back;
+    in_leaf = false;
+    return went_on(c) ? DRAGOON_ORIGINAL : back;
 }
 
 void dragoon_watch(u64 addr, GuestFn *fn) {
-    if (is_leaf(fn)) dragoon_hook_call(engine, addr, call_leaf, (void *)fn);
+    if (is_leaf(fn) && !(is_code(addr) && bit_at(inlined, addr))) dragoon_hook_call(engine, addr, call_leaf, (void *)fn);
     else dragoon_hook_stop(engine, addr, 1);
 }
 
@@ -292,8 +313,14 @@ static void go_on(Cpu *c, const u64 back, const u64 bottom, bool original) {
         if (fn == hle_longjmp || fn == hle__longjmp)
             if (u64 to = rt_guest_longjmp(c, bottom)) { c->pc = to; continue; }
         const u64 next = c->x[30];
+        c->called = pc;
         fn(c);
         current = c;   /* (another fiber may have run on this thread, or this one is on another thread now) */
+        if (went_on(c)) {
+            c->pc = pc;
+            original = true;
+            continue;
+        }
         c->pc = next;
         if (next == back && c->sp == bottom) return;
     }
@@ -309,6 +336,7 @@ static void prepare(Cpu *c) {
 static u32 deepest;   /* the most runs one inside another (dragoon_status: about right is enough) */
 
 static void run(Cpu *c, u64 at, bool original) {
+    if (__builtin_expect(in_leaf, 0)) rt_fatal("the native function at %#llx is a leaf (dragoon_leaf), but it runs the guest's code at %#llx", (unsigned long long)c->called, (unsigned long long)at);
     /* (a new fiber starts with its own entry as the return address: it is never left that way) */
     const u64 back = c->x[30] == at ? UINT64_MAX : c->x[30], bottom = c->sp, outer_back = c->back, outer_bottom = c->bottom;
     const u32 depth = c->depth + 1;
@@ -321,6 +349,7 @@ static void run(Cpu *c, u64 at, bool original) {
         c->back = back;
         c->bottom = bottom;
         c->depth = depth;
+        c->called = 0;
         try {
             go_on(c, back, bottom, original);
             break;
@@ -351,6 +380,26 @@ GuestFn *dragoon_enter(u64 addr) {
 }
 
 GuestFn *dragoon_original(u64 addr) { return stub(enter_original, addr); }
+
+void dragoon_last(Cpu *c, GuestFn *orig) {
+    const u8 *p = (const u8 *)orig;
+    if (p - stubs_run >= 0 && p - stubs_run < (ptrdiff_t)STUBS * STUB && c->called) {
+        u64 at;
+        void (*target)(Cpu *, u64);
+        memcpy(&at, p + 2, 8);
+        memcpy(&target, p + 12, 8);
+        if (target == enter_original && at == c->called) {
+            c->called = GOES_ON;
+            return;
+        }
+    }
+    orig(c);
+}
+
+void dragoon_wrapped_last(Cpu *c, u64 addr, GuestFn *orig) {
+    if (c->called == addr) c->called = GOES_ON;
+    else orig(c);
+}
 
 GuestFn *dragoon_wrapper(void (*wrap)(Cpu *, GuestFn *), GuestFn *orig) {
     return stub((void (*)(Cpu *, u64))(void *)wrap, (u64)(uintptr_t)orig);
@@ -449,7 +498,7 @@ void dragoon_start(const char *dir) {
     u64 size = mb && atoi(mb) > 0 ? (u64)atoi(mb) : 1536;
     if (size < 4 * (ahead + 1)) size = 4 * (ahead + 1);   /* (4 MB for each thread that compiles) */
     dragoon_options options = {};
-    options.layout = {AT(cycles), AT(deadline), AT(pc), AT(next), AT(stop), AT(table), 0};
+    options.layout = {AT(cycles), AT(deadline), AT(pc), AT(next), AT(stop), AT(table), 0, AT(calls)};
     options.fetch = fetch;
     options.memory = (size < 2047 ? size : 2047) << 20;
     options.threads = ahead;

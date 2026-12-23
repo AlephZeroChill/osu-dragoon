@@ -63,8 +63,12 @@ Environment variables, all optional:
   right after the sdk and not at the addresses in `bases.txt` ([`tools/dragoon.py`](../tools/dragoon.py)).
 - **Running** ([`runtime/linux/dragoon.cpp`](../runtime/linux/dragoon.cpp)). `Cpu` holds the guest's registers, as before.
   Dragoon runs guest code until it comes to a native function, then the runtime calls that. A native function that calls the
-  guest starts a run inside its own. Small native functions that only look at memory, such as `memcpy` and `strlen`, are
-  called straight from compiled code.
+  guest starts a run inside its own.
+- **Without leaving compiled code.** Small native functions that only look at memory, such as `memcpy` and `strlen`, are called
+  straight from it (`dragoon_leaf`). So are some that look at a call and then have the game's own function run
+  (`ORIGINAL_LAST` and `WRAPPED_LAST` in [`host.h`](../runtime/host.h)). Such a function must not run guest code itself: the
+  program ends with a message if it does. The wrappers for rollback are left out while rollback is off.
+- **Calls and returns** of the guest are the processor's own, so it predicts where a function returns to.
 - **Exceptions and longjmp.** The guest's frames are only on the guest's stack, so its own unwinder does the work. If the
   frame it goes to is in an outer run, a C++ exception on the host takes the native functions in between off the stack.
 - **Hooks.** Dragoon has hooks at any instruction. Where a plugin writes into code, the regions with that code are dropped.

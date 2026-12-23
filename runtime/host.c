@@ -983,7 +983,7 @@ static void pane_calc(Cpu *c) {
         }
         if (rt_now_ns() < hud_again_until) c->x[3] |= 1;
     }
-    pane_calc_orig(c);
+    ORIGINAL_LAST(c, pane_calc_orig);
 }
 static void pane_place(Cpu *c) {
     u64 pane = c->x[0], parent = *P(u64, pane + 0x18);
@@ -1118,6 +1118,7 @@ static void pane_place(Cpu *c) {
             printf("[panes] %-22.22s < %-18.18s vt %#llx vis %d a %u origin %u pos %g %g size %g %g scale %g\n", name, P(char, parent + 0xb0), (unsigned long long)*P(u64, pane),
                    *P(u8, pane + 0x58) & 1, *P(u8, pane + 0x59), *P(u8, pane + 0x5b) & 3, *P(float, pane + 0x30), *P(float, pane + 0x34), *P(float, pane + 0x50), *P(float, pane + 0x54), *P(float, pane + 0x48));
     }
+    if (!x && !sx) { ORIGINAL_LAST(c, pane_place_orig); return; }
     pane_place_orig(c);
     if (x) *x = x0;
     if (sx) *sx = sx0;
@@ -1125,6 +1126,9 @@ static void pane_place(Cpu *c) {
 static void hook_hud_anchors(void) {
     u64 orig = rt_hook_function(0x71000589a0ull, rt_native(pane_place, "ultrawide HUD anchors"));
     if (orig) pane_place_orig = rt_lookup(orig);
+#ifdef SSBU_DRAGOON
+    dragoon_leaf(pane_calc);
+#endif
     u64 calc = rt_hook_function(0x7100058700ull, rt_native(pane_calc, "ultrawide HUD placed again"));
     if (calc) pane_calc_orig = rt_lookup(calc);
     if (!calc) orig = 0;

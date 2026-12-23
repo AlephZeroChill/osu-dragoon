@@ -34,6 +34,16 @@
 /* `HLE_WRAP_EXPORT(name) { ... }` wraps the function exported under that (mangled) name in every
  * module that defines it, wherever the module lies (a fighter module's); `orig(c)` runs it. */
 #define HLE_WRAP_EXPORT(sym) void hle_wrap_##sym(Cpu *c, GuestFn *orig)
+/* The original as the last thing that a wrapper does. For those that the game calls hundreds of times a frame. */
+#ifdef SSBU_DRAGOON
+void dragoon_last(Cpu *c, GuestFn *orig);
+#define ORIGINAL_LAST(c, orig) dragoon_last(c, orig)
+void dragoon_wrapped_last(Cpu *c, u64 addr, GuestFn *orig);
+#define WRAPPED_LAST(c, addr) dragoon_wrapped_last(c, 0x##addr##ull, f_##addr##_orig)   /* (in HLE_WRAP(addr)) */
+#else
+#define ORIGINAL_LAST(c, orig) (orig)(c)
+#define WRAPPED_LAST(c, addr) f_##addr##_orig(c)
+#endif
 /* Guest memory is mapped RT_MEMBASE above the guest's addresses (recomp.h: 0 but on macOS), so
  * a guest address handed to the host - as a pointer, to the C library, to the OS - goes through
  * these, as recomp.h's ld and st helpers do. */
