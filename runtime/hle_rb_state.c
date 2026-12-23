@@ -2814,9 +2814,11 @@ __declspec(noinline) int rb_save(Cpu *c, u64 frame) {
     static u32 save_fails;
     double quick = rb_park_quick_ms;
     if (save_fails && quick <= 0) rb_park_quick_ms = SAVE_AGAIN_MS;
-    int held = hold(c->thread, &n);
+    const int keep = keep_hold;   /* (for this save, also if it is refused: a later one with no load behind it would stop the game for good) */
+    keep_hold = 0;
+    int ok = hold(c->thread, &n);
     rb_park_quick_ms = quick;
-    if (!held) {
+    if (!ok) {
         if (quick <= 0 && ++save_fails % 60 == 0) fprintf(stderr, "[rb] hold: %u saves in a row the threads didn't stop for\n", save_fails);
         refused++;
         return 0;
@@ -2924,7 +2926,7 @@ __declspec(noinline) int rb_save(Cpu *c, u64 frame) {
     s->have = 1; s->seq = ++saves; s->tag = rb_save_tag;
     ring_head = (int)(s - ring); ring_count++;
     rb_keep_fibers = 1;
-    if (keep_hold) { keep_hold = 0; held = 1; held_n = n; memory_untouched = 1; }   /* (a load follows at once: rb_load_age) */
+    if (keep) { held = 1; held_n = n; memory_untouched = 1; }   /* (a load follows at once: rb_load_age) */
     else release();
     double total = now_ms() - t0;
     rb_save_ms[0] = t1 - t0; rb_save_ms[1] = mstat.ms; rb_save_ms[2] = total;   /* (hle_rb_core.c's profile of re-run frames) */
