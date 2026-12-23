@@ -21,7 +21,7 @@ public sealed partial class MainWindow
         return all;
     }
 
-    async Task HostJoin()
+    async Task HostJoin(bool hdr = false)
     {
         var p = RequireProject();
         if (!p.IsBuilt || Surface.GameRunning || Surface.IsInstalling || Surface.ModsRunning || Surface.OperationRunning || Surface.HasPrompt) return;
@@ -51,10 +51,11 @@ public sealed partial class MainWindow
         {
             while ((_checkingChanges || Surface.HasPrompt) && !_closed) await Task.Delay(100);   // (Play would return unseen during the start-up check of the mods folder, or under its prompts)
             if (_closed) return;
+            Surface.PrivateHdr = hdr;
             Surface.PrivatePlay = OpenSmash.Core.PrivatePlay.Environment(host, code);   // (set only now, so a plain Play queued during the wait does not start a room game)
             await Play();
         }
-        finally { Surface.PrivatePlay = null; Surface.InvalidateVisual(); }
+        finally { Surface.PrivatePlay = null; Surface.PrivateHdr = false; Surface.InvalidateVisual(); }
     }
 
     static TextBlock Words(string text) => new() { Text = UiLocale.Text(text), TextWrapping = TextWrapping.Wrap };

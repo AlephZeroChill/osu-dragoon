@@ -1,5 +1,5 @@
 // The PLAY page, as main's LauncherForm.PlayMenu.cs: PLAY (the header's and the home page's) opens it, and its cards start
-// the game without or with mods, hand over to SSBU Arena (Windows only), or host / join a private room.
+// the game without mods, with them or with HDR (HdrArtwork.cs), hand over to SSBU Arena (Windows only), or host / join a private room.
 using System.Drawing;
 using Avalonia.Input;
 using OpenSmash.Core;
@@ -10,16 +10,16 @@ public sealed partial class ClassicSurface
 {
     internal bool ArenaSupported = OperatingSystem.IsWindows();   // (SSBU Arena has no Linux or macOS build)
 
-    string[] PlayChoices => CompetitiveOn
-        ? ["play:vanilla", "play:mods", "play:arena", "play:hostjoin"]
-        : ["play:vanilla", "play:mods", "play:hostjoin"];
+    string[] PlayTop => HdrSupported ? ["play:vanilla", "play:mods", "play:hdr"] : ["play:vanilla", "play:mods"];
+    string[] PlayBottom => CompetitiveOn ? ["play:arena", "play:hostjoin"] : ["play:hostjoin"];
+    string[] PlayChoices => [.. PlayTop, .. PlayBottom];
 
     void OpenPlayPage()
     {
         if (!_built || Busy) return;
         if (ArenaSupported) Community.ArenaExe = ArenaEdition.Find();
         Navigate("play");
-        _sel = Math.Max(0, Array.IndexOf(PlayChoices, "play:" + _launchMode));   // (the last of the two started)
+        _sel = Math.Max(0, Array.IndexOf(PlayChoices, "play:" + _launchMode));   // (the last one started)
     }
 
     bool ActivatePlayHit(string id)
@@ -30,10 +30,20 @@ public sealed partial class ClassicSurface
             case "play:mods":
                 if (!Busy) { SetLaunchMode(id == "play:vanilla" ? "vanilla" : "mods"); ActionRequested?.Invoke("play"); }
                 return true;
+            case "play:hdr": ActivateHdrCard(); return true;
+            case "hdr:skip": if (!Busy) { SetLaunchMode("hdr"); ActionRequested?.Invoke("play"); } return true;
             case "play:arena": if (ArenaSupported) ActionRequested?.Invoke("community:arena"); return true;
             case "play:hostjoin": if (!Busy) ActionRequested?.Invoke("hostjoin"); return true;
             default: return false;
         }
+    }
+
+    /// <summary>build/launch_mode.txt: the last card played. None yet: HDR if it is installed.</summary>
+    static string SavedLaunchMode(Project project)
+    {
+        string file = project.PathIn("build", "launch_mode.txt"), saved = File.Exists(file) ? File.ReadAllText(file).Trim() : "";
+        bool hdr = saved is "hdr" or "" && project.Platform != DesktopPlatform.MacOS && HdrInstall.Read(project).Installed;
+        return hdr ? "hdr" : saved == "vanilla" ? "vanilla" : "mods";
     }
 
     // Remembered in build/launch_mode.txt.
@@ -53,14 +63,14 @@ public sealed partial class ClassicSurface
     bool HandlePlayKey(Key key)
     {
         var choices = PlayChoices;
-        int n = choices.Length;
+        int n = choices.Length, top = PlayTop.Length, bottom = n - top;
         switch (key)
         {
             case Key.Left: _sel = (_sel + n - 1) % n; break;
             case Key.Right: _sel = (_sel + 1) % n; break;
-            case Key.Up: if (_sel >= 2) _sel -= 2; break;
-            case Key.Down: _sel = Math.Min(n - 1, _sel + 2); break;
-            case Key.Enter: Activate(_hover.StartsWith("play:") ? _hover : choices[Math.Min(_sel, n - 1)]); return true;
+            case Key.Up: if (_sel >= top) _sel = (_sel - top) * top / bottom; break;
+            case Key.Down: if (_sel < top) _sel = top + _sel * bottom / top; break;
+            case Key.Enter: Activate(OnPlayCard ? _hover : choices[Math.Min(_sel, n - 1)]); return true;
             case Key.Back: Navigate("home"); return true;
             default: return false;
         }
@@ -68,15 +78,22 @@ public sealed partial class ClassicSurface
         return true;
     }
 
+    bool OnPlayCard => _hover.StartsWith("play:") || _hover.StartsWith("hdr:");
+
     void PaintPlayPage(Graphics g, int W, int H)
     {
         float s = _s, x = Gutter * s, y = ContentTop * s;
-        float gap = 18 * s, cw = (W - 2 * x - gap) / 2, ch = 160 * s;
+        float gap = 18 * s, ch = 186 * s;
         PaintSectionHead(g, "01 / PLAY", "PLAY");
         var choices = PlayChoices;
+        int top = PlayTop.Length;
         for (int i = 0; i < choices.Length; i++)
         {
             string id = choices[i];
+            int columns = i < top ? top : 2, column = i < top ? i : i - top;
+            float cw = (W - 2 * x - (columns - 1) * gap) / columns, cx = x + column * (cw + gap), cy = y + 16 * s + (i < top ? 0 : ch + gap);
+            bool selected = _keys && i == _sel && !OnPlayCard;
+            if (id == "play:hdr") { PaintHdrCard(g, cx, cy, cw, ch, i, selected); continue; }
             var (badge, title, desc) = id switch
             {
                 "play:vanilla" => ("VANILLA", "PLAY VANILLA", "The game as it is: your mods stay off."),
@@ -88,8 +105,7 @@ public sealed partial class ClassicSurface
                 _ => ("FRIENDS", "HOST / JOIN", "A private room by code, with your mods."),
             };
             bool live = id == "play:arena" ? ArenaSupported : !Busy;
-            bool selected = _keys && i == _sel && !_hover.StartsWith("play:");
-            PaintCard(g, live ? id : "", x + (i % 2) * (cw + gap), y + 16 * s + (i / 2) * (ch + gap), cw, ch, i, selected,
+            PaintCard(g, live ? id : "", cx, cy, cw, ch, i, selected,
                 badge, id == "play:mods" ? ArtworkTheme.Accent : Color.Empty, ArtworkTheme.Text, title, desc);
         }
     }

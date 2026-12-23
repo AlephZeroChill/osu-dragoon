@@ -143,7 +143,7 @@ public sealed partial class MainWindow : Window
         try
         {
             if(_checkingChanges&&id=="play"){_playQueued=true;return;}
-            if((_checkingChanges||_playPreflight)&&id is not ("close" or "min"))return;
+            if((_checkingChanges||_playPreflight)&&id is not ("close" or "min" or "hdr:cancel"))return;
             switch(id)
             {
                 case "close":Close();break;
@@ -156,6 +156,7 @@ public sealed partial class MainWindow : Window
                 case "bootstrap:cancel":_bootstrapCancel?.Cancel();break;
                 case "play":await Play();break;
                 case "hostjoin":await HostJoin();break;
+                case var hdr when hdr.StartsWith("hdr:"):await HdrAction(hdr);break;   // (MainWindow.Hdr.cs)
                 case "settings:shaders":await CompileShaders("medium");break;
                 case "settings:game":Surface.Navigate("setup");break;   // the build re-reads the game folder's DLC; finished steps are skipped
                 case "shaders:cancel":_shaderCancel?.Cancel();break;
@@ -253,10 +254,12 @@ public sealed partial class MainWindow : Window
         if(Surface.RoomGameRunning){Surface.Navigate("rooms");return;}   // rooms: the room session owns the game
         var p=RequireProject();if(!p.IsBuilt||Surface.GameRunning||Surface.IsInstalling||Surface.ModsRunning||Surface.OperationRunning)return;
         if(_playPreflight||_checkingChanges||Surface.HasPrompt)return;
+        bool withHdr=Surface.LaunchMode=="hdr";
         _playPreflight=true;
         try
         {
-            if(!await PrepareExternalChanges(forPlay:true))return;
+            if(!await(withHdr?PrepareHdr():LeaveHdr()))return;   // (MainWindow.Hdr.cs)
+            if(!withHdr&&!await PrepareExternalChanges(forPlay:true))return;
             if(!Surface.ValidateSettingsForPlay())return;
         }
         finally{_playPreflight=false;}
@@ -266,7 +269,7 @@ public sealed partial class MainWindow : Window
         try
         {
             await Task.Delay(150); // Give the starting state its first frame before preparing mods.
-            if(Directory.Exists(p.PathIn("mods"))&&File.Exists(p.PathIn("mods","mods.json")))await ModCommand(Surface.LaunchMode=="vanilla"?"vanilla":"apply",refresh:false);
+            if(!withHdr&&Directory.Exists(p.PathIn("mods"))&&File.Exists(p.PathIn("mods","mods.json")))await ModCommand(Surface.LaunchMode=="vanilla"?"vanilla":"apply",refresh:false);
             Directory.CreateDirectory(p.PathIn("build"));
             await EnsureOnlineFiles();   // #394: OnlineFiles.cs
             string log=p.PathIn("build","opensmash-play.log");
