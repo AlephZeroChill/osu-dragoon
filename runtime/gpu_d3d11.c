@@ -97,6 +97,7 @@ typedef struct Surface {
 
 static Surface surfaces[2048];
 static u32 nsurfaces;
+static u64 surfaces_changed = 1;   /* how often one was made or given up (get_texture) */
 static void bury(void *object);   /* (released after the frame is presented) */
 static u64 tick;
 
@@ -171,6 +172,7 @@ static void release_views(Surface *s) {
     if (s->srv) ID3D11ShaderResourceView_Release(s->srv);
     if (s->srv_other) ID3D11ShaderResourceView_Release(s->srv_other);
     s->rtv = NULL; s->dsv = NULL; s->dsv_ro = NULL; s->srv = NULL; s->srv_other = NULL;
+    surfaces_changed++;
 }
 
 static void release_surface(Surface *s) {
@@ -367,6 +369,7 @@ static Surface *surface(u64 guest, u32 width, u32 height, u32 format, int depth)
     s->storage = storage;
     make_views(s, view);
     s->guest = guest; s->width = width; s->height = height; s->format = format;
+    surfaces_changed++;
     s->hw = hw; s->hh = hh;
     s->sx = (float)hw / (float)width; s->sy = (float)hh / (float)height;
     s->wide = wide;
@@ -951,6 +954,8 @@ static BOOL CALLBACK init(PINIT_ONCE o, PVOID p, PVOID *c) {
 /* Time spent in the renderer (the outermost enter to its leave), for the overlay - from
  * rt_clock_ns, as this is twice a draw (clock.h: the system timer can be slow). */
 static u32 enter_depth;
+extern _Thread_local int gpu_submitting;   /* (gpu.c: submissions are timed there, as a whole) */
+extern u64 gpu_stat_submit_ns;
 static u64 enter_t0;
 u64 gfx_stat_busy_ns, gfx_stat_upload_bytes, gfx_stat_gpu_waits, gfx_stat_composed, gfx_stat_upload_kind[4];
 static struct { u32 size, bank, extent; char shader[24]; } gfx_stat_biggest_cb;
@@ -964,7 +969,7 @@ static int enter(void) {
     if (!ready) return 0;
     EnterCriticalSection(&lock);
     last_enter_thread = GetCurrentThreadId();
-    if (!enter_depth++) enter_t0 = rt_clock_ns();
+    if (!enter_depth++ && !gpu_submitting) enter_t0 = rt_clock_ns();
     return 1;
 }
 
@@ -976,7 +981,7 @@ static void forget_unmapped(void);
 
 static void leave(void) {
     if (enter_depth == 1 && (unmapped_va.hi || unmapped_guest.hi)) forget_unmapped();
-    if (!--enter_depth) gfx_stat_busy_ns += rt_clock_ns() - enter_t0;
+    if (!--enter_depth && !gpu_submitting) gfx_stat_busy_ns += rt_clock_ns() - enter_t0;
     LeaveCriticalSection(&lock);
 }
 
@@ -3575,7 +3580,7 @@ static void evict_shaders(void) {
     }
 }
 
-typedef struct ShaderSlot { u64 g, key, print; u32 size; Shader *s; u64 tables_at; } ShaderSlot;
+typedef struct ShaderSlot { u64 g, key, print; u32 size; Shader *s; u64 tables_at; u64 batch, seq; } ShaderSlot;   /* (batch, seq: known_unwritten) */
 
 /* Where a program's jump tables were read from, if they are all its compiler constants (bank 1,
  * which lie after its code and do not change): found there before, they are the same tables -
@@ -3588,6 +3593,7 @@ static u64 tables_place(const ShaderInfo *info, const CbBinding *cb) {
 #define SHADER_SLOTS 16384
 static ShaderSlot shader_slots[SHADER_SLOTS];
 
+static int known_unwritten(u64 *batch, u64 *seq, u64 g, u64 size);
 static u64 fingerprint(int stage, const u8 *p, u32 size) {   /* 32 words spread over the program (a compute one's code only) */
     if (stage == SHADER_COMPUTE) { p += 0x50; size -= 0x50; }
     u64 h = size;
@@ -3646,7 +3652,8 @@ static Shader *find_shader_ex(u64 g, int stage, u32 vs_outputs, const CbBinding 
     u64 key = (u64)stage | (u64)vs_outputs << 4 | (stage == SHADER_COMPUTE ? ((u64)local[0] ^ (u64)local[1] << 11 ^ (u64)local[2] << 22 ^ (u64)shared << 33) << 36 : 0)
             | (u64)(alpha_tested != 0) << 63;
     ShaderSlot *slot = &shader_slots[((g >> 4) * 0x9E3779B97F4A7C15ull ^ key) >> 50 & (SHADER_SLOTS - 1)];
-    if (slot->s && slot->g == g && slot->key == key && slot->print == fingerprint(stage, p, slot->size)) {
+    if (slot->s && slot->g == g && slot->key == key &&
+        (known_unwritten(&slot->batch, &slot->seq, g, slot->size) || slot->print == fingerprint(stage, p, slot->size))) {
         Shader *s = slot->s;
         CbufSource src0 = {stage_cb};
         ShaderSrc so0 = {p, slot->size, stage, vs_outputs, local, shared, &src0, alpha_tested};
@@ -3934,6 +3941,10 @@ typedef struct Wrote { u64 lo, hi; } Wrote;
 static Wrote wrote_log[WROTE_LOG];
 static u64 wrote_seq;   /* writes logged so far (an entry is never changed once there: a check
                          * that has seen it must not miss what is added) */
+/* The same by (hashed) 64 KB block of guest memory: how many writes there were when the last one
+ * touched it, and when the last one went to more than 16 MB or nobody knows where. */
+#define WROTE_BLOCK(block) ((u32)((u64)(block) * 0x9E3779B97F4A7C15ull >> 48))
+static u64 wrote_block[1 << 16], wrote_anywhere;
 
 /* Return guest address g if [va, va + size) maps contiguously from g; skip the second walk inside one 4 KB page. */
 static inline u64 gpu_va_contig(u64 va, u64 size) {
@@ -3949,11 +3960,28 @@ static void guest_wrote(u64 va, u64 bytes) {   /* bytes == 0: anywhere */
     if (g) { lo = g; hi = g + bytes; }
     wrote_log[wrote_seq % WROTE_LOG] = (Wrote){lo, hi};
     wrote_seq++;
+    if (hi - lo > (16ull << 20)) wrote_anywhere = wrote_seq;
+    else for (u64 b = lo >> 16; b <= (hi - 1) >> 16; b++) wrote_block[WROTE_BLOCK(b)] = wrote_seq;
+}
+/* Could guest memory [g, g + size) have been written since there were `since` writes? (0 is certain.) */
+static int maybe_wrote(u64 since, u64 g, u64 size) {
+    if (wrote_anywhere > since) return 1;
+    for (u64 b = g >> 16; b <= (g + size - 1) >> 16; b++)
+        if (wrote_block[WROTE_BLOCK(b)] > since) return 1;
+    return 0;
 }
 void d3d11_guest_wrote(u64 va, u64 bytes) {
     if (!enter()) return;
     guest_wrote(va, bytes);
     leave();
+}
+/* Something looked at guest memory [g, g + size) in submission *batch, when there were *seq writes: is it the same submission,
+ * and nothing was written there since? (If not, the caller looks now.) */
+static int known_unwritten(u64 *batch, u64 *seq, u64 g, u64 size) {
+    int same = *batch == gpu_stat_batches && !maybe_wrote(*seq, g, size);
+    *batch = gpu_stat_batches;
+    *seq = wrote_seq;
+    return same;
 }
 /* Guest memory [g, g + size) as it was when write `since` was the next to come, in this submission? */
 static int untouched_since(u64 batch, u64 since, u64 g, u64 size) {
@@ -3982,6 +4010,7 @@ static ID3D11ShaderResourceView *upload_gpu(int stage, u32 slot, u64 va, u32 siz
     if (keep) lu->tries++;
     if (keep && lu->srv && lu->va == va && lu->size == size && lu->gen == (lu->cls < RING_CLASSES ? rings[lu->cls].gen : 0)) {
         if (untouched_since(lu->batch, lu->seq, g, size)) {   /* compared already in this submission, and not written since */
+            lu->seq = wrote_seq;   /* (the next check goes on from here) */
             lu->hits++;
             gfx_stat_reused++;
             return lu->srv;
@@ -4903,6 +4932,19 @@ static int draw_reads_wide;   /* (SSBU_ASPECT: the draw being bound samples a wi
 static ID3D11ShaderResourceView *get_texture(const u32 *tic, u32 shader_type, float *scale) {
     TextureDesc d;
     *scale = 1.0f;
+    /* Draws ask for the same few hundred thousands of times a frame. One found among the textures is
+     * found again as long as there is no other render target, its address leads to the same memory and
+     * the write watch was asked about it in this frame. */
+    static struct { Texture *t; u64 va, surfaces; } again[1024];
+    u64 key;
+    memcpy(&key, tic, 8);
+    u32 slot = (u32)((key ^ (u64)tic[2] << 32 ^ tic[4]) * 0x9E3779B97F4A7C15ull >> 54);
+    Texture *a = again[slot].t;
+    if (a && again[slot].surfaces == surfaces_changed && a->srv && a->watched && !a->stale && !a->dec && a->asked == gfx_stat_presented &&
+        !memcmp(a->tic, tic, 32) && gpu_va_to_guest(again[slot].va) == a->guest) {
+        a->used = ++tick;
+        return a->srv;
+    }
     int ok = tic_decode(tic, &d);
     u64 g = gpu_va_to_guest(d.address);
     if (!g) return NULL;
@@ -4936,6 +4978,9 @@ static ID3D11ShaderResourceView *get_texture(const u32 *tic, u32 shader_type, fl
         if (watch ? !hit->stale : hit->sample_hash == sh) {
             if (hit->dec) apply_ready_decode(hit);   /* (its decode finished since: the decoded copy draws now) */
             hit->used = ++tick;
+            again[slot].t = hit;
+            again[slot].va = d.address;
+            again[slot].surfaces = surfaces_changed;
             return hit->srv;
         }
         decode_cancel(&hit->dec);   /* contents changed: a pending decode's blocks are stale */
@@ -5139,7 +5184,9 @@ static ID3D11ShaderResourceView *get_texture(const u32 *tic, u32 shader_type, fl
 static u32 desc_hash(const void *d, size_t size) {
     const u8 *p = d;
     u64 h = 1469598103934665603ull;
-    for (size_t i = 0; i + 4 <= size; i += 4) { u32 w; memcpy(&w, p + i, 4); h = (h ^ w) * 0x100000001B3ull; }
+    size_t i = 0;
+    for (; i + 8 <= size; i += 8) { u64 w; memcpy(&w, p + i, 8); h = (h ^ w) * 0x9E3779B97F4A7C15ull; h ^= h >> 32; }
+    if (i + 4 <= size) { u32 w; memcpy(&w, p + i, 4); h = (h ^ w) * 0x9E3779B97F4A7C15ull; }
     return (u32)(h >> 32 ^ h);
 }
 
@@ -5260,9 +5307,18 @@ static D3D11_BLEND_OP blend_op(u32 op) {
  * three - searched one by one, the results screen after a match spent most of its frame
  * comparing descriptions. */
 #define STATE_CACHE(Name, Desc, Iface, Create)                                                 \
+    STATE_FIND(Name, Desc, Iface, Create)                                                         \
+    static Iface *Name(const Desc *d) {                                                           \
+        static Desc last;   /* (most draws ask for what the draw before had) */                   \
+        static Iface *last_obj;                                                                   \
+        if (last_obj && !memcmp(&last, d, sizeof last)) return last_obj;                          \
+        last = *d;                                                                                \
+        return last_obj = Name##_find(d);                                                         \
+    }
+#define STATE_FIND(Name, Desc, Iface, Create)                                                  \
     static struct { Desc desc; Iface *obj; } Name##_cache[STATE_SLOTS];                            \
     static u32 Name##_count;                                                                      \
-    static Iface *Name(const Desc *d) {                                                           \
+    static Iface *Name##_find(const Desc *d) {                                                    \
         u32 k = desc_hash(d, sizeof *d) & (STATE_SLOTS - 1);                                       \
         for (u32 n = 0; n < STATE_SLOTS && Name##_cache[k].obj; n++, k = (k + 1) & (STATE_SLOTS - 1)) \
             if (!memcmp(&Name##_cache[k].desc, d, sizeof *d)) return Name##_cache[k].obj;          \
@@ -5459,6 +5515,203 @@ static ID3D11ShaderResourceView *kept_cb(u64 va, u32 size) {
     return e->srv;
 }
 
+/* ---- models: vertices and indices that stay on the GPU -----------------------------------
+ * Nearly all a match draws is models that never change: of 8-9 MB of vertices and indices a frame,
+ * 98% had the same bytes in the same place as the frame before, in 11 MB of memory. Copied for
+ * every draw, from memory nobody else had touched (so not in any cache), they took more of the
+ * renderer's time than anything else. So a range drawn from in MODEL_FRAMES frames gets a buffer of
+ * its own, used until the memory changes.
+ *
+ * Whether it has: the write watch, asked once a submission, for all models at once (a question each
+ * would cost as much as the copies), and again where the GPU's own commands may have written since.
+ * The watch knows pages, and a model may share its first and last with other data, so a model on a
+ * written page is compared with a copy of what its buffer holds. One that really changes twice
+ * within MODEL_SETTLE frames is no model: it goes through the rings for a while, each time twice as
+ * long as the last. */
+#define MODEL_SETS 1024
+#define MODEL_WAYS 4
+#define MODEL_MIN 256             /* (below that, copying is as cheap as looking) */
+#define MODEL_MAX (4u << 20)
+#define MODEL_FRAMES 3
+#define MODEL_SETTLE 8
+#define MODEL_PAUSE 60
+#define MODEL_FORGET 600          /* frames without a draw until its buffer is given up */
+#define MODEL_NEW (1u << 20)      /* bytes made into models a frame (but always one): a new stage's come over some frames */
+#define MODEL_BLOCK (2ull << 20)  /* what the watch is asked about in one question */
+typedef struct Model {
+    u64 guest, seen, batch, seq;     /* the watch's clock and the writes logged when its bytes were last known to be the memory's, in submission `batch` */
+    u64 used, changed, paused_to;    /* (frames: gfx_stat_presented) */
+    u32 size, frames, pause;
+    int index;
+    ID3D11Buffer *buf; ID3D11ShaderResourceView *srv;
+    u8 *copy;
+} Model;
+static Model models[MODEL_SETS * MODEL_WAYS];
+/* The models' part of each block, and which of the blocks have one. */
+static struct { u64 lo, hi; } model_blocks[ALIAS_SIZE / MODEL_BLOCK];
+static u32 model_block[4096], nmodel_blocks;
+static u64 models_asked, models_asked_seq;   /* the submission the watch was asked in last, and the writes logged then */
+static u64 models_new_frame, models_new_bytes;
+static int models_on = -1;   /* SSBU_MODELS=0: every draw copies its vertices and indices, as before */
+u64 gfx_stat_models, gfx_stat_model_bytes, gfx_stat_model_draws, gfx_stat_model_written, gfx_stat_model_changed, gfx_stat_model_early, gfx_stat_model_mismatches;
+
+static int model_block_add(u64 g, u64 size) {
+    u64 lo = g & ~0xFFFull, hi = (g + size + 0xFFF) & ~0xFFFull;
+    for (u64 b = (lo - ALIAS_BASE) / MODEL_BLOCK; b <= (hi - 1 - ALIAS_BASE) / MODEL_BLOCK; b++) {
+        u64 from = ALIAS_BASE + b * MODEL_BLOCK, to = from + MODEL_BLOCK;
+        if (from < lo) from = lo;
+        if (to > hi) to = hi;
+        if (!model_blocks[b].hi) {
+            if (nmodel_blocks == sizeof model_block / sizeof *model_block) return 0;
+            model_block[nmodel_blocks++] = (u32)b;
+            model_blocks[b].lo = from;
+            model_blocks[b].hi = to;
+        }
+        if (from < model_blocks[b].lo) model_blocks[b].lo = from;
+        if (to > model_blocks[b].hi) model_blocks[b].hi = to;
+    }
+    return 1;
+}
+
+static void model_drop(Model *e) {
+    if (!e->buf) return;
+    bury(e->srv);   /* (may be bound still) */
+    bury(e->buf);
+    free(e->copy);
+    gfx_stat_models--;
+    gfx_stat_model_bytes -= e->size;
+    e->srv = NULL; e->buf = NULL; e->copy = NULL;
+}
+
+/* Now and then: models nobody draws are given up, and the blocks are those of the ones left. */
+static void models_sweep(void) {
+    for (u32 i = 0; i < nmodel_blocks; i++) model_blocks[model_block[i]].lo = model_blocks[model_block[i]].hi = 0;
+    nmodel_blocks = 0;
+    for (u32 i = 0; i < MODEL_SETS * MODEL_WAYS; i++) {
+        Model *e = &models[i];
+        if (!e->buf) continue;
+        if (gfx_stat_presented - e->used > MODEL_FORGET || !model_block_add(e->guest, e->size)) model_drop(e);
+    }
+}
+
+static void models_ask(void) {
+    if (models_asked == gpu_stat_batches) return;
+    models_asked = gpu_stat_batches;
+    if (gpu_stat_batches % 512 == 0) models_sweep();
+    models_asked_seq = wrote_seq;
+    u64 t0 = rt_clock_ns();
+    for (u32 i = 0; i < nmodel_blocks; i++) watch_take(model_blocks[model_block[i]].lo, model_blocks[model_block[i]].hi);
+    watch_time(rt_clock_ns() - t0);
+}
+
+/* Is what the model's buffer holds what guest memory holds? (The buffer is brought up to date if
+ * it is not, or given up: 0.) */
+static int model_current(Model *e) {
+    models_ask();
+    u64 lo = e->guest & ~0xFFFull, hi = (e->guest + e->size + 0xFFF) & ~0xFFFull;
+    int written = 0;
+    if (e->batch != gpu_stat_batches) {
+        written = watch_next(lo, hi, e->seen) < hi;
+        e->seen = watch_clock;
+        e->batch = gpu_stat_batches;
+        e->seq = models_asked_seq;
+    }
+    if (maybe_wrote(e->seq, e->guest, e->size)) {   /* (the GPU's commands: the watch sees what they write, as it does the game's) */
+        written |= watch_written(e->guest, e->size, &e->seen);
+        e->seq = wrote_seq;
+    }
+    if (!written) return 1;
+    gfx_stat_model_written++;
+    const u8 *src = P(const u8, e->guest);
+    if (!memcmp(e->copy, src, e->size)) return 1;
+    gfx_stat_model_changed++;
+    if (gfx_stat_presented - e->changed < MODEL_SETTLE) {
+        e->pause = e->pause ? e->pause < 64 * MODEL_PAUSE ? e->pause * 2 : e->pause : MODEL_PAUSE;
+        e->paused_to = gfx_stat_presented + e->pause;
+        model_drop(e);
+        return 0;
+    }
+    e->changed = gfx_stat_presented;
+    memcpy(e->copy, src, e->size);
+    ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)e->buf, 0, NULL, e->copy, 0, 0);
+    gfx_stat_upload_bytes += e->size;
+    gfx_stat_upload_kind[1] += e->size;
+    return 1;
+}
+
+static int model_make(Model *e) {
+    if (models_new_frame != gfx_stat_presented) { models_new_frame = gfx_stat_presented; models_new_bytes = 0; }
+    if (models_new_bytes && models_new_bytes + e->size > MODEL_NEW) return 0;
+    if (!model_block_add(e->guest, e->size)) return 0;
+    u32 cap = (e->size + 15) & ~15u;
+    if (!(e->copy = malloc(cap))) return 0;
+    models_new_bytes += e->size;
+    watch_written(e->guest, e->size, &e->seen);   /* (before reading: a write meanwhile is news next submission) */
+    e->batch = gpu_stat_batches;
+    e->seq = wrote_seq;
+    memcpy(e->copy, P(void, e->guest), e->size);
+    memset(e->copy + e->size, 0, cap - e->size);
+    D3D11_BUFFER_DESC bd = {cap, D3D11_USAGE_DEFAULT, e->index ? D3D11_BIND_INDEX_BUFFER : D3D11_BIND_SHADER_RESOURCE, 0,
+                            e->index ? 0 : D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0};
+    D3D11_SUBRESOURCE_DATA sd = {e->copy, 0, 0};
+    D3D11_SHADER_RESOURCE_VIEW_DESC vd;
+    memset(&vd, 0, sizeof vd);
+    vd.Format = DXGI_FORMAT_R32_TYPELESS;
+    vd.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+    vd.BufferEx.NumElements = cap / 4;
+    vd.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+    if (FAILED(ID3D11Device_CreateBuffer(dev, &bd, &sd, &e->buf))) e->buf = NULL;
+    else if (!e->index && FAILED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)e->buf, &vd, &e->srv))) {
+        ID3D11Buffer_Release(e->buf);
+        e->buf = NULL; e->srv = NULL;
+    }
+    if (!e->buf) {
+        free(e->copy);
+        e->copy = NULL;
+        e->paused_to = gfx_stat_presented + MODEL_PAUSE;
+        return 0;
+    }
+    gfx_stat_models++;
+    gfx_stat_model_bytes += e->size;
+    gfx_stat_upload_bytes += e->size;
+    gfx_stat_upload_kind[1] += e->size;
+    return 1;
+}
+
+/* The buffer that holds GPU memory [va, va + size), or NULL: then the draw copies it, as it does
+ * what changes. */
+static Model *model_of(u64 va, u32 size, int index) {
+    if (models_on < 0) { const char *v = getenv("SSBU_MODELS"); models_on = !(v && !strcmp(v, "0")); }
+    if (!models_on || size < MODEL_MIN || size > MODEL_MAX) return NULL;
+    u64 g = gpu_va_contig(va, size);
+    if (!g || !watched(g, size)) return NULL;
+    Model *set = &models[((g * 2 + (u32)index) * 0x9E3779B97F4A7C15ull + size * 0xD6E8FEB86659FD93ull >> 54) * MODEL_WAYS], *e = NULL, *lru = &set[0];
+    for (u32 w = 0; w < MODEL_WAYS && !e; w++) {
+        if (set[w].guest == g && set[w].size == size && set[w].index == index) e = &set[w];
+        else if (set[w].used < lru->used) lru = &set[w];
+    }
+    u64 now = gfx_stat_presented;
+    if (!e) {
+        if (lru->guest && lru->used + (lru->buf ? 60 : 1) >= now) return NULL;   /* (all in use) */
+        model_drop(lru);
+        memset(lru, 0, sizeof *lru);
+        *lru = (Model){.guest = g, .size = size, .index = index, .used = now, .frames = 1};
+        return NULL;
+    }
+    if (e->used != now) { e->used = now; e->frames++; }
+    if (e->buf ? !model_current(e) : e->frames < MODEL_FRAMES || now < e->paused_to || !model_make(e)) return NULL;
+    if (kept_verify < 0) kept_verify = getenv("SSBU_KEPT_VERIFY") != NULL;
+    if (kept_verify && memcmp(e->copy, P(void, g), size)) {
+        /* The game writes the next frame's data into the same buffers while this one is drawn. Then the watch has news. */
+        u64 seen = e->seen;
+        if (watch_written(g, size, &seen)) gfx_stat_model_early++;
+        else if (gfx_stat_model_mismatches++ < 200)
+            fprintf(stderr, "[models] %#llx (%#x bytes): memory is not what its buffer holds (submission %llu)\n", g, size, gpu_stat_batches);
+    }
+    gfx_stat_model_draws++;
+    return e;
+}
+
 /* ---- draw state, set only when it changes ---------------------------------------------
  * A draw sets the whole pipeline; most of it is what the draw before set. What the context has
  * is mirrored here, and anything else that uses the context (clears, blits, compute, captures,
@@ -5554,6 +5807,7 @@ static void pipeline_note(double ms) {
 /* Bind views to a stage's slots [start, start + count): just the span that differs. */
 static void set_srvs(int stage, u32 start, u32 count, ID3D11ShaderResourceView *const *v) {
     ID3D11ShaderResourceView **have = &cur.srv[stage == SHADER_VERTEX ? 0 : 1][start];
+    if (!memcmp(have, v, count * sizeof *v)) return;
     u32 lo = count, hi = 0;
     for (u32 i = 0; i < count; i++)
         if (have[i] != v[i]) { if (lo == count) lo = i; hi = i + 1; }
@@ -5565,6 +5819,7 @@ static void set_srvs(int stage, u32 start, u32 count, ID3D11ShaderResourceView *
 
 static void set_samplers(int stage, u32 count, ID3D11SamplerState *const *v) {
     ID3D11SamplerState **have = cur.smp[stage == SHADER_VERTEX ? 0 : 1];
+    if (!memcmp(have, v, count * sizeof *v)) return;
     u32 lo = count, hi = 0;
     for (u32 i = 0; i < count; i++)
         if (have[i] != v[i]) { if (lo == count) lo = i; hi = i + 1; }
@@ -5640,8 +5895,8 @@ static void bind_resources(const u32 *regs, const CbBinding cb[STAGES][18], int 
     static u8 data[0x10000];
     (void)regs;
     if (interp_probing < 0) interp_probing = interp_probe_on() == 1;
-    for (u32 b = 0; b < 18; b++) {
-        if (!(s->info.cbuf_mask >> b & 1)) continue;
+    for (u32 left = s->info.cbuf_mask & 0x3FFFF; left; left &= left - 1) {
+        u32 b = (u32)__builtin_ctz(left);
         u32 size = cb[mstage][b].size;
         if (size > 0x10000) size = 0x10000;
         if (size > s->info.cbuf_extent[b]) size = s->info.cbuf_extent[b];   /* only what the program can read */
@@ -6202,8 +6457,8 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
     u32 stream_skip[32];   /* (how far before the stream its view starts: added to its attributes' offsets) */
     static u8 *stream_data;
     static u32 stream_cap;
-    for (u32 n = 0; n < 32; n++) {
-        if (!(vs->info.inputs >> n & 1)) continue;
+    for (u32 left = vs->info.inputs; left; left &= left - 1) {
+        u32 n = (u32)__builtin_ctz(left);
         u32 fmt = regs[M_VERTEX_ATTRIBUTE(n)], j = fmt & 0x1F;
         u32 st = regs[M_VERTEX_STREAM(j)];
         u64 start = (u64)regs[M_VERTEX_STREAM(j) + 1] << 32 | regs[M_VERTEX_STREAM(j) + 2];
@@ -6238,7 +6493,11 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
         }
         stream_skip[j] = 0;
         Resident *part = resident_overlapping_gpu(start, (u32)size);
-        if (!part && !draw_logging) { vsrv[n] = stream_srv[j] = upload_gpu(SHADER_VERTEX, 18 + n, start, (u32)size); continue; }
+        if (!part && !draw_logging) {
+            Model *model = model_of(start, (u32)size, 0);
+            vsrv[n] = stream_srv[j] = model ? model->srv : upload_gpu(SHADER_VERTEX, 18 + n, start, (u32)size);
+            continue;
+        }
         if (size > stream_cap) { stream_data = realloc(stream_data, size + 16); stream_cap = (u32)size; }
         read_gpu(start, (u32)size, stream_data);
         vsrv[n] = stream_srv[j] = part ? upload_composed(SHADER_VERTEX, 18 + n, start, stream_data, (u32)size) : NULL;
@@ -6383,12 +6642,14 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
          * holds (not discarded since): used where they are */
         static struct { u64 va; u32 bytes, isz, first, gen; int ok; u64 batch, seq; u8 copy[65536]; } last_ix;
         static u32 index_gen;
-        u64 ig = isz != 1 && bytes <= sizeof last_ix.copy ? gpu_va_to_guest(va) : 0;
+        Model *model = isz != 1 && !draw_logging ? model_of(va, bytes, 1) : NULL;
+        u64 ig = !model && isz != 1 && bytes <= sizeof last_ix.copy ? gpu_va_to_guest(va) : 0;
         const u8 *isrc = ig && gpu_va_to_guest(va + bytes - 1) == ig + bytes - 1 ? P(const u8, ig) : NULL;
         int again = isrc && last_ix.ok && last_ix.va == va && last_ix.bytes == bytes && last_ix.isz == isz && last_ix.gen == index_gen &&
                     (untouched_since(last_ix.batch, last_ix.seq, ig, bytes) || !memcmp(isrc, last_ix.copy, bytes));
         if (again) { last_ix.batch = gpu_stat_batches; last_ix.seq = wrote_seq; }
         if (again) { index_first = last_ix.first; gfx_stat_reused++; }
+        if (model) { index_first = 0; again = 1; }
         if (!again && bytes > index_cap) {
             if (index_buffer) bury(index_buffer);
             index_cap = 4u << 20;
@@ -6432,9 +6693,10 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
             ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)index_buffer, 0);
         }
         DXGI_FORMAT ifmt = isz == 4 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
-        if (cur.ib != index_buffer || cur.ib_format != ifmt) {
-            ID3D11DeviceContext_IASetIndexBuffer(ctx, index_buffer, ifmt, 0);
-            cur.ib = index_buffer;
+        ID3D11Buffer *ib = model ? model->buf : index_buffer;
+        if (cur.ib != ib || cur.ib_format != ifmt) {
+            ID3D11DeviceContext_IASetIndexBuffer(ctx, ib, ifmt, 0);
+            cur.ib = ib;
             cur.ib_format = ifmt;
         }
     }
@@ -6470,15 +6732,16 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
             ID3D11DeviceContext_RSSetState(ctx, cur.rs);
             ID3D11DeviceContext_OMSetDepthStencilState(ctx, cur.ds, cur.stencil_ref);
         }
-        u64 pipe_t0 = rt_clock_ns();
+        /* Only DXVK's settle reads these states; on another driver the table would grow on every
+         * draw for nothing. */
+        int settling = prewarm_settling && on_dxvk();
+        u64 pipe_t0 = settling ? rt_clock_ns() : 0;
         gpu_times_before();
         if (indexed) ID3D11DeviceContext_DrawIndexed(ctx, regs[M_DRAW_INDEX_COUNT], index_first, (INT)regs[M_GLOBAL_BASE_VERTEX]);
         else ID3D11DeviceContext_Draw(ctx, regs[M_VERTEX_ARRAY_COUNT], regs[M_VERTEX_ARRAY_START]);
-        double pipe_ms = (double)(rt_clock_ns() - pipe_t0) / 1e6;
+        double pipe_ms = settling ? (double)(rt_clock_ns() - pipe_t0) / 1e6 : 0;
         gpu_times_after(vs->name, ps ? ps->name : "-", rt_w, rt_h);
-        /* Only DXVK's settle reads these states; on another driver the table would grow on every
-         * draw for nothing. */
-        if (on_dxvk() && prewarm_settling) pipeline_note(pipe_ms);
+        if (settling) pipeline_note(pipe_ms);
     }
     standins_back(rts, standin);
     if (first) {
@@ -6857,6 +7120,9 @@ static void forget_unmapped(void) {
         KeptCb *e = &kept[i];
         if (e->srv && (spans(va, e->va, e->mapped) || spans(g, e->guest, e->mapped))) { kept_drop(e); gfx_stat_unmap_dropped++; }
     }
+    if (g.hi)   /* (a model is found by its guest memory alone) */
+        for (u32 i = 0; i < MODEL_SETS * MODEL_WAYS; i++)
+            if (models[i].buf && spans(g, models[i].guest, models[i].size)) { model_drop(&models[i]); models[i].frames = 0; gfx_stat_unmap_dropped++; }
     for (u32 i = 0; i < 128; i++) {
         InputBuf *b = &inputs[i];
         if (b->buf && (spans(va, b->va, b->size) || spans(g, b->guest, b->size))) { input_drop(b); gfx_stat_unmap_dropped++; }
@@ -7560,7 +7826,7 @@ void d3d11_present(u64 guest, u32 width, u32 height) {
                  "F5 depth sampling on/off  F6 profile 10 s%s",
                  gpu_frames ? (double)(gfx_stat_inflight - last_inflight) / gpu_frames : 0.0,
                  (gfx_stat_present_ticks - last_present_ticks) * 1000.0 / (double)freq.QuadPart / frames,
-                 (gfx_stat_busy_ns - last_busy) / 1e6 / frames,
+                 (gfx_stat_busy_ns + gpu_stat_submit_ns - last_busy) / 1e6 / frames,
                  (gfx_stat_upload_bytes - last_upload) / 1048576.0 / frames, (gfx_stat_composed - last_composed) / frames,
                  (gfx_stat_reused - last_reused) / frames,
                  (gfx_stat_upload_kind[0] - last_kind[0]) / 1048576.0 / frames, (gfx_stat_upload_kind[1] - last_kind[1]) / 1048576.0 / frames,
@@ -7594,6 +7860,9 @@ void d3d11_present(u64 guest, u32 width, u32 height) {
             for (u32 i = 0; i < KEPT_SETS * KEPT_WAYS; i++) nk += kept[i].srv != NULL;
             fprintf(stderr, "[stats] kept constant buffers: %u; so far %llu made, %llu updated by the command stream, %llu taken again after CPU writes, %llu mismatches\n",
                     nk, gfx_stat_kept_made, gfx_stat_kept_applied, gfx_stat_kept_reloaded, gfx_stat_kept_mismatches);
+            fprintf(stderr, "[stats] models: %llu, %.1f MB; so far %llu draws' data, %llu times written, %llu of them changed, %llu written again before they were drawn, %llu mismatches; %u blocks watched\n",
+                    gfx_stat_models, gfx_stat_model_bytes / 1048576.0, gfx_stat_model_draws, gfx_stat_model_written, gfx_stat_model_changed,
+                    gfx_stat_model_early, gfx_stat_model_mismatches, nmodel_blocks);
             fprintf(stderr, "[stats] memory taken away: %llu unmaps heard, %llu resident regions, kept buffers and compute inputs dropped\n",
                     gfx_stat_unmapped, gfx_stat_unmap_dropped);
             static u64 last_compared, compared_frames0;
@@ -7606,7 +7875,7 @@ void d3d11_present(u64 guest, u32 width, u32 height) {
         last_ns = now; last_presented = gfx_stat_presented; last_drawn = gfx_stat_drawn;
         last_dispatched = gfx_stat_dispatched; last_skipped = gfx_stat_skipped; last_watch = gfx_stat_watch_us;
         memcpy(last_kind, gfx_stat_upload_kind, sizeof last_kind);
-        last_busy = gfx_stat_busy_ns; last_upload = gfx_stat_upload_bytes; last_waits = gfx_stat_gpu_waits; last_composed = gfx_stat_composed; last_reused = gfx_stat_reused;
+        last_busy = gfx_stat_busy_ns + gpu_stat_submit_ns; last_upload = gfx_stat_upload_bytes; last_waits = gfx_stat_gpu_waits; last_composed = gfx_stat_composed; last_reused = gfx_stat_reused;
         last_inflight = gfx_stat_inflight; last_inflight_frames = gfx_stat_inflight_frames; last_present_ticks = gfx_stat_present_ticks;
     }
     char prep[160];

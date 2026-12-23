@@ -28,6 +28,10 @@ typedef struct Engine { u32 cls; u32 regs[0x1000]; u32 i2m_pos; Mme *mme; CbBind
 typedef struct Channel { Engine *sub[8]; u32 fifo[0x40]; } Channel;
 
 static Channel channels[256];
+#define ALWAYS_INLINE inline __attribute__((always_inline))
+/* This thread runs a submission. That is timed as a whole: the back end does not ask for the time at every draw. */
+_Thread_local int gpu_submitting;
+u64 gpu_stat_submit_ns;
 volatile int gpu_job_hidden;   /* (gpu_queue.c, run-ahead: a submission of a frame never shown: its draws and clears left out) */
 u64 gpu_stat_lists, gpu_stat_batches, gpu_stat_draws, gpu_stat_methods, gpu_stat_dispatches;
 
@@ -144,6 +148,24 @@ static u64 gpu_watch(void) {
     static u64 v;
     if (!checked++ && getenv("SSBU_GPU_WATCH")) v = strtoull(getenv("SSBU_GPU_WATCH"), NULL, 0);
     return v;
+}
+
+/* Most of a command list only sets registers. acts[m]: method m of the 3D engine does more than that (engine_method), or is
+ * not one of its registers; acts_below[m]: how many methods below m do. */
+static u8 acts[0x2000];
+static u16 acts_below[0x2001];
+static void acts_init(void) {
+    static int known;
+    if (known) return;
+    known = 1;
+    static const u16 some[] = {0x046, 0x048, 0x6C3, 0x0B2, 0x06C, 0x06D, 0x585, M_DRAW_INDEX_COUNT, M_VERTEX_ARRAY_COUNT, 0x674,
+                               M_CB_BIND(0), M_CB_BIND(1), M_CB_BIND(2), M_CB_BIND(3), M_CB_BIND(4)};
+    for (u32 i = 0; i < sizeof some / sizeof *some; i++) acts[some[i]] = 1;
+    for (u32 m = 0x8E4; m <= 0x8F3; m++) acts[m] = 1;                    /* constant buffer data */
+    for (u32 m = 0; m < 0x40; m++) acts[m] = 1;                          /* the channel's (fifo_method) */
+    for (u32 m = 0xE00; m < 0x2000; m++) acts[m] = 1;                    /* macros, and no methods */
+    if (getenv("SSBU_LOG_STENCIL")) for (u32 m = 0x3D5; m <= 0x569; m++) acts[m] = 1;
+    for (u32 m = 0; m < 0x2000; m++) acts_below[m + 1] = (u16)(acts_below[m] + acts[m]);
 }
 
 static void i2m_load(Engine *e, u32 base, u32 arg) {   /* the I2M register block, at `base` */
@@ -338,15 +360,16 @@ static void engine_method(Channel *ch, Engine *e, u32 method, u32 arg);
 /* ---- the macro unit -------------------------------------------------------------- */
 typedef struct MmeRun { Channel *ch; Engine *e; u32 r[8], method, next, carry; const u32 *params; u32 nparams; } MmeRun;
 
-static void mme_send(MmeRun *m, u32 value) {
+static ALWAYS_INLINE void mme_send(MmeRun *m, u32 value) {
     u32 method = m->method & 0xFFF;
-    if (method < 0xE00) engine_method(m->ch, m->e, method, value);
+    if (!acts[method] && m->e->cls == CLASS_3D) m->e->regs[method] = value;
+    else if (method < 0xE00) engine_method(m->ch, m->e, method, value);
     m->method = (m->method & ~0xFFFu) | ((method + ((m->method >> 12) & 0x3F)) & 0xFFF);
 }
 
-static u32 mme_fetch(MmeRun *m) { return m->next < m->nparams ? m->params[m->next++] : 0; }
+static ALWAYS_INLINE u32 mme_fetch(MmeRun *m) { return m->next < m->nparams ? m->params[m->next++] : 0; }
 
-static void mme_result(MmeRun *m, u32 op, u32 dst, u32 result) {
+static ALWAYS_INLINE void mme_result(MmeRun *m, u32 op, u32 dst, u32 result) {
     u32 value = result;
     switch (op) {
     case 0: value = mme_fetch(m); break;                                          /* fetch, ignore result */
@@ -361,7 +384,7 @@ static void mme_result(MmeRun *m, u32 op, u32 dst, u32 result) {
     if (dst) m->r[dst] = value;
 }
 
-static u32 mme_alu(MmeRun *m, u32 op, u32 a, u32 b) {
+static ALWAYS_INLINE u32 mme_alu(MmeRun *m, u32 op, u32 a, u32 b) {
     u64 r;
     switch (op) {
     case 0: r = (u64)a + b; m->carry = (u32)(r >> 32); return (u32)r;
@@ -377,10 +400,8 @@ static u32 mme_alu(MmeRun *m, u32 op, u32 a, u32 b) {
     return 0;
 }
 
-/* One instruction at pc (in words); returns the next pc, or ~0u when the program ends.
- * Branches and exits have a delay slot (which a branch can annul). */
-static u32 mme_step(MmeRun *m, const u32 *code, u32 pc, int delay_slot) {
-    u32 op = code[pc & 0x1FFF];
+/* What an instruction does to the registers and sends (a branch: nothing). */
+static ALWAYS_INLINE void mme_do(MmeRun *m, u32 op) {
     u32 kind = op & 7, result = (op >> 4) & 7, dst = (op >> 8) & 7;
     u32 a = m->r[(op >> 11) & 7], b = m->r[(op >> 14) & 7];
     i32 imm = (i32)op >> 14;
@@ -396,16 +417,23 @@ static u32 mme_step(MmeRun *m, const u32 *code, u32 pc, int delay_slot) {
         break;
     }
     case 5: mme_result(m, result, dst, m->e->regs[(a + (u32)imm) & 0xFFF]); break;
-    case 7: {
+    }
+}
+
+/* One instruction at pc (in words); returns the next pc, or ~0u when the program ends.
+ * Branches and exits have a delay slot (which a branch can annul). */
+static u32 mme_step(MmeRun *m, const u32 *code, u32 pc, int delay_slot) {
+    u32 op = code[pc & 0x1FFF];
+    if ((op & 7) == 7) {
+        u32 a = m->r[(op >> 11) & 7];
+        i32 imm = (i32)op >> 14;
         int taken = ((op >> 4) & 1) ? a != 0 : a == 0;
         if (taken && !delay_slot) {
             u32 target = pc + (u32)imm;
             if ((op >> 5) & 1) return target;                       /* annulled: no delay slot */
             return mme_step(m, code, pc + 1, 1) == ~0u ? ~0u : target;
         }
-        break;
-    }
-    }
+    } else mme_do(m, op);
     if ((op >> 7) & 1 && !delay_slot) {                             /* exit, after its delay slot */
         mme_step(m, code, pc + 1, 1);
         return ~0u;
@@ -417,7 +445,12 @@ static void mme_call(Channel *ch, Engine *e, u32 index, const u32 *params, u32 n
     MmeRun m = {ch, e, {0}, 0, 1, 0, params, n};
     m.r[1] = n ? params[0] : 0;
     u32 pc = e->mme->start[index & 0x7F];
-    for (u32 steps = 0; pc != ~0u && steps < 1000000; steps++) pc = mme_step(&m, e->mme->code, pc, 0);
+    const u32 *code = e->mme->code;
+    for (u32 steps = 0; pc != ~0u && steps < 1000000; steps++) {
+        u32 op = code[pc & 0x1FFF];
+        if ((op & 7) != 7 && !(op >> 7 & 1)) { mme_do(&m, op); pc++; }   /* (neither a branch nor the last) */
+        else pc = mme_step(&m, code, pc, 0);
+    }
 }
 
 /* Arguments to a macro accumulate until the command that carries them ends. */
@@ -569,6 +602,22 @@ static void run_list(Channel *ch, const u32 *w, u64 n) {
     for (u64 i = 0; i < n;) {
         u32 h = w[i++];
         u32 m = h & 0x1FFF, sub = (h >> 13) & 7, count = (h >> 16) & 0x1FFF, mode = h >> 29;
+        Engine *plain = ch->sub[sub];
+        if (plain && plain->cls == CLASS_3D) {   /* (registers that do nothing else: as method would, but at once) */
+            if (mode == 4 && !acts[m]) {
+                plain->regs[m] = count;
+                gpu_stat_methods++;
+                continue;
+            }
+            u32 some = count < n - i ? count : (u32)(n - i);
+            if (mode <= 1 && m + some <= 0x1000 && acts_below[m + some] == acts_below[m]) {
+                if (some <= 8) for (u32 k = 0; k < some; k++) plain->regs[m + k] = w[i + k];
+                else memcpy(&plain->regs[m], w + i, some * 4ull);
+                gpu_stat_methods += some;
+                i += some;
+                continue;
+            }
+        }
         if (mode <= 3 || mode == 5) {
             u32 rem = n - i < 0x2000 ? (u32)(n - i) : 0x2000;
             u32 avail = count < rem ? count : rem;
@@ -605,6 +654,9 @@ static void run_list(Channel *ch, const u32 *w, u64 n) {
 void gpu_submit(u32 channel, const u64 *entries, u32 count) {
     Channel *ch = &channels[channel & 0xFF];
     gpu_stat_batches++;
+    acts_init();
+    u64 t0 = rt_clock_ns();
+    gpu_submitting = 1;
     for (u32 i = 0; i < count; i++) {
         u64 e = entries[i];
         u64 va = e & 0xFFFFFFFFFCull, words = (e >> 42) & 0x1FFFFF;
@@ -614,4 +666,6 @@ void gpu_submit(u32 channel, const u64 *entries, u32 count) {
         if (g) run_list(ch, P(u32, g), words);
     }
     gfx_stream_end();
+    gpu_submitting = 0;
+    gpu_stat_submit_ns += rt_clock_ns() - t0;
 }
