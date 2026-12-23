@@ -1776,7 +1776,7 @@ def link(dirs, exe, rt_dir=None, steps=None, jit=None):
         library_stamp(game_lib, None)
     beside = os.path.dirname(os.path.abspath(exe))
     note = os.path.join(beside, dragoon.NOTE)
-    if os.path.exists(note):   # (the same)
+    if not jit and os.path.exists(note):   # (not wanted. With Dragoon it stays if the link fails: tools/linux/build_linux.py)
         os.remove(note)
     if not jit and beside == os.path.join(ROOT, "build"):
         dragoon.make_way(ROOT)

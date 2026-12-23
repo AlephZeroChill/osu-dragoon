@@ -469,7 +469,9 @@ def link():
     library = sorted(os.path.join(LIBRARY_OBJ, n) for n in os.listdir(LIBRARY_OBJ) if n.endswith(".o")) if GAME_DLL else None
     for _name, _src, out_dir in [] if DRAGOON else modules():
         (objs if library is None else library).extend(sorted(os.path.join(out_dir, n) for n in os.listdir(out_dir) if n.endswith(".o")))
-    for made in (LIBRARY, DRAGOON_NOTE):   # (a --game-dll or --dragoon build's: made again below, or not wanted)
+    # (a --game-dll or --dragoon build's: made again below, or not wanted. The note stays while a program with Dragoon is
+    # linked again: without it, the build after a link that failed would compile the whole recompiled game)
+    for made in (LIBRARY,) if DRAGOON else (LIBRARY, DRAGOON_NOTE):
         if os.path.exists(made):
             os.remove(made)
     if not DRAGOON:

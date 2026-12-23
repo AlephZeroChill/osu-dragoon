@@ -29,6 +29,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 sys.path.insert(0, str(ROOT / 'tests'))
 sys.path.insert(0, str(ROOT / 'tools' / 'dev'))
 import cc  # noqa: E402
+import dragoon  # noqa: E402
 import game_dll  # noqa: E402
 import lift  # noqa: E402
 import recomp  # noqa: E402
@@ -314,6 +315,22 @@ class WindowsLink(made_up.Folder):
         self.assertTrue(ok, self.said)
         self.assertTrue(self.exe.exists() and self.dll.exists())
 
+    def test_a_failed_link_with_dragoon_keeps_the_note(self):
+        """build/dragoon.txt says that the program is one with Dragoon. A link of such a program that fails leaves it:
+        without it, the next build would compile the whole recompiled game. A build of that takes it away."""
+        for name in dragoon.SOURCES:
+            made_up.write(self.runtime / name, '#include "host.h"\n')
+        note = self.dir / 'build' / dragoon.NOTE
+        made_up.write(note, 'Dragoon made up\n')
+
+        def link(objs, exe, options=(), libs=()):
+            raise RuntimeError('link failed\nlld-link: error: undefined symbol: rt_made_up')
+        for jit, stays in ('dragoon.lib', True), (None, False):
+            with mock.patch.object(recomp, 'GAME_DLL', False), mock.patch.object(cc, 'link', link), \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, 'rt_made_up'):
+                recomp.link([] if jit else [str(self.module)], str(self.exe), str(self.rt), jit=jit)
+            self.assertEqual(note.exists(), stays, jit)
+
     def test_a_runtime_change_keeps_the_library(self):
         """(SSBU_KEEP_GAME_DLL) A runtime change compiles and links the program again, not the library: its objects are
         the ones its last link was made from. It is dated now, as a link would leave it (build_game.py's build_is_current).
@@ -562,6 +579,21 @@ class LinuxBuild(made_up.Folder):
         self.assertEqual(len(ran), 1)
         self.assertFalse(os.path.exists(lib))
         self.assertIn(str(self.out / 'main' / 'g0000.o').replace('\\', '/'), self.listed(rsp))
+
+    def test_a_failed_link_with_dragoon_keeps_the_note(self):
+        """As in WindowsLink: the note stays when the link of a program with Dragoon fails, and goes with any other."""
+        ns = self.load(False)
+        self.build(ns, 'game')
+        self.build(ns, 'runtime')
+        note = self.out / dragoon.NOTE
+        made_up.write(note, 'Dragoon made up\n')
+        for with_it, stays in (True, True), (False, False):
+            ns.update(DRAGOON=with_it, run=lambda command: (1, 'ld.lld: error: unable to find library -lopus'))
+            said = io.StringIO()
+            with mock.patch.object(dragoon, 'library', lambda *a: 'libdragoon.a'), contextlib.redirect_stdout(said):
+                self.assertFalse(ns['link']())
+            self.assertIn('unable to find library -lopus', said.getvalue())
+            self.assertEqual(note.exists(), stays, with_it)
 
 
 class MacBuild(unittest.TestCase):
