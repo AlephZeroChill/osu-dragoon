@@ -42,7 +42,7 @@ class OnlineMatch(unittest.TestCase):
         self.assertIn('#define ARENA_MELEE 20', core)
         self.assertIn('if (mode != ONLINE_MELEE && mode != ARENA_MELEE)', core,
                       'other matches (not Quickplay or a Battle Arena) are played alone or as a room match')
-        self.assertIn('peers = net_recent_peers(seen, 8, 30000);', core, 'the other game: the one Pia talks to')
+        self.assertIn('peers = net_match_peers(seen, 8, 30000, 5000);', core, 'the other game: the one Pia talks to')
         self.assertIn('if (peers != 1)', core, 'more than 2 players: the game\'s own netcode')
         self.assertIn('int own = ld32(st + 0x78) == 0 && !ld8(st + 0x451) ? 0 : 1;', core, 'player 1 is the network player or this game')
         self.assertIn('if (waited >= ONLINE_WAIT_MS) {', core, 'a bounded wait for the other side')

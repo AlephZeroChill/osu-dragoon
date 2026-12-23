@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -328,6 +329,13 @@ class RelayLinkTests(unittest.TestCase):
         for ip in (0x0A0D0001, 0x0A0DFFFE, 0x0A0DFFFF, 0x0A0D0005, 0x0A0D0007, g.ip, 0x0A0D0005, 0xC0A80001):
             self.assertEqual(g.ask(f'note {ip}'), 'ok')
         self.assertEqual(g.ask('recent 30000'), f'recent 2 {0x0A0D0005} {0x0A0D0007}')
+        # (the last match's opponent, not sent to any more when this match's is, is no player of this match)
+        time.sleep(0.6)
+        self.assertEqual(g.ask(f'note {0x0A0D0007}'), 'ok')
+        self.assertEqual(g.ask('recent 30000'), f'recent 2 {0x0A0D0007} {0x0A0D0005}')
+        self.assertEqual(g.ask('match 30000 300'), f'match 1 {0x0A0D0007}')
+        self.assertEqual(g.ask(f'note {0x0A0D0005}'), 'ok')
+        self.assertEqual(g.ask('match 30000 300'), f'match 2 {0x0A0D0005} {0x0A0D0007}')
 
     def test_lobby_room_direct(self):
         """In one Local Wireless room of the lobby: numbered by address; the messages through the lobby

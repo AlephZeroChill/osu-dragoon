@@ -1499,12 +1499,14 @@ void net_note_peer(u32 ip) {
     noted[k].ip = ip; noted[k].at = t; noted[k].order = ++noted_order;
     ReleaseSRWLockExclusive(&noted_lock);
 }
-int net_recent_peers(u32 *out, int max, u32 within_ms) {
-    u64 t = now_ms();
+int net_recent_peers(u32 *out, int max, u32 within_ms) { return net_match_peers(out, max, within_ms, within_ms); }
+int net_match_peers(u32 *out, int max, u32 within_ms, u32 apart_ms) {
+    u64 t = now_ms(), newest = 0;
     int n = 0;
     AcquireSRWLockShared(&noted_lock);
+    for (int i = 0; i < NOTED_MAX; i++) if (noted[i].ip && noted[i].at > newest) newest = noted[i].at;
     for (int i = 0; i < NOTED_MAX && n < max; i++)
-        if (noted[i].ip && t - noted[i].at <= within_ms) out[n++] = noted[i].ip;
+        if (noted[i].ip && t - noted[i].at <= within_ms && newest - noted[i].at <= apart_ms) out[n++] = noted[i].ip;
     u64 at[NOTED_MAX];
     for (int i = 0; i < n; i++) for (int j = 0; j < NOTED_MAX; j++) if (noted[j].ip == out[i]) at[i] = noted[j].order;
     ReleaseSRWLockShared(&noted_lock);

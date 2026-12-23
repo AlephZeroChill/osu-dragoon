@@ -5078,6 +5078,7 @@ static void panel_dump(const char *when, int idx, u64 st) {
  * (the handshake: the seed and the delay); a game whose opponent has rollback off (or an older build) never hears it,
  * and the match is left to the game's own netcode on both. Online matches of more than 2 players are left to it too. */
 int net_recent_peers(u32 *out, int max, u32 within_ms);   /* (net.h) */
+int net_match_peers(u32 *out, int max, u32 within_ms, u32 apart_ms);
 #define ONLINE_MELEE 14
 #define LOCAL_MELEE 0      /* (a local melee: what a Local Wireless room's rollback fight is set up as, #181) */
 #define PAD_FRAME_CTRL 0x71052C50F0ull   /* (13.0.5: the pad frame controller's pointer; +0x8 its mode: hle_online_delay.c PAD_CTRL) */
@@ -5816,7 +5817,7 @@ static int online_setup_try(u64 st) {
         peers = lw_room_others(seen, 8);
         if (!peers) { fprintf(stderr, "[rb] online: a match of melee mode %u (not an Online one, no Local Wireless room): played here alone\n", mode); return 0; }
         what = "a Local Wireless room's match";
-    } else peers = net_recent_peers(seen, 8, 30000);
+    } else peers = net_match_peers(seen, 8, 30000, 5000);   /* (not the last match's opponent too: a 1v1 set up within 30 s of the last counted 3 players and lost its rollback) */
     if (!readable(st, 0x460)) return 0;
     if (peers != 1) {
         fprintf(stderr, "[rb] online: %s with %d other players' games: left to the game's own netcode (rollback plays 2)\n", what, peers);

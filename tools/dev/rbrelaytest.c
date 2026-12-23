@@ -20,6 +20,7 @@
  *                          (rbl_relay_online: this game player P, the other at address PEER): "online OK NUMBER"
  *   offline                the Online match over (rbl_relay_online_end): "offline NUMBER" (-1)
  *   note IP / recent MS    net_note_peer (as hle_net.c for each datagram sent) / net_recent_peers: "recent N IP..."
+ *   match MS APART         net_match_peers: "match N IP..."
  *   hello SECS             the handshake: "hello OK PLAYER" or "hello FAIL ..."
  *   pads N SECS            PADS for frames 1..N both ways (two players): "pads OK GOT BAD" or "pads FAIL ..."
  *   stats                  "stats OUT_DATA OUT_LOBBY IN_DIRECT IN_RELAYED IN_LOBBY SENT RECEIVED DROPPED"
@@ -246,13 +247,13 @@ int main(void) {
             rbl_relay_online_end();
             say("offline %d", rbl_relay_number());
         } else if (!strcmp(what, "note") && sscanf(line, "note %u", &u1) == 1) { net_note_peer(u1); say("ok"); }
-        else if (!strcmp(what, "recent") && sscanf(line, "recent %u", &u1) == 1) {
+        else if ((!strcmp(what, "recent") && sscanf(line, "recent %u", &u1) == 1) || (!strcmp(what, "match") && sscanf(line, "match %u %u", &u1, &u2) == 2)) {
             u32 r[8];
-            int n = net_recent_peers(r, 8, u1);
+            int n = *what == 'r' ? net_recent_peers(r, 8, u1) : net_match_peers(r, 8, u1, u2);
             char t[160] = "";
             size_t k = 0;
             for (int i = 0; i < n; i++) k += (size_t)snprintf(t + k, sizeof t - k, " %u", r[i]);
-            say("recent %d%s", n, t);
+            say("%s %d%s", what, n, t);
         } else if (!strcmp(what, "number") && sscanf(line, "number %lf", &secs) == 1) {
             u64 end = deadline(secs);
             int p = -1;

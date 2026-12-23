@@ -171,6 +171,9 @@ int net_room_members(u32 *out, int max);
  * straight). Most recent first, those of the last `within_ms` only. */
 void net_note_peer(u32 ip);
 int net_recent_peers(u32 *out, int max, u32 within_ms);
+/* ... and of those, the ones it still sent to `apart_ms` or less before the newest one: Pia sends to all players of a match all
+ * the time, so the last match's opponent, long quiet, is not one of this match's players. */
+int net_match_peers(u32 *out, int max, u32 within_ms, u32 apart_ms);
 typedef struct NetRbCounts { long long out_data, out_lobby, in_direct, in_relayed, in_lobby; } NetRbCounts;
 void net_rb_counts(NetRbCounts *out);
 
