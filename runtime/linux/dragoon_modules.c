@@ -101,6 +101,7 @@ const RtModule *dragoon_module(const char *path, char *why, size_t n) {
         if (replaced[i].original == BY_ADDRESS) {
             *row->orig = dragoon_original(addr);
             if (!rb_on && only_for_rollback(addr)) continue;
+            if (!rb_on && addr == 0x71038fec40) dragoon_leaf((GuestFn *)fn);   /* (one step of the Lua collector) */
         }
         if (fn == (RtGameFn *)hle_wrap__ZN2nn2os13GetSystemTickEv || fn == (RtGameFn *)hle_wrap_nnosGetSystemTick) {
             funcs[count++] = (RtFunc){addr, dragoon_tick};

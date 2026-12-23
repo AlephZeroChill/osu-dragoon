@@ -14,6 +14,7 @@ void rb_tree_node(Cpu *c, GuestFn *orig);               /* the task tree's walk 
 void rb_rand_draw(Cpu *c, GuestFn *orig, int which);    /* the script random generators (0 rand, 1 randf) */
 int rb_skipf(Cpu *c, int which);                        /* a re-run frame leaves this function out (SSBU_RB_SKIPF) */
 void rb_gc_step(Cpu *c, GuestFn *orig);                 /* the Lua collector's step (SSBU_RB_GC_RERUN) */
+extern int rb_on;
 
 /* FUN 0x7103549720: kicks the task workers. Right after the main loop's call to it returns is
  * the safe point where states are saved and loaded. */
@@ -83,7 +84,18 @@ HLE_WRAP(710375f020) { if (rb_skipf(c, 5)) return; f_710375f020_orig(c); }
 /* FUN 0x71038fec40: one step of the Lua garbage collector. The main loop calls it again and again (return address
  * 0x71037480c0) while its frame has time left: hle_rb_core.c rb_gc_step times it, and can leave it out of re-run frames. */
 /* signature: 16 words, sha256 cf7b0b812eb864d3 */
-HLE_WRAP(71038fec40) { rb_gc_step(c, f_71038fec40_orig); }
+HLE_WRAP(71038fec40) {
+    if (rb_on) { rb_gc_step(c, f_71038fec40_orig); return; }
+    /* The loop gives the collector up to 1 ms (x20, in nanoseconds) if the frame has 5 of its 16.7 left: a sixteenth. But a
+     * frame without a limit (SSBU_SPEED=0) takes 2 or 3 ms in all, and the collector had a third of that. So it gets a
+     * sixteenth of the time since the last frame: as ever at 60 a second. x23 is when the loop began, negated. */
+    static u64 began, most;
+    if (c->x[30] == 0x71037480c0ull) {
+        if (c->x[23] != began) { most = (began - c->x[23]) / 16; began = c->x[23]; }
+        if (c->x[20] > most) c->x[20] = most;
+    }
+    WRAPPED_LAST(c, 71038fec40);
+}
 
 /* FUN 0x7103725030: walks the game's task tree once per logic step (SSBU_RB_TREE=1 times it). */
 /* signature: 16 words, sha256 de9e1982b7c954d4 */

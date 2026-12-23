@@ -183,6 +183,48 @@ class RollbackWrappers(unittest.TestCase):
         # (a new one: does it do anything without rollback? If not, it belongs into only_for_rollback. The collector's step does)
         self.assertEqual(sorted(left_out + ["71038fec40"]), sorted(there))
 
+    @unittest.skipUnless(shutil.which("clang"), "needs clang")
+    def test_the_collectors_share(self):
+        """The main loop's limit for the Lua collector: 1 ms at 60 frames a second, and less when frames are shorter."""
+        function = re.search(r"^HLE_WRAP\(71038fec40\) \{.*?^\}", self.wraps, re.M | re.S).group()
+        with tempfile.TemporaryDirectory(prefix="opensmash-dragoon-") as folder:
+            source, program = os.path.join(folder, "share.c"), os.path.join(folder, "share")
+            with open(source, "w", encoding="utf-8") as f:
+                f.write("""#include <stdio.h>
+typedef unsigned long long u64;
+typedef struct Cpu { u64 x[31]; } Cpu;
+typedef void GuestFn(Cpu *);
+int rb_on;
+static int steps, for_rollback;
+static void f_71038fec40_orig(Cpu *c) { steps++; }
+static void rb_gc_step(Cpu *c, GuestFn *orig) { for_rollback++; }
+#define HLE_WRAP(addr) static void step(Cpu *c)
+#define WRAPPED_LAST(c, addr) f_##addr##_orig(c)
+""" + function + """
+int main(void) {
+    Cpu c = {0};
+    u64 now = 5000000000ull, frames[] = {0, 16666667, 16666667, 2500000, 2500000, 50000000, 16666667};
+    for (int i = 0; i < 7; i++) {
+        now += frames[i];
+        c.x[30] = 0x71037480c0ull;
+        c.x[23] = -now;
+        c.x[20] = 1000000;   /* the loop keeps it for all steps of a frame */
+        for (int k = 0; k < 3; k++) step(&c);
+        if (i) printf("%llu ", c.x[20]);
+    }
+    c.x[30] = 0x7103000000ull;   /* another caller: its register is its own */
+    c.x[20] = 77777777;
+    step(&c);
+    printf("%llu %d %d ", c.x[20], steps, for_rollback);
+    rb_on = 1;
+    step(&c);
+    printf("%d %d\\n", steps, for_rollback);
+}
+""")
+            subprocess.run(["clang", "-w", source, "-o", program], check=True)
+            r = subprocess.run([program], capture_output=True, text=True)
+        self.assertEqual(r.stdout, "1000000 1000000 156250 156250 1000000 1000000 77777777 22 0 22 1\n")
+
 
 @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("clang"), "needs Linux and clang")
 class WindowClosed(unittest.TestCase):
