@@ -41,6 +41,12 @@ static int only_for_rollback(u64 addr) {
     for (u32 i = 0; i < sizeof ALL / sizeof *ALL; i++) if (ALL[i] == addr) return 1;
     return 0;
 }
+/* Two of them work without rollback too: pictures drawn sooner (hle_latency.c: SSBU_DRAW_LATE). */
+static int for_pictures_too(u64 addr) {
+    if (addr != 0x7103549720 && addr != 0x7103725030) return 0;
+    const char *late = getenv("SSBU_DRAW_LATE");
+    return !(late && *late == '0');
+}
 
 static RtGameFn *native(const char *name, const RtGameFunc **row) {
     *row = NULL;
@@ -101,7 +107,7 @@ const RtModule *dragoon_module(const char *path, char *why, size_t n) {
         if (!fn) { snprintf(why, n, "this program has no %s: run tools/dragoon.py again", strings + replaced[i].native); return NULL; }
         if (replaced[i].original == BY_ADDRESS) {
             *row->orig = dragoon_original(addr);
-            if (!rb_on && only_for_rollback(addr)) continue;
+            if (!rb_on && only_for_rollback(addr) && !for_pictures_too(addr)) continue;
             if (!rb_on && addr == 0x71038fec40) dragoon_leaf((GuestFn *)fn);   /* (one step of the Lua collector) */
         }
         if (fn == (RtGameFn *)hle_wrap__ZN2nn2os13GetSystemTickEv || fn == (RtGameFn *)hle_wrap_nnosGetSystemTick) {

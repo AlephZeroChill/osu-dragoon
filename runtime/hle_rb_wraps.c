@@ -16,10 +16,17 @@ int rb_skipf(Cpu *c, int which);                        /* a re-run frame leaves
 void rb_gc_step(Cpu *c, GuestFn *orig);                 /* the Lua collector's step (SSBU_RB_GC_RERUN) */
 extern int rb_on;
 
+int draw_late_kick(Cpu *c);                                      /* (hle_latency.c: SSBU_DRAW_LATE) */
+void draw_late_run(Cpu *c, u64 lr, void (*kick)(Cpu *));
+
 /* FUN 0x7103549720: kicks the task workers. Right after the main loop's call to it returns is
  * the safe point where states are saved and loaded. */
 /* signature: 16 words, sha256 d1a578dd945f0fbd */
-HLE_WRAP(7103549720) { rb_job_kick(c, f_7103549720_orig); }
+HLE_WRAP(7103549720) {
+    if (draw_late_kick(c)) return;
+    rb_job_kick(c, f_7103549720_orig);
+}
+static void kick_now(Cpu *c) { rb_job_kick(c, f_7103549720_orig); }
 
 /* The main loop's presentation callees, by group (SSBU_RB_LITE): each returns `ret` when a
  * re-run frame leaves it out. 1 camera, 2 UI, 4 lighting, 8 render layers, 16 recorder,
@@ -99,7 +106,11 @@ HLE_WRAP(71038fec40) {
 
 /* FUN 0x7103725030: walks the game's task tree once per logic step (SSBU_RB_TREE=1 times it). */
 /* signature: 16 words, sha256 de9e1982b7c954d4 */
-HLE_WRAP(7103725030) { rb_tree_node(c, f_7103725030_orig); }
+HLE_WRAP(7103725030) {
+    u64 lr = c->x[30];
+    rb_tree_node(c, f_7103725030_orig);
+    draw_late_run(c, lr, kick_now);
+}
 
 /* app::sv_math::rand(Hash40, int) and randf(Hash40, float): who draws at a fight's start (the log). */
 /* signature: 16 words, sha256 c552e251ac052f88 */
