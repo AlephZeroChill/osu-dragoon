@@ -1167,7 +1167,9 @@ static void catch_done(u32 key, double ms) {
     auto_cost_catch(ms);   /* (0.6.0 Auto delay v5) */
     if (catch_depth > 0 && ms > catch_load_ms) net_sp_cr += ((ms - catch_load_ms) / catch_depth - net_sp_cr) * 0.05;   /* (the saves' spacing) */
     if (ms > 1000.0 / 60) catch_over++;
-    if (ms < slow || catch_lines >= 40) return;
+    static int lines_max = -1;
+    if (lines_max < 0) { const char *e = getenv("SSBU_RB_CATCH_LINES"); lines_max = e && *e ? atoi(e) : 40; }
+    if (ms < slow || catch_lines >= lines_max) return;
     catch_lines++;
     char t[256] = ""; size_t k = 0;
     for (int i = 1; i <= catch_n && k < sizeof t - 12; i++) k += snprintf(t + k, sizeof t - k, " %.1f", catch_at[i] - catch_at[i - 1]);
@@ -2827,7 +2829,15 @@ static void net_step(Cpu *c, u64 frame) {
             static int every = -1;
             if (every < 0) { const char *e = getenv("SSBU_RB_RERUN_GUESS_EVERY"); every = e && *e ? atoi(e) : 0; }
             static int anchor_left = -1;
-            if (anchor_left < 0) { const char *e = getenv("SSBU_RB_RERUN_ANCHOR_LEFT"); anchor_left = e && *e ? atoi(e) : 1 << 30; }
+            if (anchor_left < 0) {
+                const char *e = getenv("SSBU_RB_RERUN_ANCHOR_LEFT");
+#ifdef SSBU_DRAGOON
+                const int usual = rt_marks ? 1 : (1 << 30);
+#else
+                const int usual = 1 << 30;
+#endif
+                anchor_left = e && *e ? atoi(e) : usual;
+            }
             if (key < low) { keep = 0; net_rerun_left++; }   /* (its next pad is real) */
             else if (rb_ring_count() && rb_ring_tag(0) == key) { keep = 0; net_rerun_left++; }   /* (its logic frame's state already kept: #181's one a logic frame) */
             else if (!rb_ring_count() || rb_ring_tag(0) > key) keep = 1;
