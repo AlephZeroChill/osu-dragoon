@@ -57,6 +57,14 @@ int rb_online_match_reported(void) { return 0; }   /* (hle_online_delay.c) */
 int rb_online_self_cut(void) { return 0; }    /* (hle_online_delay.c) */
 int rb_mastery_take(MatchMastery *out, int me) { (void)me; memset(out, 0, sizeof *out); return 0; }   /* (hle_online_delay.c: no fight read here) */
 int rb_gn_fight_over(void) { return -1; }   /* (hle_online_delay.c, #686: no fight read here) */
+int rb_solo_on(void) { return 0; }            /* (hle_online_delay.c, hle_rb_wraps.c: hle_rb_solo.h) */
+int rb_solo_step_before(u64 self) { (void)self; return 0; }
+void rb_solo_step_after(u64 self) { (void)self; }
+int rb_solo_step_again(u64 self) { (void)self; return 0; }
+int rb_solo_release(Cpu *c, GuestFn *orig) { (void)c; (void)orig; return 0; }
+int rb_solo_handler(Cpu *c) { (void)c; return 0; }
+int rb_solo_pad(Cpu *c) { (void)c; return 0; }
+void rb_solo_packet(Cpu *c, GuestFn *orig) { orig(c); }
 #else
 #define _CRT_SECURE_NO_WARNINGS
 #include <stdio.h>
@@ -214,6 +222,17 @@ static int net_leftover;
 static int net_online, online_match;              /* (SSBU_RB_NET=online: defined with its section below) */
 static void online_forget(const char *why);
 static void online_here(void);
+/* (an Online match on the game's own netcode, played with rollback on this game alone: hle_rb_solo.h) */
+static int solo_armed, solo_live;                 /* the match set up now is one; its fight runs */
+static int solo_loaded;                           /* a state was loaded since the netcode's last release */
+static u32 solo_done, solo_loading;               /* the frames it ran (the key of a safe point); those of the state being loaded */
+static int solo_own = -1;                         /* this game's player, as hle_rb_net.c numbers them */
+static int solo_fight(int on);
+static void solo_seed(void);
+static void solo_frame(u32 key);
+static void solo_idle(void);
+static int solo_players(void);
+static int solo_pre(void);
 static int fight_flag(void) {
     static u64 inst = 1;
     if (inst == 1) {
@@ -227,7 +246,7 @@ static int fight_flag(void) {
 static int fight_on(void) {
     int on = fight_flag();
     if (net_mode == 2) {
-        if (!net_armed) return 0;
+        if (!net_armed) return solo_fight(on);
         /* (Online mode: a fight with no set-up of its own - Quickplay's next game with the same player reuses the match
          * block, the game's own records back in it - is the game's own netcode's, on both games alike) */
         if (net_online && !online_match && on) { online_forget("a fight with no set-up of its own (a rematch): the game's own netcode plays it"); net_armed = 0; return 0; }
@@ -338,6 +357,8 @@ static void ms_fight_start(void);   /* (OpenSmash mastery points: what this game
 static void ms_fight_end(void);
 static void auto_cost_fight_end(void);   /* (0.6.0 Auto delay v5: this PC's rollback cost, below) */
 static void ms_gn_frame(void);
+static int ms_gn;
+static void ms_gn_end(void);
 static void ms_sample(void);
 static void safe_point(Cpu *c, uintptr_t sp) {
     S.points++;
@@ -345,7 +366,7 @@ static void safe_point(Cpu *c, uintptr_t sp) {
     if (!on) {
         if (!S.in_fight) ms_gn_frame();   /* (#686: a fight of the game's own netcode, read for its mastery) */
         if (S.in_fight) {
-            ms_fight_end();   /* (before the match's report: online_restore) */
+            if (ms_gn) ms_gn_end(); else ms_fight_end();   /* (before the match's report: online_restore) */
             int hold = sd_hold_begin(c);   /* (a tie: the match goes on with a sudden death, the same match's next fight) */
             summary(hold ? "fight over (a sudden death may follow)" : "fight over"); S.in_fight = 0; rb_pin(0); gc_skipf_summary();
             { void perf_rb_fight(int desyncs); perf_rb_fight(net_mode == 2 ? (int)net_desyncs : 0); }   /* (debug_perf_session.c) */
@@ -353,7 +374,7 @@ static void safe_point(Cpu *c, uintptr_t sp) {
             if (!hold) online_restore();   /* (an Online match: the game's own set-up back for its results) */
             { void rb_state_map_fight(int on); rb_state_map_fight(0); }   /* (hle_rb_state.c: the alias area writable again) */
             ra_fight_over();   /* (before the catch-up's end below: run-ahead's hidden frame is not one) */
-            if (net_mode == 2 && !hold) net_left_send();   /* (the others stop waiting for this game's pads: v0.9) */
+            if (net_mode == 2 && net_armed && !hold) net_left_send();   /* (the others stop waiting for this game's pads: v0.9) */
             /* (the other players' name tags out of this PC's list now: the game saves its list as the results come,
              * and a slot put back only after them had been saved with the friend's tag in it - gc2: 3 copies) */
             if (!hold) tag_restore("the fight is over");
@@ -390,6 +411,7 @@ static void safe_point(Cpu *c, uintptr_t sp) {
         summary("fight start");   /* (clears the window; its numbers are all zero) */
         if (net_mode == 2) net_gone_reset();
         online_fight_start();
+        if (solo_live) ms_gn = 1;
         ms_fight_start();
         S.sp_same = 0;
     } else if (S.last_t) {
@@ -419,7 +441,7 @@ static void safe_point(Cpu *c, uintptr_t sp) {
         kernel_rb_census(c->thread, &alive, &waiting, &sleeping, busy, 16, &nbusy);
         waited = now_ms() - t0;
         if (!nbusy || waited >= quiet_limit_ms || rb_fast > 0 || ra_engaged || S.idle) break;   /* (no waiting in the frames of a catch-up or of run-ahead: M1's measure only) */
-        if (!early) { early = 1; early_pass(c, save_comes(pr_sp_lf)); }
+        if (!early) { early = 1; early_pass(c, save_comes(solo_live ? solo_done : pr_sp_lf)); }
         SwitchToThread();
     }
     if (early) early_pass(c, 0);
@@ -521,7 +543,12 @@ static int logic_frame_new(u32 key) {
     lf_last = key;
     return n;
 }
-static void logic_frame_loaded(void) { lf_fight = S.fights; lf_last = ld32(LOGIC_FRAME); }
+/* (a safe point's key: the logic frame; hle_rb_solo.h counts the frames itself) */
+static u32 key_now(void) { return solo_live ? solo_done : ld32(LOGIC_FRAME); }
+static void logic_frame_loaded(void) {
+    if (solo_live) { solo_done = solo_loading; solo_loaded = 1; }
+    lf_fight = S.fights; lf_last = key_now();
+}
 
 static void test_input_parse(void) {
     ntin = 0;
@@ -606,6 +633,7 @@ void rb_pad(u32 id, u64 *buttons, i32 *lx, i32 *ly, i32 *rx, i32 *ry, i32 *lt, i
     /* (v0.9.3: only in an online fight - Training, or the controls screen's test fight, played here alone, pauses as
      * offline: + was taken there too, and Training has no other way out) */
     if (net_mode == 2 && net_armed) *buttons &= ~(1ull << 10);
+    else if (solo_live) return;   /* (the pads now: the game's own netcode numbers them, rb_solo_pad) */
     else if (rb_paused()) return;
     if (net_mode == 2 && net_armed && (int)id == net_local) {   /* (this game's own player's pad, as read here: net_report) */
         InterlockedIncrement64(&own_reads);
@@ -681,7 +709,7 @@ int rb_pad_sampling(u64 *sampling) {
      * goes up whichever way it is counted next) */
     {   extern volatile LONG rt_refresh_mult;
         if (rt_refresh_mult > 1) { *sampling = (u64)InterlockedIncrement64(&rb_sampling); return 1; } }
-    if (!S.in_fight) { *sampling = (u64)InterlockedIncrement64(&rb_sampling); return 1; }
+    if (!S.in_fight || solo_live) { *sampling = (u64)InterlockedIncrement64(&rb_sampling); return 1; }
     /* (offline, paused: on by one a frame, so the game sees each new press; never back after: the count stays) */
     if (net_mode != 2) rb_paused();
     *sampling = (u64)rb_sampling_base + ld32(LOGIC_FRAME) + (net_mode != 2 ? (u64)pz_extra : 0);
@@ -1113,7 +1141,7 @@ static void auto_cost_catch(double ms) {                /* (catch_done) a catch-
     auto_catch_h[b < 0 ? 0 : b >= AUTO_CATCH_BUCKETS ? AUTO_CATCH_BUCKETS - 1 : b]++; auto_catch_n++;
 }
 static void auto_cost_fight_end(void) {                 /* (a fight is over) its catch-ups' p99 -> the remembered cost, saved */
-    if (net_mode != 2) { memset(auto_catch_h, 0, sizeof auto_catch_h); auto_catch_n = 0; return; }
+    if (net_mode != 2 || !net_armed) { memset(auto_catch_h, 0, sizeof auto_catch_h); auto_catch_n = 0; return; }   /* (nor a fight with rollback here alone) */
     double p99 = -1;
     if (auto_catch_n > 0) {
         long long want = (long long)((double)auto_catch_n * 0.99), sum = 0;   /* (as debug_perf_session.c's pct) */
@@ -1570,8 +1598,9 @@ static int net_hello_heard(const RbnHello *h) {
 static u32 net_remote_low(void) {
     if (net_mode != 2) return rbn_remote_newest(1);
     u32 low = ~0u;
-    for (int p = 0; p < net_n; p++) {
-        if (p == net_local || rbn_gone_known(p)) continue;   /* (gone: all its pads known) */
+    const int n = solo_live ? solo_players() : net_n, own = solo_live ? solo_own : net_local;
+    for (int p = 0; p < n; p++) {
+        if (p == own || rbn_gone_known(p)) continue;   /* (gone: all its pads known) */
         if (rbn_remote_newest(p) < low) low = rbn_remote_newest(p);
     }
     return low == ~0u ? 0 : low;
@@ -2395,8 +2424,9 @@ static void io_note_wait(double ms) { io_wait_sum += ms; if (ms > io_wait_max) i
 /* (every other player still in the fight: a gone one's pads are all decided) */
 static u32 io_remote_low(void) {
     u32 low = ~0u;
-    for (int p = 0; p < net_n; p++) {
-        if (p == net_local || rbn_gone_after(p)) continue;
+    const int n = solo_live ? solo_players() : net_n, own = solo_live ? solo_own : net_local;
+    for (int p = 0; p < n; p++) {
+        if (p == own || rbn_gone_after(p)) continue;
         if (rbn_remote_newest(p) < low) low = rbn_remote_newest(p);
     }
     return low;
@@ -2427,7 +2457,7 @@ static int rb_io_enter(void *kthread, const char *what) {
         double t0 = now_ms(), last = t0;
         io_inline++;
         if (rb_fast <= 0 && io_peer_silent()) io_said_silent(sp, what);
-        else if (rb_fast <= 0)
+        else if (rb_fast <= 0 && !solo_live)   /* (there the pads come with the game's own frames: nothing to wait for here) */
             while (!io_confirmed(sp + 1) && now_ms() - t0 < io_max_ms) {
                 u32 mm = rbn_peek_mismatch();
                 if (mm && mm <= sp + 1) break;   /* (a wrong guess: its rollback cannot run mid-frame) */
@@ -2525,7 +2555,7 @@ static void rb_io_gate(u32 key) {
         ReleaseSRWLockExclusive(&io_lock);
         if (done || late) break;
         Sleep(0); io_beat();
-        if (now_ms() - last > 16) { net_receive(key); net_send(key); last = now_ms(); }
+        if (!solo_live && now_ms() - last > 16) { net_receive(key); net_send(key); last = now_ms(); }
     }
     /* (and a state saved at the next safe point, after the event, whatever the pads: the next wrong guess loads the newest
      * state before it, and without this one that was a state from before the event - the pads being real, the safe points
@@ -2590,7 +2620,7 @@ static void net_step(Cpu *c, u64 frame) {
     if (bn_was_real) { gc_catch_tick = 0; gc_frame_ms = 0; }   /* (rb_gc_step) */
     pace_spin();
     if (rb_fast > 0) pace_excused = 1;   /* (a catch-up's frames, the one that ends it too, are not timed) */
-    u32 key = ld32(LOGIC_FRAME);
+    u32 key = key_now();
     bn_mark("sp", key);
     int lf_new = logic_frame_new(key);
     static long long net_fight = -1;
@@ -2599,15 +2629,16 @@ static void net_step(Cpu *c, u64 frame) {
         if (!net_got) { net_got = calloc(1u << 20, 1); net_final = calloc(1u << 20, sizeof *net_final); }
         else { memset(net_got, 0, 1u << 20); memset(net_final, 0, (1u << 20) * sizeof *net_final); }
         if (net_delay < 0) { net_delay = 2; net_delay_how = NET_DELAY_FIXED; fprintf(stderr, "[rb] net mode: no input delay agreed (no handshake): 2\n"); }
-        if (net_mode == 2) {
+        if (net_mode == 2 && !solo_live) {
             int measured = 0;
             for (int p = 0; p < RBN_PLAYERS; p++) measured |= hs_rtt_n[p] > 0;
             fprintf(stderr, "[rb] net mode: %d players, this game player %d; input delay %d this fight%s\n", net_n, net_local + 1, net_delay,
                     measured ? "" : " (no round trip measured)");
         }
-        net_own_delay = net_mode == 2 ? own_delay_pick() : net_delay;
-        if (net_own_delay != net_delay) fprintf(stderr, "[rb] net mode: this game's own input delay %d (the setting; agreed: %d)\n", net_own_delay, net_delay);
-        rbn_reset(net_mode == 2 ? net_n : 2, net_mode == 2 ? net_local : 0, net_own_delay);
+        if (!solo_live) net_own_delay = net_mode == 2 ? own_delay_pick() : net_delay;
+        if (net_own_delay != net_delay && !solo_live) fprintf(stderr, "[rb] net mode: this game's own input delay %d (the setting; agreed: %d)\n", net_own_delay, net_delay);
+        if (solo_live) { rbn_reset(solo_players(), solo_own, 0); solo_seed(); }
+        else rbn_reset(net_mode == 2 ? net_n : 2, net_mode == 2 ? net_local : 0, net_own_delay);
         if (net_mode == 2) {
             /* (#389) The states kept reach back as far as a RESYNC must go: to the frame after the last one both games
              * hashed alike, which a game learns a round trip plus the input delay after playing it. A ring of
@@ -2673,7 +2704,7 @@ static void net_step(Cpu *c, u64 frame) {
         fprintf(stderr, "[rb] loop mode: fight starts at logic frame %u\n", key);
         bn_fight_start();
         rb_pin(1);
-        if (net_mode == 2) fprintf(stderr, "[rb] net mode: the match seed %s (%016llx)\n", hs_agreed ? "was agreed" : "was NOT agreed: the start may differ", (unsigned long long)hs_seed);
+        if (net_mode == 2 && !solo_live) fprintf(stderr, "[rb] net mode: the match seed %s (%016llx)\n", hs_agreed ? "was agreed" : "was NOT agreed: the start may differ", (unsigned long long)hs_seed);
         /* SSBU_RB_SEED=<n>: the 9 script random generators (4 state words and a call count each) set
          * from <n> now, so two fights can start alike (two runs differed from frame 0: loop2). A
          * stand-in for step 3's handshake, which agrees on a seed between two PCs. */
@@ -2736,7 +2767,8 @@ static void net_step(Cpu *c, u64 frame) {
         static int catch_hash = -1;
         if (catch_hash < 0) { const char *e = getenv("SSBU_RB_CATCH_HASH"); catch_hash = !(e && *e == '0'); }   /* (0: as before, first passes only) */
         int catch_final = catch_hash && rb_fast > 0 && key >= catch_hash_from && key <= conf && (key % 4 == 0 || key == conf);
-        if ((rb_fast <= 0 || catch_final) && !net_done && key % (u32)net_every == 0 && lf_new) {
+        int solo_ok = !solo_live || (key <= conf && !rbn_peek_mismatch());
+        if (((rb_fast <= 0 && solo_ok) || catch_final) && !net_done && key % (u32)net_every == 0 && lf_new) {
             /* the fighters and the generators, all but generator 1: something outside the fight (on Final
              * Destination; its background?) draws from it every other frame, starting at a different frame
              * each run, while the fighters stay the same to the last bit (dbg1-3, seed6: 30 s alike) */
@@ -2828,7 +2860,7 @@ static void net_step(Cpu *c, u64 frame) {
     /* (the pads come since the last frame first: at 40 ms round trip and delay 2 the peer's pad for key + 1 came some
      * 0.2 frame after this safe point, just too late to leave the save out - 24 of 1080 left out - though no guess
      * was ever wrong) */
-    if (lazy && rb_fast <= 0 && net_mode == 2) net_receive(key);
+    if (lazy && rb_fast <= 0 && net_mode == 2 && !solo_live) net_receive(key);
     /* (round 4, the loop mode - the bench's: its pads were "received" only after the save below, so the safe point that
      * finds a wrong guess first saved the state built on it, 8 ms, and loaded an older one at once: two saves in every
      * tick with a rollback where a networked fight, which receives first (the line above), pays one. Now the loop
@@ -2906,7 +2938,7 @@ static void net_step(Cpu *c, u64 frame) {
         if (r == 2) {
             rb_io_loaded();
             rb_load_anyframe = 0; lite_in_post = 1;
-            logic_frame_loaded(); catch_total = pending_fast; rb_fast = pending_fast; catch_from = ld32(LOGIC_FRAME);
+            logic_frame_loaded(); catch_total = pending_fast; rb_fast = pending_fast; catch_from = key_now();
             catch_depth = (int)pending_fast; catch_n = 0; catch_at[0] = now_ms(); catch_load_ms = catch_at[0] - ring_load_t0;
             if (bn_on_ > 0) bn_load += catch_load_ms;
             return;
@@ -2915,7 +2947,12 @@ static void net_step(Cpu *c, u64 frame) {
         if (r == 1) net_saves_made++; else net_saves_refused++;
     }
     if (rb_fast > 0) return;
-    if (net_mode == 2) {
+    if (solo_live) {
+        pace_frame(key, lf_new, now_ms());
+        solo_frame(key);
+        pace_end_ms = now_ms();
+        perf_frame_start();
+    } else if (net_mode == 2) {
         pace_frame(key, lf_new, now_ms());   /* (after the save: this PC's own saves are part of its frame) */
         /* this game's pad for the frame `delay` on; the peer's that came; ours to the peer; then the next
          * frame waits while it would run too far ahead of the peer's pads, or for the frame advantage */
@@ -3051,7 +3088,7 @@ static void net_rollback(Cpu *c, u64 frame, u32 key, u32 m) {
             fprintf(stderr, "[rb] net mode: ROLLBACK IMPOSSIBLE: a wrong guess at logic frame %u found no state before it (this game at %u, the oldest state kept %u): "
                     "this game goes on from that guess; the hashes will show the games apart, and a resync can go back only as far as the states kept\n",
                     m, key, rb_ring_count() ? rb_ring_tag(rb_ring_count() - 1) : 0);
-        rb_release_held(); return;
+        rb_release_held(); if (solo_live) rbn_put_mismatch(m); return;
     }
     if (net_resync_pending && m == net_resync_last && net_resync_min && found < net_resync_min) {
         net_resync_pending = 0; net_resync_impossible++; if (net_resync_same > 0) net_resync_same--; net_resync_hopeless = m + 1;   /* (nothing ran again: no try; and none to that frame will run) */
@@ -3078,6 +3115,7 @@ static void net_rollback(Cpu *c, u64 frame, u32 key, u32 m) {
         if (!profiled && e && atof(e) > 0) { profiled = 1; profile_start_gated(atof(e)); } }
     rb_hist_add(key, found, 0);
     rb_catchup = 1;
+    solo_loading = found;
     rb_load_age(c, frame, age);   /* (returns only if refused) */
     net_rollbacks--; net_rerun -= depth; net_depth[depth < 15 ? depth : 15]--;
     /* M7: refused (a thread on another fiber than at that save, even after waiting): an older state may have had
@@ -3090,6 +3128,7 @@ static void net_rollback(Cpu *c, u64 frame, u32 key, u32 m) {
         for (u32 f = tag + 1; f <= key; f++) if (f - net_key0 < 1u << 20) net_final[f - net_key0] = 0;
         pending_fast = d;
         rb_hist_add(key, tag, 1);
+        solo_loading = tag;
         rb_load_age(c, frame, older);   /* (returns only if refused) */
         net_rollbacks--; net_rerun -= d; net_depth[d < 15 ? d : 15]--; net_older--;
     }
@@ -3126,7 +3165,7 @@ void rb_wait_point(Cpu *c) {
         if (u && atof(u) > 0) gap_ms = atof(u) / 1000.0;
         if (getenv("SSBU_RB_TEST_IGNORE") || getenv("SSBU_RB_TEST_REFUSE") || getenv("SSBU_RB_TEST_DROP")) on = 0;   /* (those count safe points) */
     }
-    if (!on || !rb_on || !S.in_fight || !net_mode || (net_mode == 2 && !net_armed) || rb_fast > 0 || rb_catchup || !we_sp_ok || !net_got || net_done) return;
+    if (!on || !rb_on || !S.in_fight || !net_mode || (net_mode == 2 && !net_armed && !solo_live) || rb_fast > 0 || rb_catchup || !we_sp_ok || !net_got || net_done) return;
     if (GetCurrentThreadId() != S.thread || c->thread != rb_main_kthread || net_resync_pending || ra_engaged) return;
     if (kind == 2) {
         static long long looked;
@@ -3137,6 +3176,7 @@ void rb_wait_point(Cpu *c) {
         if (now - last < gap_ms) return;
         last = now;
     }
+    if (solo_live) return;   /* (its pads come with the game's own frames: rolled back at the pad handler, rb_solo_handler) */
     u32 key = we_sp_key + 1, lf = ld32(LOGIC_FRAME);
     if (lf != key && lf != we_sp_key) return;   /* (the logic frame stands still or jumped: left to the safe point) */
     rb_we_n[2]++;
@@ -4027,7 +4067,7 @@ extern double rb_park_quick_ms;   /* (hle_rb_state.c) */
 /* (pre_refreshed, pre_skipped, pre_last_ok: declared above net_pre_step) pre_last_ok: the frame since the set-up of the last copy taken, 0 none yet) */
 static void net_pre_fight(Cpu *c, u64 frame) {
     pre_frames++;
-    net_pre_step(c, frame);   /* (v0.9.4: in step with the others through the loading) */
+    if (!solo_armed) net_pre_step(c, frame);   /* (v0.9.4: in step with the others through the loading) */
     sm_pre_step(pre_frames);   /* (the GO! hitch: the state map on in the entrances) */
     /* (hj2: "fighters not yet" on every frame to GO! - the game gives the players their fighters at GO!, though the
      * fighters do their entrances before - so the barrier never came, and the whole copy stayed at GO!: 358 ms here,
@@ -4603,7 +4643,7 @@ static int net_spacing(void) {
 /* Whether logic frame `key`'s safe point will save, as far as can be told before it (savestates decides, once the last pads are
  * in): the early pass is for a save, and a load would have to undo it again. */
 static int save_comes(u32 key) {
-    if (!net_mode || !net_got || (net_mode == 2 && !net_armed)) return 1;
+    if (!net_mode || !net_got || (net_mode == 2 && !net_armed && !solo_live)) return 1;
     const u32 bad = rbn_peek_mismatch(), last = rb_ring_count() > 0 ? rb_ring_tag(0) : 0;
     const int every = net_spacing();
     if (bad && bad <= key) return 0;
@@ -4717,7 +4757,7 @@ static void savestates(Cpu *c, u64 frame) {
                     net_delay, net_lag_lo, net_lag_hi, net_loss, net_frames);
         }
     }
-    if (net_mode && S.in_fight && (net_mode != 2 || net_armed)) { net_step(c, frame); return; }
+    if (net_mode && S.in_fight && (net_mode != 2 || net_armed || solo_live)) { net_step(c, frame); return; }
     io_live = 0;   /* (SSBU_RB_IO_BARRIER: no fight safe points now) */
     /* (net mode: a fight that ended before <frames> still gets its report, and the whole fight is checked:
      * the launcher's 7200 is a floor, not a window - twopc8's report never came, its fight ending sooner) */
@@ -4735,6 +4775,7 @@ static void savestates(Cpu *c, u64 frame) {
      * about half the time (ssbu-recomp PR #116's handshake found the store: debug_mode.c). Outside fights,
      * with SSBU_RB_SEED, it is set from the seed at every safe point, so the set-up draws the same in both
      * games. (Until a handshake agrees on the seed between two PCs: the same SSBU_RB_SEED on both.) */
+    if (net_mode == 2 && !S.in_fight && net_online) solo_idle();
     if (net_mode == 2 && !S.in_fight) net_hello(0);
     if (net_mode == 2 && !S.in_fight && net_online && !online_match) online_here();
     if (net_mode == 2 && !S.in_fight) net_seed_global("menus");
@@ -4764,7 +4805,7 @@ static void savestates(Cpu *c, u64 frame) {
                 fprintf(stderr, "[rb] net mode, before the fight: frame %lld settled, %lld timed out (%.0f ms waited in all)%s\n",
                         settled, timed_out, settle_ms, nbusy ? ": a thread stayed busy" : "");
     }
-    if (net_mode == 2 && !S.in_fight && net_countdown) net_pre_fight(c, frame);   /* (the GO! freeze) */
+    if (net_mode == 2 && !S.in_fight && (net_countdown || solo_pre())) net_pre_fight(c, frame);   /* (the GO! freeze) */
     {   int ra_pre_point(Cpu *c, u64 frame);
         if (!S.in_fight && ra_pre_point(c, frame)) return; }
     if (net_mode == 2 && net_armed && !S.in_fight && !net_countdown && net_got) net_results_frame(c);   /* (the results screen; not after the controls screen's test fight: no match was set up) */
@@ -5111,6 +5152,7 @@ int net_match_peers(u32 *out, int max, u32 within_ms, u32 apart_ms);
 #define ARENA_MELEE 20     /* (a Battle Arena's match: set up by the ring's players' games as a Quickplay one is, its other
                             * players' games the Pia peers of the arena's gathering; its results go back to the arena) */
 #define ONLINE_WAIT_MS 15000.0
+#define ONLINE_WAIT_NEVER_MS 4000.0  /* (the wait while nothing at all was heard of it: its HERE goes out every 250 ms from the search on) */
 #define ONLINE_WAIT_MAX_MS 45000.0   /* (the wait while the other game's rollback is heard: online_setup) */
 #define ONLINE_HEARD_MS 3000.0
 static int online_match;   /* (the match set up now is an Online one played with rollback) */
@@ -5149,10 +5191,12 @@ static u64 fm_impl(void) {
 int rb_online_match_now(void) { return net_mode == 2 && net_online && online_match ? net_n : 0; }
 /* (ipc_vi.c, low_latency's hold) a fight of net mode under way - Online, a relay's or a direct link's - with no run-ahead:
  * the frames before its first safe point and after its end are left out (rb_on is fixed at boot, the hold follows this) */
-int rb_net_fight_now(void) { return net_mode == 2 && net_armed && S.in_fight && !ra_engaged; }
+int rb_net_fight_now(void) { return net_mode == 2 && (net_armed || solo_live) && S.in_fight && !ra_engaged; }
+static int solo_ping_view(NetPingView *v);
 /* (gpu_overlay.c, the render thread, twice a second) the ping overlay's numbers: players 0 outside an online rollback fight */
 int rb_net_ping_view(NetPingView *v) {
     memset(v, 0, sizeof *v);
+    if (solo_live) return solo_ping_view(v);
     int local = net_local, n = net_n;
     if (!(net_mode == 2 && net_armed && S.in_fight) || local < 0 || n < 2) return 0;
     if (n > NET_PING_PLAYERS) n = NET_PING_PLAYERS;
@@ -5162,6 +5206,7 @@ int rb_net_ping_view(NetPingView *v) {
     for (int p = 0; p < NET_PING_PLAYERS; p++) v->ms[p] = p >= n || p == local ? -2 : net_ping_shown(&ping_hist[p], t);
     return n;
 }
+#include "hle_rb_solo.h"
 static void online_fight_start(void) {
     if (!online_match) return;
     u64 impl = fm_impl();
@@ -5827,8 +5872,13 @@ static void online_here(void) {
 static int online_setup_try(u64 st);
 static int online_setup(u64 st) {
     /* (a match this game leaves to the game's own netcode: no HERE for a minute, so the other game does not wait on) */
+    solo_disarm();
     int ok = online_setup_try(st);
-    if (!ok) here_quiet_until = now_ms() + 60000.0;
+    if (!ok) {
+        u8 mode = ld8(MELEE_INFO);
+        here_quiet_until = now_ms() + 60000.0;
+        if (mode == ONLINE_MELEE || mode == ARENA_MELEE) solo_arm("this match is left to the game's own netcode");
+    }
     return ok;
 }
 static int online_setup_try(u64 st) {
@@ -5885,6 +5935,7 @@ static int online_setup_try(u64 st) {
         net_hello(1);
         if (hs_agreed) break;
         double waited = now_ms() - t0, heard = rbl_relay_heard_ago(seen[0]);
+        if (waited >= ONLINE_WAIT_NEVER_MS && heard > 1e11) break;
         if (waited >= ONLINE_WAIT_MS) {
             if (heard > ONLINE_HEARD_MS || waited >= ONLINE_WAIT_MAX_MS) break;
             if (!extended) {

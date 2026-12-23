@@ -34,13 +34,18 @@ int online_delay_setting(void) {
 
 int online_delay_last_auto(void) { return (int)last_auto; }
 
+/* the delay put in place of the game's, -1: none. With rollback on this game alone (hle_rb_solo.h) the game's stays, the
+ * other games counting on it, and the number chosen is what that rollback plays with */
+int rb_solo_on(void);
+static int delay_forced(void) { return rb_solo_on() ? -1 : online_delay_setting(); }
+
 /* signature: 16 words, sha256 c50efee7642ad370 */
 HLE_WRAP(71016cc940) {
     u64 self = c->x[0];
     f_71016cc940_orig(c);
     u8 game = ld8(self + 0x41);
     InterlockedExchange(&last_auto, game);
-    int want = online_delay_setting();
+    int want = delay_forced();
     if (want >= 0 && want != game) st8(self + 0x41, (u8)want);
     /* (a line when the choice changes, not at every call) */
     static int logged_game = -1, logged_want = -2;
@@ -473,7 +478,7 @@ HLE_WRAP(71016d7730) {
     static long calls;
     if (verbose < 0) { const char *v = getenv("SSBU_NET_DELAY_LOG"); verbose = v && v[0] == '1'; }
     u8 state = ld8(self + 0x62), game = ld8(self + 0x41);
-    int want = online_delay_setting();
+    int want = delay_forced();
     if (want >= 0 && want != game) st8(self + 0x41, (u8)want);
     calls++;
     if (state != logged_state || game != logged_delay || (verbose && calls % 600 == 0)) {
@@ -689,6 +694,15 @@ HLE_WRAP(71016d7730) {
         }
         if (skipped) { fprintf(stderr, "[net] online step: run again (left out %ld times; state %u)\n", skipped, ld8(self + 0x62)); skipped = 0; }
     }
-    f_71016d7730_orig(c);
+    int rb_solo_step_before(u64 self);
+    void rb_solo_step_after(u64 self);
+    int rb_solo_step_again(u64 self);
+    for (int k = 0; k < 4; k++) {   /* (once; hle_rb_solo.h: again after frames run again) */
+        int solo = rb_solo_step_before(self);
+        c->x[0] = self;
+        f_71016d7730_orig(c);
+        if (solo) rb_solo_step_after(self);
+        if (!solo || !rb_solo_step_again(self)) break;
+    }
     online_pads_local(self, 1);
 }

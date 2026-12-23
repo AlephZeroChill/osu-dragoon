@@ -125,3 +125,19 @@ HLE_WRAP(7103725030) {
 HLE_WRAP(7102275320) { rb_rand_draw(c, f_7102275320_orig, 0); }
 /* signature: 16 words, sha256 c552e251ac052f88 */
 HLE_WRAP(71022756c0) { rb_rand_draw(c, f_71022756c0_orig, 1); }
+
+/* The game's own netcode under rollback on this game alone (hle_rb_solo.h). FUN 0x71016d5e50 releases the frames whose
+ * pads every station sent, 0x71017547f0 hands the next one's pads to the main loop, 0x7101755160 reads an own player's
+ * pad for the frame a delay ahead, 0x710015e200 numbers a connection's next packet. */
+int rb_solo_release(Cpu *c, GuestFn *orig);             /* 0: not such a fight */
+int rb_solo_handler(Cpu *c);
+int rb_solo_pad(Cpu *c);
+void rb_solo_packet(Cpu *c, GuestFn *orig);
+/* signature: 16 words, sha256 1fb9c6258e6b7bef */
+HLE_WRAP(71016d5e50) { if (!rb_solo_release(c, f_71016d5e50_orig)) f_71016d5e50_orig(c); }
+/* signature: 16 words, sha256 5334cfc02c5ca132 */
+HLE_WRAP(71017547f0) { if (!rb_solo_handler(c)) f_71017547f0_orig(c); }
+/* signature: 16 words, sha256 0b4adf8c44f20001 */
+HLE_WRAP(7101755160) { if (!rb_solo_pad(c)) f_7101755160_orig(c); }
+/* signature: 8 words, sha256 8bad33389ac7209d */
+HLE_WRAP(710015e200) { rb_solo_packet(c, f_710015e200_orig); }

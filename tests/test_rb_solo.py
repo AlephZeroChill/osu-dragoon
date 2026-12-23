@@ -1,0 +1,83 @@
+"""Rollback on one game alone against the game's own netcode (runtime/hle_rb_solo.h, docs/TECHNICAL.md "Rollback on this
+game alone") through tools/dev/rbsolotest.c, with no game: a made-up lockstep with the game's memory layout, two or three
+games on it, the first with rollback and the others without. Every frame must come out the same on all of them, the first
+game must not stand still where the other's inputs come within a rollback's reach, the others must not wait longer than
+without it - and with a deliberate bug the test must fail. Many made-up lines at random, bad ones among them, only have
+to stay in step. Built with clang-cl on Windows, clang elsewhere; skipped
+without one."""
+import os
+import random
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+
+from test_rb_net import HAVE_CLANG, build
+
+
+@unittest.skipUnless(HAVE_CLANG, 'needs clang-cl on Windows (deps\\llvm, or Visual Studio\'s C++ Clang tools), or clang')
+class SoloTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp(prefix='rbsolotest ')
+        cls.exe = build(cls.dir, 'rbsolotest', ['tools/dev/rbsolotest.c', 'runtime/hle_rb_net.c'])
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.dir, ignore_errors=True)
+
+    def run_one(self, *args, seed=None):
+        env = dict(os.environ, **({} if seed is None else {'SEED': str(seed)}))
+        r = subprocess.run([self.exe, *map(str, args)], capture_output=True, text=True, timeout=60, env=env)
+        m = re.search(r'rollbacks (\d+), stood still (\d+), the others (\d+), speed ([\d.]+) %', r.stdout)
+        return r.returncode, r.stdout, m and (int(m[1]), int(m[2]), int(m[3]), float(m[4]))
+
+    def test_in_step_and_never_waits(self):
+        # one-way ms, jitter ms, loss %, the game's delay, own delay, players, clock %
+        for case in ((41, 3, 0, 5, -1, 2, 0), (41, 3, 3, 5, 1, 2, 0), (5, 1, 0, 3, 0, 2, 0), (41, 3, 0, 2, 2, 2, 0),
+                     (95, 8, 1, 8, -1, 2, 0), (60, 5, 0, 6, 2, 3, 0), (41, 5, 1, 5, 2, 2, .3), (41, 5, 1, 5, 2, 2, -.3)):
+            with self.subTest(case=case):
+                *line, clock = case
+                code, out, alone = self.run_one(*line, 'lockstep', clock)
+                self.assertEqual(code, 0, out)
+                code, out, solo = self.run_one(*line, 'solo', clock)
+                self.assertEqual(code, 0, out)
+                self.assertGreater(solo[0], 0, out)
+                self.assertEqual(solo[1], 0, out)
+                self.assertLessEqual(solo[2], alone[2] + 2, out)
+                self.assertGreater(solo[3], 99.8, out)
+
+    def test_many_lines_stay_in_step(self):
+        def one(k):
+            r = random.Random(k)
+            way = r.choice((3, 8, 20, 30, 41, 55, 70, 95, 120, 150))
+            delay = next(d for most, d in ((40, 3), (70, 4), (100, 5), (150, 6), (180, 7), (999, 8)) if 2 * way + 8 < most)
+            line = (way, r.choice((0, 3, 8, 20, 45)), r.choice((0, 1, 5, 12)), delay, r.choice((-1, 0, 1, 2, 3, 5)),
+                    r.choice((2, 2, 3)), 'solo', r.choice((0, .02, -.02, .1, -.1)))
+            return line, self.run_one(*line, seed=k + 1)
+        with ThreadPoolExecutor(max(1, (os.cpu_count() or 2) // 2)) as pool:
+            for line, (code, out, _) in pool.map(one, range(150)):
+                self.assertEqual(code, 0, f'{line}: {out}')
+
+    def test_few_rollbacks_where_the_delay_leaves_room(self):
+        code, out, solo = self.run_one(41, 3, 0, 5, 2, 2, 'solo')
+        self.assertEqual(code, 0, out)
+        self.assertLess(solo[0], 100, out)   # (324 when this game ran further ahead than its pads need)
+
+    def test_a_bad_line_stays_in_step(self):
+        for case in ((41, 60, 2, 5, -1, 2), (75, 10, 10, 5, -1, 2), (160, 10, 1, 8, 1, 2), (50, 10, 3, 5, 1, 3)):
+            with self.subTest(case=case):
+                code, out, _ = self.run_one(*case, 'solo')
+                self.assertEqual(code, 0, out)
+
+    def test_the_test_can_fail(self):
+        for bug in ('packets', 'pads', 'checks', 'end'):
+            with self.subTest(bug=bug):
+                code, out, _ = self.run_one(41, 3, 1, 5, 2, 2, bug)
+                self.assertNotEqual(code, 0, out)
+
+
+if __name__ == '__main__':
+    unittest.main()
