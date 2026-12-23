@@ -15,6 +15,9 @@
 #include <stdlib.h>
 
 #include "host.h"
+#ifdef __linux__
+#include "linux/cores.h"
+#endif
 char rt_romfs_warning[320];   /* (hle_fs.c fills it: unconfirmed game data, for crash reports) */   /* (every platform) */
 #include "clock.h"
 #include "display.h"
@@ -2350,6 +2353,9 @@ static void call_initializers(Cpu *c) {
 static DWORD WINAPI guest_main(LPVOID unused) {
     (void)unused;
     SetThreadDescription(GetCurrentThread(), L"guest main thread");
+#ifdef __linux__
+    rt_cores_game();
+#endif
     u32 handle;
     Cpu *c = kernel_main_thread(&handle);
     u64 start = rt_symbol("_ZN2nn4init5StartEmmPFvvES2_");
@@ -2702,6 +2708,9 @@ int main(int argc, char **argv) {
 #endif
     if (!dir) { fprintf(stderr, "usage: ssbu <directory with *.reloc.bin images> [--trace]\n"); return 2; }
     display_dpi_aware();
+#ifdef __linux__
+    rt_cores_start();   /* (before the first thread) */
+#endif
 #ifdef _WIN32
     {   /* which build this is, for reports */
         wchar_t exe[MAX_PATH];

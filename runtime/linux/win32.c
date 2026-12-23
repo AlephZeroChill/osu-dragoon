@@ -44,6 +44,9 @@
 #endif
 
 #include <windows.h>
+#ifndef __APPLE__
+#include "cores.h"
+#endif
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -489,6 +492,9 @@ void rt_thread_signal_stack(void) {
 static void *thread_start(void *arg) {
     Obj *o = arg;
     o->tid = self_tid();
+#ifndef __APPLE__
+    if (rt_cores_other) rt_cores_other();   /* (also if one of the game's threads made it; those of the game change it) */
+#endif
     rt_thread_signal_stack();
     DWORD code = o->fn(o->param);
     (void)code;

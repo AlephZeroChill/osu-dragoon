@@ -30,6 +30,7 @@ void rt_trap(Cpu *, u64 pc, const char *why) { rt_fatal("%s at %#llx", why, (uns
 u64 rt_guest_longjmp(Cpu *, u64) { return 0; }
 void rt_unwind_jumpto(Cpu *) {}
 u64 rt_ticks(void) { return 12345; }
+void rt_cores_any(void) {}
 int test_fixed_clock(u64 lr) { return lr == 1; }
 #define NONE(name) void name(Cpu *) { rt_fatal(#name); }
 NONE(hle_longjmp) NONE(hle__longjmp) NONE(hle_memcpy) NONE(hle_memmove) NONE(hle_memset) NONE(hle_memcmp) NONE(hle_memchr)

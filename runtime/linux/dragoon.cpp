@@ -19,6 +19,7 @@
 
 #include "dragoon_run.h"
 #include "fight_test.h"
+#include "cores.h"
 
 extern "C" {
 _Noreturn void rt_fatal(const char *fmt, ...);
@@ -461,6 +462,7 @@ static void *reserve(size_t bytes) {
 /* (on a thread of its own, whose lower priority the engine's threads get from it) */
 static void *start_engine(void *options) {
     setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
+    rt_cores_any();
     return dragoon_arm64_new((const dragoon_options *)options, &registers, DRAGOON_CODE);
 }
 

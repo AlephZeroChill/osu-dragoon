@@ -27,6 +27,7 @@
 #ifdef __linux__
 #include <sys/resource.h>   /* (RLIMIT_NICE: see "priorities and cores") */
 #include <unistd.h>         /* (geteuid) */
+#include "linux/cores.h"
 #endif
 #undef R_OK   /* (unistd.h's access() flag: here R_OK is the kernel's result code, below) */
 void perf_session_clean_exit(void);   /* (debug_perf_session.c: svcExitProcess is a clean end) */
@@ -1234,6 +1235,9 @@ static DWORD WINAPI thread_main(LPVOID param) {
 #endif
     desc[127] = 0;
     SetThreadDescription(GetCurrentThread(), desc);
+#ifdef __linux__
+    if (rt_cores_game) rt_cores_game();
+#endif
     if (host_priorities) follow_priority(t);
 #ifndef _WIN32
     jmp_buf out;
