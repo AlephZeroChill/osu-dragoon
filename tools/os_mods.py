@@ -388,9 +388,11 @@ def main(argv):
         if cmd == "apply":
             normalize_picks(tree)
             mods.apply(tree, log)
+            hdr.before_start(tree, True, log)
             return result(True)
         if cmd == "vanilla":
             mods.play_vanilla(tree, log)
+            hdr.before_start(tree, False, log)
             return result(True)
         if cmd == "hdr-install":
             if len(argv) < 3:

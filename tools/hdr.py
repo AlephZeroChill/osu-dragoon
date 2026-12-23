@@ -782,6 +782,25 @@ def set_only(tree, on, log=print):
     return need
 
 
+def before_start(tree, modded, log=print):
+    """Before a start from a launcher without an HDR card (Linux: its Modded runs os_mods.py apply, its Vanilla os_mods.py
+    vanilla), where HDR mode stays on from one start to the next: with mods, HDR's workspace the active one - an apply
+    after ARCropolis' first start makes it, but left Default active, with HDR taken out of it, so no mod ran - and HDR's
+    lobby code and netplay version; without mods, the lobby and the version from before HDR (a game without HDR in HDR's
+    queue would meet a game with it). HDR mode off: nothing."""
+    if not mods.hdr_mode(tree.load()) or not installed(tree):
+        return
+    if not modded:
+        hdr_queue.leave(tree.root, log)
+        protocol_leave(tree.root, log)
+        return
+    import arc_workspace
+    arc_workspace.activate(tree.root, True, log)
+    if quickplay_wanted(tree):
+        hdr_queue.enter(tree.root, log)
+    protocol_enter(tree.root, log)
+
+
 def make_workspace(tree, log=print):
     """The launcher's HDR setting turned on (Settings > Mods): ARCropolis' "HDR" workspace made - HDR's folders alone,
     tools/arc_workspace.py - so it is there to pick in ARCropolis' own menu (Workspaces) too, but not made the active

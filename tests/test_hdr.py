@@ -314,6 +314,49 @@ class HdrOnly(unittest.TestCase):
         self.assertFalse(hdr.set_only(self.tree, False, quiet))
         self.assertEqual((d / 'workspace').read_text(), 'Default')
 
+    def test_stays_on_from_start_to_start(self):
+        """HDR mode turned on once, then only what the Linux launcher runs before a start (os_mods.py apply or vanilla):
+        HDR in every start with mods, also the second, for which the apply makes HDR's workspace; HDR's lobby code in
+        those and not in a start without mods; nothing of it once HDR mode is off."""
+        import arc_workspace as aw
+        import os_mods
+        import skyline
+        self.package(self.root / 'pkg')
+        hdr.install(self.tree, str(self.root / 'pkg'), lambda s: None)
+        lobby, version = self.root / 'online_server.txt', self.root / 'config' / 'online_protocol.txt'
+        lobby.write_text('auto\n')
+        version.parent.mkdir(exist_ok=True)
+        (version.parent / 'version.ini').write_text('')   # (the game made its config folder: hdr_queue.config_file)
+        version.write_text('3\n')
+
+        def run(*argv):
+            def sync(tree, log):
+                with mock.patch.object(skyline, 'cache_mod_plugins'), mock.patch.object(skyline, 'generate'), \
+                        mock.patch.object(skyline, 'module_of', lambda p, src, r, pr: (os.path.basename(src),) * 2):
+                    skyline.sync(str(self.root), log)
+            with mock.patch.object(os_mods, 'ROOT', str(self.root)), mock.patch.object(mods, 'apply', sync), \
+                    mock.patch.object(mods, 'play_vanilla'), mock.patch('sys.stdout', io.StringIO()):
+                self.assertEqual(os_mods.main(['os_mods.py', *argv]), 0)
+        run('hdr-only', 'on')
+        run('apply')
+        shown = (self.root / 'dump' / 'skyline' / 'mods.txt').read_text().splitlines()
+        self.assertEqual(shown, list(hdr.MODS))
+        d = arc_config(self.root, shown=tuple(shown))   # (the first start: ARCropolis makes its settings)
+        for _start in range(2):
+            run('apply')
+            self.assertEqual((d / 'workspace').read_text(), 'HDR')
+            self.assertEqual(set(json.loads((d / 'hdr_preset').read_text())), {aw.mod_hash(m) for m in hdr.MODS})
+            self.assertIn(' hdr', lobby.read_text())
+            self.assertEqual(version.read_text(), '2\n')
+            run('vanilla')
+            self.assertEqual(lobby.read_text(), 'auto\n')
+            self.assertEqual(version.read_text(), '3\n')
+            self.assertTrue(hdr.status(self.tree)['only'])   # (still on for the next start with mods)
+        run('hdr-only', 'off')
+        run('apply')
+        self.assertEqual((d / 'workspace').read_text(), 'Default')
+        self.assertEqual(lobby.read_text(), 'auto\n')
+
     def test_first_start_with_no_other_mods(self):
         """A player with HDR and no mods of their own: ARCropolis' cache holds HDR's folders alone - enough to keep
         the workspace (arc_workspace.form_any)."""
