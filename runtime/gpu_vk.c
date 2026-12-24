@@ -4643,6 +4643,13 @@ static void prepare_begin(void) {
     if (prep_state || InterlockedCompareExchange(&prep_state, 1, 0) != 0) return;   /* (already running or done) */
     const char *set = getenv("SSBU_PREPARE_SHADERS");
     int force = set && *set && atoi(set) != 0, off = set && *set && !atoi(set);
+#ifndef _WIN32
+    /* Linux has no pre-frame-1 loading popup (and Wayland does not map a Vulkan window until the first present),
+     * so blocking launch for a full upfront shader compile leaves no window on screen. Translate shaders
+     * asynchronously on demand during play while the launcher prepares the cache in the background; set
+     * SSBU_PREPARE_SHADERS=1 to force blocking upfront preparation. */
+    if (!force) off = 1;
+#endif
     if (off || (!force && shader_cache_prepared())) {
         InterlockedExchange(&prep_state, 2);
         return;
