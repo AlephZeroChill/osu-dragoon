@@ -63,13 +63,15 @@ Without it, the game keeps announcing things you unlocked: a new challenger, a f
 
 It is **on by default**. The launcher (`OpenSmash.exe`, and the Linux and macOS launcher) applies it **before each start of the game**, only while the game is closed. Once the save is complete, it changes nothing.
 
+With no save yet, the launcher makes one with nothing in it but these unlocks, so the game's very first start already has them. In that save the 12 DLC fighters, the paid outfits and the DLC's gifts for the Spirit Board count as given and shown too, if you have all of the DLC. The game still gives you one spirit as a welcome.
+
 - **To turn it off:** in `OpenSmash.exe`, **Settings → Save → Complete save → Off**. The Linux and macOS launcher has no switch for it yet: write `off` in `config/complete_save.txt`. The environment variable `SSBU_COMPLETE_SAVE=0` turns it off too (`1` turns it on), whatever the setting says.
 - **What it did:** `build\complete_save.log`.
 - **Backup:** before it changes your save, it copies it to `save_backups\system_data.bin.before-complete-<date>`. To undo, close the game and copy that file back over `save\0123456789abcdeffedcba9876543210\save_data\system_data.bin`, then turn the complete save off.
 
 It never touches:
 
-- the DLC fighters, songs and outfits: the game unlocks those itself from the DLC you turned on, and announces them once, one screen per DLC fighter (press a button for each);
+- the DLC fighters, songs and outfits of a save you already have: the game unlocks those itself from the DLC you turned on, and announces them once, one screen per DLC fighter (press a button for each);
 - your name tags, controls, rule sets, settings, records, replays, spirits, gold, Mii fighters and profile icon;
 - online data and mastery points.
 

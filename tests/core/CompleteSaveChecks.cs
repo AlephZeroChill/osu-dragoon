@@ -43,6 +43,37 @@ static class CompleteSaveChecks
 
     static bool InOwned(int i) => Owned.Any(r => i >= r.At && i < r.At + r.Len);
 
+    /// <summary>Apply where there is no save yet: one is made, with the unlocks, and not again</summary>
+    static void FirstSave(Action<bool, string> check, string root, string file)
+    {
+        string dlc = Path.Combine(root, "dump", "modules", "aoc.cfg"), saves = Path.Combine(root, "save");
+        CompleteSave.SetSetting(root, false);
+        CompleteSave.SetUnlockSetting(root, false);
+        check(CompleteSave.Apply(root) == "" && !Directory.Exists(saves), "first save: both off in the settings, none made");
+        CompleteSave.SetSetting(root, true);
+        CompleteSave.SetUnlockSetting(root, true);
+        Directory.CreateDirectory(CompleteSave.SaveDir(root));                      // (left by a first start that ended at once)
+        string said = CompleteSave.Apply(root);
+        var d = File.ReadAllBytes(file);
+        check(said.StartsWith("first save made: 66 fighters") && !said.Contains("DLC") && CompleteSave.NotKnown(d) == null, "first save: made (" + said + ")");
+        check(Enumerable.Range(0, 86).All(n => d[CompleteSave.Flags + 8 * n] == (n < CompleteSave.BaseFighters ? 1 : 0)), "first save: every base-game fighter, no DLC fighter without its contents");
+        check(!Directory.Exists(Path.Combine(root, "save_backups")) && Directory.GetFileSystemEntries(CompleteSave.SaveDir(root)).Length == 1, "first save: nothing else beside it");
+        check(CompleteSave.Apply(root) == "" && File.ReadAllBytes(file).SequenceEqual(d), "first save: not made again");
+        Directory.Delete(saves, true);
+        Directory.CreateDirectory(Path.GetDirectoryName(dlc));
+        File.WriteAllLines(dlc, new[] { "# add-on content" }.Concat(Enumerable.Range(1, 136).Select(n => n + " 01006A800016F000 v1")));
+        said = CompleteSave.Apply(root);
+        d = File.ReadAllBytes(file);
+        check(said.Contains("the DLC fighters, outfits and gifts") && Enumerable.Range(0, 86).All(n => d[CompleteSave.Flags + 8 * n] == 1), "first save: with all the DLC its fighters too (" + said + ")");
+        Directory.Delete(saves, true);
+        Directory.CreateDirectory(CompleteSave.SaveDir(root));
+        File.WriteAllText(Path.Combine(CompleteSave.SaveDir(root), "other.bin"), "x");
+        check(CompleteSave.Apply(root) == "" && !File.Exists(file), "first save: a folder with something in it is left alone");
+        Directory.Delete(saves, true);
+        File.Delete(dlc);
+        File.Delete(CompleteSave.LogFile(root));
+    }
+
     static void OnSave(Action<bool, string> check, byte[] d, string what)
     {
         var before = (byte[])d.Clone();
@@ -122,6 +153,14 @@ static class CompleteSaveChecks
         // not a save to change
         var old = Fresh(); BitConverter.GetBytes(0xD004).CopyTo(old, 8);
         check(CompleteSave.CompleteIn(old, DateTime.Now) == null && CompleteSave.NotKnown(old).Contains("another game version"), "complete save: a save last written by another version left alone");
+        // the first save, before the game ever ran
+        var blank = CompleteSave.BlankSave();
+        check(CompleteSave.NotKnown(blank) == null, "first save: the blank one is a save of 13.0.5 (" + CompleteSave.NotKnown(blank) + ")");
+        check(!blank.AsSpan(CompleteSave.SaveId, 16).SequenceEqual(CompleteSave.BlankSave().AsSpan(CompleteSave.SaveId, 16)), "first save: each has an id of its own");
+        var noDlc = (byte[])blank.Clone();
+        check(CompleteSave.MarkDlc(noDlc, new[] { 1, 2, 3, 12, 21 }, DateTime.Now) == "" && noDlc.SequenceEqual(blank), "first save: with some of the DLC fighters nothing is marked");
+        check(CompleteSave.MarkDlc(noDlc, Enumerable.Range(1, 12).ToArray(), DateTime.Now) == "the DLC fighters" && noDlc[CompleteSave.Hats + 12] == 0, "first save: the 12 DLC fighters without the outfits");
+
         var small = new byte[1000];
         check(CompleteSave.CompleteIn(small, DateTime.Now) == null, "complete save: another size left alone");
         var odd = Fresh(); odd[CompleteSave.Flags + 8 * 30 + 6] = 9;
@@ -143,7 +182,7 @@ static class CompleteSaveChecks
             id.CopyTo(main, 0x40);
             File.WriteAllBytes(Path.Combine(root, "dump", "exefs", "main"), main);
             string file = CompleteSave.SaveFile(root);
-            check(CompleteSave.Apply(root) == "", "apply: no save yet, nothing");
+            FirstSave(check, root, file);
             Directory.CreateDirectory(Path.GetDirectoryName(file));
             var save = Fresh();
             File.WriteAllBytes(file, save);

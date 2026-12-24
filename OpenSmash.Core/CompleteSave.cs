@@ -46,7 +46,7 @@
 // (game closed, lock free, backup save_backups/system_data.bin.before-unlock-<time>, nothing to do: nothing written).
 // On by default; config/unlock_fighters.txt "off" turns it off; SSBU_UNLOCK_FIGHTERS=1 / 0 wins. With the complete save
 // on the fighters are always unlocked (they are part of it).
-// A first start without a save: the game makes it; the next start completes it.
+// No save yet: one with only the unlocks is made here, for the first start (CompleteSave.First.cs).
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -56,7 +56,7 @@ using System.Threading;
 
 namespace OpenSmash.Core
 {
-    public static class CompleteSave
+    public static partial class CompleteSave
     {
         public const string SettingFile = "complete_save.txt", EnvName = "SSBU_COMPLETE_SAVE", UnlockSettingFile = "unlock_fighters.txt", UnlockEnvName = "SSBU_UNLOCK_FIGHTERS", User = "0123456789abcdeffedcba9876543210";
         /// <summary>the game version whose save layout this knows, by its main module's build id (tools/unlock_all.py's LAYOUTS)</summary>
@@ -306,6 +306,7 @@ namespace OpenSmash.Core
             try
             {
                 // (flock on save/<user>.lock: .NET takes an exclusive flock for FileShare.None on Linux and macOS)
+                Directory.CreateDirectory(Path.Combine(root, "save"));
                 var f = new FileStream(SaveDir(root) + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
                 return f;
             }
@@ -347,7 +348,7 @@ namespace OpenSmash.Core
             if (!complete && !unlock) return "";
             string what = complete ? "complete save" : "unlock fighters";
             string file = SaveFile(root);
-            if (!File.Exists(file)) return "";      // (the game makes its save at its first start; the next start completes it)
+            if (!File.Exists(file) && !HasNoSave(root)) return "";
             string id = MainBuildId(root);
             if (id != BuildId1305) return what + ": not applied, the game built here is not 13.0.5 (main " + (id == "" ? "unreadable" : id.Substring(0, Math.Min(16, id.Length))) + ")";
             if (File.Exists(SaveDir(root) + ".commit")) return what + ": not applied, a save the game was writing is still to be finished (its next start does it)";
@@ -356,6 +357,7 @@ namespace OpenSmash.Core
             {
                 if (held == null) return what + ": not applied, the save is being written by another process";
                 if (File.Exists(SaveDir(root) + ".commit")) return what + ": not applied, a save the game was writing is still to be finished";
+                if (!File.Exists(file)) return HasNoSave(root) ? MakeFirst(root, complete) : "";
                 byte[] d = File.ReadAllBytes(file);
                 string why = NotKnown(d);
                 if (why != null) return what + ": not applied, " + why;
