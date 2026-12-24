@@ -186,7 +186,9 @@ namespace OpenSmash.Core
             }
 
             // the build
-            if (Size(Path.Combine(build, "ssbu.exe")) <= 0) Add("Build", "build\\ssbu.exe is missing: the game is not built", FileRepair.Build);
+            string exe = BuildCommit.Program(root);
+            string exeRel = Path.GetRelativePath(root, exe);
+            if (Size(exe) <= 0) Add("Build", exeRel + " is missing: the game is not built", FileRepair.Build);
             else
             {
                 if (OperatingSystem.IsWindows() && Size(Path.Combine(build, "ssbu_glslang.dll")) <= 0)

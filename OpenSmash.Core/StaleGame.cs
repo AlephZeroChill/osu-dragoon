@@ -42,7 +42,7 @@ namespace OpenSmash.Core
         {
             try
             {
-                string f = Path.Combine(root, "build", "build_commit.txt");
+                string f = BuildCommit.RecordFile(root);
                 if (!File.Exists(f)) return null;
                 var d = new Dictionary<string, string>(StringComparer.Ordinal);
                 foreach (string raw in File.ReadAllLines(f))

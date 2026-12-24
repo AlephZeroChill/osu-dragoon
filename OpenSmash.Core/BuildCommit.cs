@@ -21,8 +21,12 @@ namespace OpenSmash.Core
         static readonly byte[] Marker = Encoding.ASCII.GetBytes("SSBU-BUILD-COMMIT:");
         const int Size = 40;
 
-        public static string Program(string root) => Path.Combine(root, "build", "ssbu.exe");
-        public static string RecordFile(string root) => Path.Combine(root, "build", "build_commit.txt");
+        public static string Program(string root) => OperatingSystem.IsWindows()
+            ? Path.Combine(root, "build", "ssbu.exe")
+            : OperatingSystem.IsMacOS()
+                ? Path.Combine(root, "build-mac", "OpenSmash.app", "Contents", "MacOS", "ssbu")
+                : Path.Combine(root, "build-linux", "ssbu");
+        public static string RecordFile(string root) => Path.Combine(Path.GetDirectoryName(Program(root)), "build_commit.txt");
 
         static bool Commit(string t) => t != null && t.Length == Size && t.All(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
 

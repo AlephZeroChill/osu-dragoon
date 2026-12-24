@@ -113,7 +113,7 @@ static class Program
         try
         {
             Directory.CreateDirectory(Path.Combine(root, "tools"));
-            Directory.CreateDirectory(Path.Combine(root, "build"));
+            Directory.CreateDirectory(Path.GetDirectoryName(BuildCommit.Program(root)));
             Lines(Path.Combine(root, "tools", "source_version.txt"), a + " 2026-11-28");
             Check(BuildCommit.Read(root) == null && !BuildCommit.Behind(root, a), "build commit: no program, nothing behind");
             File.WriteAllBytes(BuildCommit.Program(root), Encoding.ASCII.GetBytes("MZ a build of before v0.5.5"));
@@ -280,7 +280,8 @@ static class Program
             Put("dump/modules/romfs.cfg", "layered\n" + Path.Combine(root, "dump", "modules", "romfs.layers") + "\n" + xci + "\n" + Path.Combine(root, "dump", "modules", "romfs_patch.bin") + "\n");
             Put("dump/skyline/plugins.txt", "arcropolis\n");
             Put("dump/shadercache/complete.txt", "version 10\nspirv g1\n");
-            Put("build/ssbu.exe", "MZ");
+            string exeRel = Path.GetRelativePath(root, BuildCommit.Program(root)).Replace('\\', '/');
+            Put(exeRel, "MZ");
             Put("build/ssbu_glslang.dll", "MZ");
             var bad = FileCheck.Check(root);
             Check(bad.Count == 0, "file check: a whole install has no problem: " + FileCheck.Report(bad));
@@ -328,10 +329,10 @@ static class Program
             var fake = new[] { new FileProblem { Area = "x", What = "y", Path = Path.GetRelativePath(root, xci), Repair = FileRepair.Build, Remove = true } };
             Check(FileCheck.RemoveBroken(root, fake) == 0 && File.Exists(xci), "file check: a file outside dump is never removed");
             // the build, a plugin, the shaders
-            File.Delete(Path.Combine(root, "build", "ssbu.exe"));
+            File.Delete(BuildCommit.Program(root));
             bad = FileCheck.Check(root);
             Check(bad.Count == 1 && bad[0].Area == "Build" && bad[0].Repair == FileRepair.Build, "file check: no game program built: " + FileCheck.Report(bad));
-            Put("build/ssbu.exe", "MZ");
+            Put(exeRel, "MZ");
             File.Delete(Path.Combine(root, "dump", "modules", "arcropolis.reloc.bin"));
             File.Delete(Path.Combine(root, "dump", "shadercache", "complete.txt"));
             bad = FileCheck.Check(root);

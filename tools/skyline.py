@@ -1321,7 +1321,7 @@ def game_link_reason(tree, mods=True):
                     return f"{rel} is newer than the game"
     p = Paths(tree)
     patches = os.path.join(p.skyline, "patches.txt")
-    if mods and os.path.exists(patches) and os.path.getmtime(patches) > built:
+    if mods and not dragoon().built_with_it(tree) and os.path.exists(patches) and os.path.getmtime(patches) > built:
         return "dump/skyline/patches.txt is newer than the game"
     import std_plugins
     for name, plugin in std_plugins.PLUGINS.items():
@@ -1438,15 +1438,14 @@ def needs_build(tree):
     """Why the game's program needs building again, or None: it's missing, a file that goes into it
     (the runtime, the recompiler, the build's tools, the plugins' hook lists) is newer than it, a
     standard plugin isn't fetched, or a plugin that runs isn't compiled in (current)."""
-    programs = [os.path.join(tree, "build-mac", "OpenSmash.app", "Contents", "MacOS", "ssbu"), os.path.join(tree, "build", "ssbu.exe"),
-                os.path.join(tree, "build-linux", "ssbu")]
-    built = max((os.path.getmtime(x) for x in programs if os.path.exists(x)), default=0)
-    if not built:
+    exe = program(tree)
+    if not exe:
         return "it isn't built"
-    # (SSBU_BUILD_COMMIT_CHECK, on unless 0) the commit build/ssbu.exe says it was built from, against the sources':
+    built = os.path.getmtime(exe)
+    # (SSBU_BUILD_COMMIT_CHECK, on unless 0) the commit the program says it was built from, against the sources':
     # an update whose build was skipped or failed left a program its dates call current (tools/build_commit.py)
     import build_commit
-    why = build_commit.reason(tree, os.path.join(tree, "build", "ssbu.exe"))
+    why = build_commit.reason(tree, exe)
     if why:
         return why
     # (0.6.2, BFDDE6B5) a module dump/nro/bases.txt lists whose file is gone: the build takes it out again
@@ -1466,7 +1465,7 @@ def needs_build(tree):
                     return f"{rel} is newer than it"
     p = Paths(tree)
     patches = os.path.join(p.skyline, "patches.txt")
-    if os.path.exists(patches) and os.path.getmtime(patches) > built:
+    if not dragoon().built_with_it(tree) and os.path.exists(patches) and os.path.getmtime(patches) > built:
         return "dump/skyline/patches.txt is newer than it"
     import std_plugins
     for name, plugin in std_plugins.PLUGINS.items():

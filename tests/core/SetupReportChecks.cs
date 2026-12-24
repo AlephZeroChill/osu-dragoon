@@ -280,8 +280,9 @@ static class SetupReportChecks
         check(f?.Reason == "not_rebuilt" && f.Message.Contains("not rebuilt"), "stale: the build's record says other sources");
         rec["current"] = c + " " + a;
         check(StaleGame.Check(v054, null, null, a, rec) == null, "stale: a build found current for these sources is not stale");
-        Directory.CreateDirectory(Path.Combine(root, "build"));
-        File.WriteAllText(Path.Combine(root, "build", "build_commit.txt"), "# made by the build\ncommit " + b + "\nexe_at 1234\ncurrent " + c + "\n");
+        string recPath = BuildCommit.RecordFile(root);
+        Directory.CreateDirectory(Path.GetDirectoryName(recPath));
+        File.WriteAllText(recPath, "# made by the build\ncommit " + b + "\nexe_at 1234\ncurrent " + c + "\n");
         check(StaleGame.RecordedCommit(root) == b && StaleGame.Record(root)["current"] == c, "stale: build_commit.txt read");
         File.WriteAllText(Path.Combine(root, "tools", "source_version.txt"), a + " 2026-11-27\n");
         check(StaleGame.Check(root, null)?.Reason == "not_rebuilt", "stale: an install checked from its files");
@@ -291,7 +292,7 @@ static class SetupReportChecks
         var sf = StaleGame.Failure(root, StaleGame.Check(root, null));
         var (_, json) = SetupReport.Build(sf);
         check(sf.Kind == "stale_game" && Schema(json) == "", "stale: its report is valid");
-        File.Delete(Path.Combine(root, "build", "build_commit.txt"));
+        File.Delete(recPath);
     }
 
     static void Start(Action<bool, string> check, string root)

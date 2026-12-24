@@ -83,7 +83,8 @@ static class SetupReportChecks
             string none=(string)typeof(MainWindow).GetMethod("ReportGameStart",flags)!.Invoke(window,[repo,1,log])!;
             Check(none.Length==0,"setup report: a game that wrote its log is not a start error");
             // a game not rebuilt after an update (the build's record names other sources): said, reported, Play stopped once
-            File.WriteAllText(Path.Combine(repo,"build","build_commit.txt"),"commit b5724b2"+new string('2',33)+"\n");
+            string recPath=BuildCommit.RecordFile(repo);Directory.CreateDirectory(Path.GetDirectoryName(recPath)!);
+            File.WriteAllText(recPath,"commit b5724b2"+new string('2',33)+"\n");
             var task=(Task<bool>)typeof(MainWindow).GetMethod("CheckStaleGame",flags)!.Invoke(window,[project])!;
             Until(()=>task.IsCompleted,"stale game: the check ends");
             Check(task.Result&&surface.HasPrompt,"stale game: told before Play");

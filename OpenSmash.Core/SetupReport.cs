@@ -220,7 +220,8 @@ namespace OpenSmash.Core
                     ("build/launcher_crash.log", 48 * 1024), ("build/logs/installer_window.log", 96 * 1024), ("install.log", 96 * 1024),
                     ("build/launcher_update.log", 32 * 1024), ("build/logs/source_update.log", 48 * 1024), ("build/logs/update_game_build.log", 96 * 1024),
                     ("build/logs/python_setup.log", 24 * 1024), ("build/logs/shader_window.log", 16 * 1024),
-                    ("dump/mods/manager.log", 48 * 1024), ("dump/skyline/probe.log", 16 * 1024), ("build/build_commit.txt", 4 * 1024),
+                    ("dump/mods/manager.log", 48 * 1024), ("dump/skyline/probe.log", 16 * 1024),
+                    (Path.GetRelativePath(root, BuildCommit.RecordFile(root)).Replace('\\', '/'), 4 * 1024),
                 })
                     Add(Path.Combine(root, rel.Replace('/', Path.DirectorySeparatorChar)), rel, max);
             }
@@ -251,7 +252,7 @@ namespace OpenSmash.Core
             var parts = new List<string>();
             try
             {
-                string exe = Path.Combine(root, "build", OperatingSystem.IsWindows() ? "ssbu.exe" : "ssbu");
+                string exe = BuildCommit.Program(root);
                 parts.Add(File.Exists(exe) ? "game program of " + File.GetLastWriteTimeUtc(exe).ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) + " UTC" : "no game program");
                 string rec = StaleGame.RecordedCommit(root);
                 parts.Add(rec != null ? "built from " + rec : "build commit not recorded");

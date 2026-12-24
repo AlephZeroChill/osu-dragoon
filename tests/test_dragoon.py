@@ -446,6 +446,25 @@ class Tools(unittest.TestCase):
         self.put("dump/modules/a.module.bin", when=2000)
         self.assertTrue(skyline.built_in(self.tree, "a"))
 
+    @unittest.skipUnless(LINUX, "Linux only")
+    def test_needs_build_checks_this_platforms_program_and_skips_patches_for_dragoon(self):
+        import skyline
+        import std_plugins
+        for d in ("build", "runtime", "tools", "dump/skyline"):
+            os.makedirs(os.path.join(self.tree, d), exist_ok=True)
+        self.put("build-linux/ssbu", when=2000)
+        self.put(f"build-linux/{dragoon.NOTE}", "Dragoon test\n", when=2000)
+        self.put("build/ssbu.exe", "MZ old windows binary", when=500)
+        self.put("runtime/host.c", "int host;\n", when=1000)
+        self.put("tools/source_version.txt", "a" * 40 + " 2026-12-23\n", when=1000)
+        self.put("dump/skyline/patches.txt", "main 0x10 0x1 0x2\n", when=3000)
+        with mock.patch.object(std_plugins, "PLUGINS", {}), mock.patch.object(skyline, "plugin_refresh_reason", lambda t: None):
+            self.assertIsNone(skyline.game_link_reason(self.tree))
+            self.assertIsNone(skyline.needs_build(self.tree))
+            os.remove(os.path.join(self.tree, "build-linux", dragoon.NOTE))
+            self.assertIn("patches.txt", skyline.game_link_reason(self.tree))
+            self.assertIn("patches.txt", skyline.needs_build(self.tree))
+
 
 if __name__ == "__main__":
     unittest.main()
