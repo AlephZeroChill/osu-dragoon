@@ -4,6 +4,7 @@ mod's file; and a rebuilt plugin takes its earlier build's place and name. On a 
 from pathlib import Path
 import hashlib
 import os
+import shutil
 import struct
 import sys
 import tempfile
@@ -59,6 +60,17 @@ class PluginUntouched(unittest.TestCase):
         self.assertEqual(skyline.module_of(self.p, self.source, record, 'gogeta'), (build_id, name))
         self.assertEqual(os.stat(placed).st_mtime_ns, before)
         self.assertEqual(hashlib.sha256(Path(self.source).read_bytes()).hexdigest(), self.sha)
+
+    def test_the_first_plugin_makes_the_folder(self):
+        # (a finished program's setup makes no dump/nro: HDR's plugins stopped there, "No such file or directory")
+        os.rmdir(self.p.nro)
+        build_id, name = skyline.module_of(self.p, self.source, {}, 'gogeta')
+        self.assertEqual(sorted(os.listdir(self.p.nro)), ['bases.txt', 'gogeta.nro'])
+        # (the game set up again from other files: dump/nro is gone, the record of an older build is not)
+        shutil.rmtree(self.p.nro)
+        Path(self.source).write_bytes(nro(build_id=bytes([0x56, 0x78] * 8)))
+        new, _name = skyline.module_of(self.p, self.source, {build_id: self.entry(name)}, 'gogeta')
+        self.assertEqual(Module(os.path.join(self.p.nro, 'gogeta.nro')).build_id, new)
 
     def test_new_build_replaces_old(self):
         record = {}

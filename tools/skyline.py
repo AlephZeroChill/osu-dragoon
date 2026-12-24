@@ -276,6 +276,7 @@ def module_of(p, source, record, prefer=None):
     import recomp as rc
     from nso import Module
     m = Module(source)
+    os.makedirs(p.nro, exist_ok=True)   # (a finished program's setup takes no fighters out into it: docs/DRAGOON.md)
     placed = os.path.join(p.nro, record[m.build_id]["module"] + ".nro") if m.build_id in record else None
     if placed and os.path.exists(placed):
         # (same build, other bytes: a ported plugin, tools/port_plugin.py)
