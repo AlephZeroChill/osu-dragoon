@@ -147,6 +147,36 @@ class ScanTests(unittest.TestCase):
                 programs, _ = shader_aot.find_programs(arc, modules=paths)
         self.assertEqual([(stage, len(blob), sorted(pairs)) for stage, blob, pairs in programs], [(0, 0xE0, []), (1, 0x1D0, [0])])
 
+    def test_hdr_files_are_included_when_present(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(shader_aot.hdr_files(d), [])
+            eff_dir = Path(d) / 'mods' / 'hdr-assets' / 'effect'
+            eff_dir.mkdir(parents=True)
+            eff = eff_dir / 'ef_test.eff'
+            eff.write_bytes(blob_with(0x300, [(0x30, VS_WORD), (0x130, PS_WORD)]))
+            (eff_dir / 'ignored.txt').write_bytes(b'no')
+            files = shader_aot.hdr_files(d)
+            self.assertEqual(files, [str(eff)])
+            arc = types.SimpleNamespace(read=lambda off, n: b'')
+            with mock.patch.object(shader_aot, 'containers', lambda a: []):
+                programs, unread = shader_aot.find_programs(arc, extra_files=files)
+            self.assertEqual(unread, 0)
+            self.assertEqual([(stage, len(blob), sorted(pairs)) for stage, blob, pairs in programs],
+                             [(0, 0x100, []), (1, 0x1D0, [0])])
+
+    def test_hdr_unreadable_file_is_skipped(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            missing = str(Path(d) / 'missing.eff')
+            errors = []
+            arc = types.SimpleNamespace(read=lambda off, n: b'')
+            with mock.patch.object(shader_aot, 'containers', lambda a: []):
+                programs, unread = shader_aot.find_programs(arc, errors, extra_files=[missing])
+            self.assertEqual(programs, [])
+            self.assertEqual(unread, 1)
+            self.assertEqual(len(errors), 1)
+
 
 class WarmShadersTests(unittest.TestCase):
     """Prepare Shaders' last step on Linux draws the cache through DXVK (build-linux/ssbu). On Windows

@@ -176,22 +176,25 @@ def module_images(tree):
     return [p for p in paths if os.path.isfile(p)]
 
 
-def find_programs(arc, read_errors=None, pause=0.5, modules=(), progress=None):
+def find_programs(arc, read_errors=None, pause=0.5, modules=(), progress=None, extra_files=()):
     """Distinct programs: list of [stage, bytes, set of paired vertex program ids], and how many
     files could not be read. A file the disk can't read is left out (its shaders compile when the
     game first uses them, as without this tool); read_errors, a list, gets each such error.
     modules: executables' images, scanned too (their programs on 16-byte boundaries; one that
-    isn't one - no end within MAX_PROGRAM - shaderaot leaves out)."""
+    isn't one - no end within MAX_PROGRAM - shaderaot leaves out).
+    extra_files: loose .eff/.nushdb/.arc files (e.g. an installed HDR mod) scanned and deduplicated
+    with the rest."""
     programs, ids = [], {}
     unread, failing, seen = 0, 0, 0
     mods = list(modules)
+    extra = list(extra_files)
     containers._progress = (lambda done, total: progress("listing", done, total)) if progress else None
     try:
         found = list(containers(arc))
     finally:
         containers._progress = None
     boxes = [item for item in found if item[1][1] and item[1][2]]
-    total = len(mods) + len(boxes)
+    total = len(mods) + len(boxes) + len(extra)
     last_pct = -1
 
     def tick():
@@ -233,10 +236,31 @@ def find_programs(arc, read_errors=None, pause=0.5, modules=(), progress=None):
         step, start = (8, 0) if ext == "nushdb" else (256, 0x30)
         add_file(programs, ids, data, step, start)
         tick()
+    for path in extra:
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError as e:
+            unread += 1
+            if read_errors is not None:
+                read_errors.append(e)
+            tick()
+            continue
+        step, start = LOOSE_EXT[os.path.splitext(path)[1].lower()]
+        add_file(programs, ids, data, step, start)
+        tick()
     return programs, unread
 
 
 LOOSE_EXT = {".eff": (256, 0x30), ".arc": (256, 0x30), ".nushdb": (8, 0)}
+HDR_MODS = ("hdr", "hdr-assets", "hdr-stages")
+
+
+def hdr_files(tree):
+    """The .eff/.nushdb/.arc files of an installed HewDraw Remix (mods/hdr, hdr-assets, hdr-stages), if any."""
+    dirs = [os.path.join(tree, "mods", name) for name in HDR_MODS]
+    dirs = [d for d in dirs if os.path.isdir(d)]
+    return loose_files(dirs) if dirs else []
 
 
 def loose_files(paths):
@@ -617,9 +641,12 @@ def prepare(a, tree, cache, t0):
         if PREP and total:
             PREP.say("list", done * 100 // total)
 
+    extra = hdr_files(tree)
+    if extra:
+        print(f"including {len(extra)} HDR shader files", flush=True)
     try:
         programs, unread = find_programs(
-            arc, read_errors, modules=module_images(tree), progress=report)
+            arc, read_errors, modules=module_images(tree), extra_files=extra, progress=report)
     except DiskGone as e:
         raise SystemExit(f"\nThe disk stopped answering: {READ_GIVE_UP} of the game's files running could not be read "
                          f"({e}). Check that it is still there (an SD card that came loose, a drive that went to sleep), "
