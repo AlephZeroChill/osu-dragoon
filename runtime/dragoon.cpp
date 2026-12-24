@@ -13,7 +13,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <vector>
 #ifndef _WIN32
 #include <sys/resource.h>
 #include <sys/uio.h>
@@ -159,20 +158,22 @@ static int by_address(const void *a, const void *b) {
 }
 
 static SRWLOCK hooks = SRWLOCK_INIT;   /* (what `held` and `inlined` say is what the engine has) */
-static std::vector<u64> backs;   /* (all that hold() has put a hook at) */
+static u64 *backs;   /* (all that hold() has put a hook at. No std::vector: deps/msvc has no C++ library, tools/msvc_deps.py) */
+static size_t back_count, back_room;
 static void hold(u64 back);
 
 /* (at exit. Another file first, then its name: a game that is started again meanwhile reads all of it or none) */
 static void write_known(void) {
-    AcquireSRWLockExclusive(&hooks);
-    const std::vector<u64> held_at = backs;
-    ReleaseSRWLockExclusive(&hooks);
     size_t room = dragoon_regions(engine, NULL, 0) + 4096, n;
-    u64 *pcs = (u64 *)malloc((room + held_at.size() + known_count) * sizeof *pcs);
+    AcquireSRWLockExclusive(&hooks);
+    const size_t held_now = back_count;
+    u64 *pcs = (u64 *)malloc((room + held_now + known_count) * sizeof *pcs);
+    if (pcs && held_now) memcpy(pcs + room, backs, held_now * sizeof *pcs);
+    ReleaseSRWLockExclusive(&hooks);
     if (!pcs) return;
     n = dragoon_regions(engine, pcs, room);
     if (n > room) n = room;
-    for (u64 back : held_at) pcs[n++] = back | 1;
+    for (size_t i = 0; i < held_now; i++) pcs[n++] = pcs[room + i] | 1;
     /* (a module that this run did not load keeps what was known of it) */
     for (size_t i = 0; i < known_count; i++) if (!is_code(known[i] & ~1ull)) pcs[n++] = known[i];
     qsort(pcs, n, sizeof *pcs, by_address);
@@ -296,7 +297,12 @@ static void hold(u64 back) {
     if (!bit_at(held, back)) {
         if (!rt_native_at(back)) dragoon_hook_call(engine, back, maybe_back, NULL);   /* (else the engine stops there anyway) */
         set_bit_at(held, back);
-        backs.push_back(back);
+        if (back_count == back_room) {
+            size_t more = back_room ? back_room * 2 : 4096;
+            u64 *now = (u64 *)realloc(backs, more * sizeof *now);
+            if (now) backs = now, back_room = more;
+        }
+        if (back_count < back_room) backs[back_count++] = back;   /* (else the next start does not know it ahead) */
     }
     ReleaseSRWLockExclusive(&hooks);
 }
