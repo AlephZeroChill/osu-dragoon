@@ -41,6 +41,10 @@ elif cmd[0] in ('hdr-download','hdr-update'):
  installed('v0.50.12','AB');result(ok=True)
 elif cmd[0]=='hdr-only':hdr_only(cmd[1]=='on');result(ok=True)
 elif cmd[0]=='hdr-ready':result(ok=True,ready=not (root/'stale').exists())
+elif cmd[0]=='refresh':
+ print(''.join(f'LOG (standard) made_up_{n}.nro: plugin made_up_{n}.nro -> made_up_{n}\n' for n in range(14)),end='')
+ if (root/'stops').exists():print("LOG the build stopped (code 1); its last lines:\nLOG   Traceback\nLOG   FileNotFoundError: made-up.exe")
+ result(ok=False,error='the plugin build stopped' if (root/'stops').exists() else 'The plugin probe failed (code 1)');sys.exit(1)
 elif cmd[0]=='build':(root/'stale').unlink(missing_ok=True);print('LOG percent 100');result(ok=True)
 else:result(ok=True)
 """;
@@ -170,6 +174,17 @@ else:result(ok=True)
         Check((int)select.GetValue(surface)! == 2, "the PLAY page opens on the last card played");
         window.KeyPress(Key.Down, RawInputModifiers.None, PhysicalKey.ArrowDown, null); Check((int)select.GetValue(surface)! >= 3, "down: the row below");
         window.KeyPress(Key.Up, RawInputModifiers.None, PhysicalKey.ArrowUp, null); Check((int)select.GetValue(surface)! < 3, "up: back to the three cards");
+
+        // a tool that stopped: why, not the first of the steps before it (a player's picture of the dialog, 2026-12-24)
+        string Refresh() { try { Finish((Task)Invoke(window, "ModCommand", "refresh", null!, true)!); return ""; } catch (InvalidOperationException e) { return e.Message; } }
+        string note = "\n\nThe steps before it are in build/logs/mods_error.log.", said = Refresh();
+        Check(said == "The plugin probe failed (code 1)" + note, "a stopped tool: the dialog says why");
+        Check(File.ReadAllLines(p.PathIn("build", "logs", "mods_error.log")).Count(l => l.StartsWith("LOG ")) == 14, "and every step is in the log");
+        surface.Alert("COULD NOT CHECK MODS", said); Draw("tool-stopped"); surface.Activate("modal:yes");
+        File.WriteAllText(p.PathIn("stops"), "");
+        Check(Refresh() == "the plugin build stopped\n\nFileNotFoundError: made-up.exe" + note, "a stopped build: its last line as well"); Called();
+        Check(ToolOutput.Error("{\"error\": \"mods.json is damaged\"}\n") == "mods.json is damaged", "the mods' status: its error");
+        Check(ToolOutput.Error("one\nTraceback\nValueError: x\n") == "one\nTraceback\nValueError: x" && ToolOutput.Error(string.Join("\n", Enumerable.Range(1, 9))) == "4\n5\n6\n7\n8\n9", "a tool that broke: its last lines");
 
         // taken out again
         Invoke(window, "PrepareHdr"); Pump(() => !surface.OperationRunning); Called();

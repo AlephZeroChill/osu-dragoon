@@ -331,8 +331,17 @@ public sealed partial class MainWindow : Window
     {
         var p=RequireProject();var output=new StringBuilder();
         int exit=await ProcessRunner.Run(new Command(p.Python,new[]{p.PathIn("tools",script)}.Concat(args).ToArray(),p.Root),line=>{output.AppendLine(line);observe?.Invoke(line);},CancellationToken.None);
-        if(exit!=0)throw new InvalidOperationException(output.Length>0?output.ToString():$"{script} failed (exit {exit}).");
+        if(exit!=0)throw new InvalidOperationException(output.Length>0?ToolFailure(p,output.ToString()):$"{script} failed (exit {exit}).");
         return output.ToString().Trim();
+    }
+    /// <summary>Why a tool stopped, for the player; the steps before that are in a file.</summary>
+    static string ToolFailure(Project p,string output)
+    {
+        string error=ToolOutput.Error(output);
+        if(!ToolOutput.HasSteps(output))return error;
+        try{Directory.CreateDirectory(p.PathIn("build","logs"));File.WriteAllText(p.PathIn("build","logs","mods_error.log"),output);}
+        catch(Exception e) when(e is IOException or UnauthorizedAccessException){return error;}
+        return error+"\n\nThe steps before it are in build/logs/mods_error.log.";
     }
     async Task RefreshMods()
     {
