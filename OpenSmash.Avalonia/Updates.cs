@@ -19,8 +19,8 @@ public sealed partial class MainWindow
     async Task CheckUpdates(bool atBoot=false)
     {
         if(_closed||_updateBusy)return;
-        // (a package with the finished program: GitHub's releases are the recompiled game's sources, and would replace this one's)
-        if(_project?.IsFinished==true){_updateStatus="uptodate";Surface.SetUpdateResult("uptodate","To update, start a newer OpenSmash AppImage. Your save, mods and settings stay.");return;}
+        // (a package with the finished program: update from Dragoon binary releases on GitHub, DragoonUpdates.cs)
+        if(_project?.IsFinished==true){await CheckDragoonUpdate(atBoot);return;}
         _updateBusy=true;_updateStatus="checking";Surface.SetUpdateResult("checking","");
         string local="",head="",message="";int behind=0;
         _releaseCommit=null;
@@ -117,6 +117,7 @@ public sealed partial class MainWindow
     }
     async Task ApplyUpdate()
     {
+        if(_project?.IsFinished==true){await ApplyDragoonUpdate();return;}
         if(_closed||_updateBusy||Surface.OperationRunning||Surface.GameRunning)return;
         _updateBusy=true;Surface.SetOperationLabel("UPDATING OPENSMASH");Surface.OperationRunning=true;Surface.SetUpdateResult("updating","Updating OpenSmash...");
         string failure="";bool restart=false,launcherReplaced=false;

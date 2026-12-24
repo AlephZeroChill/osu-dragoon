@@ -1,7 +1,12 @@
 // The launcher's setup where the program came finished in a package (tools/dragoon.py shipped): the player chooses their
 // files and nothing is built, updated from the recompiled game's releases, or said to take hours. No game files here.
+using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
 using Avalonia.Headless;
+using Avalonia.Threading;
 using OpenSmash;
 using OpenSmash.Core;
 using OpenSmash.Visuals;
@@ -102,11 +107,84 @@ static class FinishedSetupChecks
         surface.Activate("modal:yes");
         Check(surface.IsInstaller && !surface.HasPrompt, "it opens the setup");
 
-        // it came as a package: GitHub's releases are the recompiled game's, and must not replace it or stall Play
-        var check = (Task)typeof(MainWindow).GetMethod("CheckUpdates", inside)!.Invoke(window, [true])!;
-        Check(check.IsCompletedSuccessfully && (string)typeof(MainWindow).GetField("_updateStatus", inside)!.GetValue(window)! == "uptodate", "no update from the recompiled game's releases");
+        // Binary release updates from GitHub (AlephZeroChill/osu-dragoon): 404 before first release stays uptodate,
+        // a newer binary release is detected and applied via --update-only with SHA-256 verification.
         var stale = (Task<bool>)typeof(MainWindow).GetMethod("CheckStaleGame", inside)!.Invoke(window, [p])!;
         Check(stale.IsCompletedSuccessfully && !stale.Result, "CheckStaleGame skips shipped packages without network");
+
+        string? prevApi = Environment.GetEnvironmentVariable("OPENSMASH_DRAGOON_RELEASE_API");
+        try
+        {
+            var probe = new TcpListener(IPAddress.Loopback, 0); probe.Start();
+            int port = ((IPEndPoint)probe.LocalEndpoint).Port; probe.Stop();
+            string baseUrl = $"http://127.0.0.1:{port}";
+            Environment.SetEnvironmentVariable("OPENSMASH_DRAGOON_RELEASE_API", baseUrl);
+
+            byte[] fakeAppImage = Encoding.UTF8.GetBytes("#!/bin/sh\nset -e\n[ \"$1\" = \"--update-only\" ]\nprintf 'runtime 0x1\\ntag v0.2.0\\n' > \"$OPENSMASH_HOME/build-linux/shipped.txt\"\nprintf 'ok' > \"$OPENSMASH_HOME/updated_marker.txt\"\n");
+            string fakeSha = Convert.ToHexString(SHA256.HashData(fakeAppImage)).ToLowerInvariant();
+            bool publish = false;
+            using var server = new HttpListener();
+            server.Prefixes.Add(baseUrl + "/");
+            server.Start();
+            var serve = Task.Run(async () =>
+            {
+                while (server.IsListening)
+                {
+                    HttpListenerContext ctx;
+                    try { ctx = await server.GetContextAsync(); }
+                    catch (HttpListenerException) { break; }
+                    catch (ObjectDisposedException) { break; }
+                    if (ctx.Request.Url!.AbsolutePath == "/releases/latest")
+                    {
+                        if (!publish)
+                        {
+                            ctx.Response.StatusCode = 404;
+                            ctx.Response.Close();
+                            continue;
+                        }
+                        string assetName = p.Platform == DesktopPlatform.Windows ? "OpenSmash-Dragoon-win-x64.zip" : "OpenSmash-x86_64.AppImage";
+                        byte[] body = Encoding.UTF8.GetBytes(
+                            $"{{\"tag_name\":\"v0.2.0\",\"target_commitish\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"assets\":[{{\"name\":\"{assetName}\",\"browser_download_url\":\"{baseUrl}/download/{assetName}\",\"digest\":\"sha256:{fakeSha}\"}}]}}");
+                        ctx.Response.ContentType = "application/json";
+                        ctx.Response.ContentLength64 = body.Length;
+                        await ctx.Response.OutputStream.WriteAsync(body);
+                        ctx.Response.Close();
+                    }
+                    else if (ctx.Request.Url.AbsolutePath.StartsWith("/download/", StringComparison.Ordinal))
+                    {
+                        ctx.Response.ContentType = "application/octet-stream";
+                        ctx.Response.ContentLength64 = fakeAppImage.Length;
+                        await ctx.Response.OutputStream.WriteAsync(fakeAppImage);
+                        ctx.Response.Close();
+                    }
+                    else { ctx.Response.StatusCode = 404; ctx.Response.Close(); }
+                }
+            });
+
+            static void Wait(Task t) { while (!t.IsCompleted) { Dispatcher.UIThread.RunJobs(); Thread.Sleep(10); } t.GetAwaiter().GetResult(); }
+
+            File.WriteAllText(Path.Combine(beside, "shipped.txt"), "runtime 0x1\ntag v0.1.0\n");
+            Wait((Task)typeof(MainWindow).GetMethod("CheckUpdates", inside)!.Invoke(window, [true])!);
+            Check((string)typeof(MainWindow).GetField("_updateStatus", inside)!.GetValue(window)! == "uptodate", "no binary release yet (404) stays up to date");
+
+            publish = true;
+            Wait((Task)typeof(MainWindow).GetMethod("CheckUpdates", inside)!.Invoke(window, [false])!);
+            Check((string)typeof(MainWindow).GetField("_updateStatus", inside)!.GetValue(window)! == "available", "newer GitHub binary release is detected");
+
+            if (p.Platform == DesktopPlatform.Linux)
+            {
+                Wait((Task)typeof(MainWindow).GetMethod("ApplyUpdate", inside)!.Invoke(window, null)!);
+                Check(File.Exists(Path.Combine(home, "updated_marker.txt")), "binary AppImage update ran --update-only against the install folder");
+                Check(!File.Exists(Path.Combine(home, "build", "updates", "OpenSmash-x86_64.AppImage")), "downloaded AppImage cleaned up after install");
+                Check((string)typeof(MainWindow).GetField("_updateStatus", inside)!.GetValue(window)! == "uptodate", "after applying binary release, status is up to date");
+            }
+            server.Stop();
+            serve.Wait(2000);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("OPENSMASH_DRAGOON_RELEASE_API", prevApi);
+        }
         window.Close();
     }
 }

@@ -82,15 +82,19 @@ def show(message):
             return
 
 
-def main():
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    update_only = "--update-only" in args
     folder = home()
     try:
         install(PACKAGE, folder)
     except (OSError, SystemExit) as e:
         show(f"OpenSmash could not be put into {folder}: {e.strerror if isinstance(e, OSError) and e.strerror else e}")
         return 1
+    if update_only:
+        return 0
     os.chdir(folder)
-    os.execvp("bash", ["bash", os.path.join(folder, "opensmash-launcher.sh"), *sys.argv[1:]])
+    os.execvp("bash", ["bash", os.path.join(folder, "opensmash-launcher.sh"), *args])
 
 
 if __name__ == "__main__":

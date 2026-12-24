@@ -113,10 +113,18 @@ def shipped(tree):
     return built_with_it(tree) and os.path.isfile(beside_program(tree, SHIPPED))
 
 
-def write_shipped(out, runtime):
-    """SHIPPED in the folder of a program: the number that its modules' files must have (runtime_id)."""
+def write_shipped(out, runtime, commit=None, tag=None, repo=None):
+    """SHIPPED in the folder of a program: the number that its modules' files must have (runtime_id),
+    plus optional release metadata (commit, tag, repo) used by binary self-updates."""
+    lines = [f"runtime {runtime_id(runtime):#x}\n"]
+    if commit:
+        lines.append(f"commit {commit}\n")
+    if tag:
+        lines.append(f"tag {tag}\n")
+    if repo:
+        lines.append(f"repo {repo}\n")
     with open(os.path.join(out, SHIPPED), "w", newline="\n") as f:
-        f.write(f"runtime {runtime_id(runtime):#x}\n")
+        f.writelines(lines)
 
 
 def for_another_program(tree):

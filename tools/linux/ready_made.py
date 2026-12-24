@@ -182,7 +182,7 @@ def take_out(folder, commit, to):
         raise SystemExit(f"{commit} could not be taken out of {folder}")
 
 
-def build_program(tree, work, env):
+def build_program(tree, work, env, commit=None, tag=None, repo=None):
     """The program and the shader tool in the tree, by its own tools."""
     tool, out = os.path.join(tree, "tools"), os.path.join(tree, "build-linux")
     made = os.path.join(work, "made")   # (build_linux.py's own folder: objects and notes that nobody needs)
@@ -194,7 +194,7 @@ def build_program(tree, work, env):
     run([sys.executable, "-c", "import sys, shader_aot; shader_aot.build_tool(sys.argv[1])", os.path.join(out, "shaderaot")], cwd=tool, **env)
     with open(os.path.join(out, dragoon.NOTE), "w") as f:   # (its folder here has no git to ask)
         f.write(f"Dragoon {git(dragoon.folder(), 'rev-parse', '--short', 'HEAD')}\n")
-    dragoon.write_shipped(out, os.path.join(tree, "runtime"))
+    dragoon.write_shipped(out, os.path.join(tree, "runtime"), commit=commit, tag=tag, repo=repo)
 
 
 def build_launcher(tree, work, env):
@@ -206,11 +206,13 @@ def build_launcher(tree, work, env):
             shutil.rmtree(os.path.join(tree, part, folder), ignore_errors=True)
 
 
-def build(tree, work):
+def build(tree, work, commit=None, tag=None, repo=None):
     env = {"SSBU_LINUX_TOOLCHAIN": T.TOOLCHAIN, "SSBU_DRAGOON_DIR": os.path.join(tree, DRAGOON), "SSBU_ISA": "avx2",
            "GIT_CEILING_DIRECTORIES": work, "PYTHONDONTWRITEBYTECODE": "1"}
     with ThreadPoolExecutor() as pool:
-        for one in [pool.submit(make, tree, work, env) for make in (build_program, build_launcher)]:
+        jobs = [pool.submit(build_program, tree, work, env, commit, tag, repo),
+                pool.submit(build_launcher, tree, work, env)]
+        for one in jobs:
             one.result()
 
 
@@ -356,16 +358,26 @@ def write_appimage(folder, out):
                 shutil.copyfileobj(p, f)
     os.chmod(out + ".partial", 0o755)
     os.replace(out + ".partial", out)
-    print(f"{out}: {os.path.getsize(out) / 2**20:.0f} MB")
+    sha = digest(out)
+    with open(out + ".sha256", "w", encoding="utf-8", newline="\n") as f:
+        f.write(f"{sha}  {os.path.basename(out)}\n")
+    print(f"{out}: {os.path.getsize(out) / 2**20:.0f} MB (sha256 {sha})")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--commit", default="HEAD")
+    parser.add_argument("--tag", help="release tag recorded in shipped.txt for binary self-updates (default: exact git tag on --commit, if any)")
+    parser.add_argument("--repo", default="AlephZeroChill/osu-dragoon", help="GitHub owner/repo checked for binary releases")
     parser.add_argument("--out", default=os.path.join(REPO, "dist-linux"))
     a = parser.parse_args()
     if not shutil.which(os.environ.get("MKSQUASHFS") or "mksquashfs"):
         raise SystemExit("mksquashfs is missing (squashfs-tools; MKSQUASHFS names another one)")
+    commit_sha = git(REPO, "rev-parse", a.commit)
+    tag = a.tag
+    if not tag:
+        r = subprocess.run(["git", "-C", REPO, "describe", "--tags", "--exact-match", a.commit], capture_output=True, text=True)
+        tag = r.stdout.strip() or None
     work = os.path.join(os.path.abspath(a.out), "ready-made")
     app = os.path.join(work, "OpenSmash")
     tree = os.path.join(app, "opensmash")
@@ -376,7 +388,7 @@ def main():
     take_out(REPO, a.commit, tree)
     take_out(dragoon.folder(), "HEAD", os.path.join(tree, DRAGOON))
     archive_source(tree, os.path.join(app, "source.tar.zst"))
-    build(tree, work)
+    build(tree, work, commit=commit_sha, tag=tag, repo=a.repo)
     add_parts(tree)
     add_licences(tree)
     prune_runtime(tree)

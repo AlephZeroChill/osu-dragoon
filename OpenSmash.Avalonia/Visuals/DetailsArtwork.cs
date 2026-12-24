@@ -403,7 +403,7 @@ public sealed partial class ClassicSurface
             {
                 case "checking": status = "CHECKING GITHUB\u2026"; color = ArtworkTheme.Muted; break;
                 case "updating": status = "UPDATING OPENSMASH\u2026"; color = ArtworkTheme.Accent; break;
-                case "available": status = _updateBehind == 1 ? "1 NEW COMMIT" : $"{_updateBehind} NEW COMMITS"; color = ArtworkTheme.Accent; break;
+                case "available": status = Project?.IsFinished == true ? "UPDATE AVAILABLE" : (_updateBehind == 1 ? "1 NEW COMMIT" : $"{_updateBehind} NEW COMMITS"); color = ArtworkTheme.Accent; break;
                 case "uptodate": status = "UP TO DATE"; color = ArtworkTheme.Text; break;
                 case "error": status = "COULD NOT CHECK"; color = ArtworkTheme.Muted; break;
                 default: status = "NOT CHECKED YET"; color = ArtworkTheme.Dim; break;

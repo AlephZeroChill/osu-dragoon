@@ -99,6 +99,15 @@ class Start(unittest.TestCase):
         self.assertEqual(self.start.home({'HOME': '/h', 'XDG_DATA_HOME': '/d'}), '/d/OpenSmash')
         self.assertEqual(self.start.home({'HOME': '/h', 'XDG_DATA_HOME': '/d', 'OPENSMASH_HOME': '/games/smash'}), '/games/smash')
 
+    def test_update_only_installs_without_launching(self):
+        from unittest import mock
+        one = self.package('one', {'tools/a.py': 'v2'})
+        with mock.patch.object(self.start, 'PACKAGE', one), \
+                mock.patch.dict(os.environ, {'OPENSMASH_HOME': self.home}), \
+                mock.patch.object(os, 'execvp', side_effect=AssertionError('must not launch')):
+            self.assertEqual(self.start.main(['--update-only']), 0)
+        self.assertEqual(self.read('tools/a.py'), 'v2')
+
 
 if __name__ == '__main__':
     unittest.main()

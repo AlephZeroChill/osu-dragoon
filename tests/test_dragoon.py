@@ -495,7 +495,8 @@ class Tools(unittest.TestCase):
             self.assertFalse(dragoon.shipped(self.tree))
             self.assertIn("host.c", skyline.game_link_reason(self.tree))
             self.assertEqual(skyline.needs_build(self.tree), "another commit")
-            dragoon.write_shipped(os.path.join(self.tree, "build-linux"), "runtime")
+            dragoon.write_shipped(os.path.join(self.tree, "build-linux"), "runtime",
+                                  commit="a" * 40, tag="v0.1.0", repo="AlephZeroChill/osu-dragoon")
             self.assertTrue(dragoon.shipped(self.tree))
             self.assertEqual([c[1] for c in dragoon.commands(self.tree, 4)], [os.path.join(dragoon.TOOLS, "dragoon.py")])
             # its modules: none yet, those of the program before it, its own

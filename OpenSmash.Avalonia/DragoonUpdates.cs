@@ -1,0 +1,351 @@
+using System.IO.Compression;
+using System.Net;
+using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using OpenSmash.Core;
+
+namespace OpenSmash;
+
+// Binary release self-updates for shipped Dragoon packages (build-linux/shipped.txt or build/shipped.txt).
+// Kept in its own partial class so upstream Updates.cs stays easy to rebase.
+public sealed partial class MainWindow
+{
+    const string DefaultDragoonReleaseRepo = "AlephZeroChill/osu-dragoon";
+
+    sealed record DragoonRelease(string Tag, string Commit, string AssetName, string DownloadUrl, string? Sha256, string? Sha256Url);
+    sealed record ShippedMeta(string Runtime, string Commit, string Tag, string Repo);
+
+    DragoonRelease? _dragoonRelease;
+
+    static ShippedMeta ReadShippedMeta(Project p)
+    {
+        string runtime = "", commit = "", tag = "", repo = "";
+        string path = Path.Combine(Path.GetDirectoryName(p.GameExecutable)!, "shipped.txt");
+        if (File.Exists(path))
+        {
+            foreach (string raw in File.ReadLines(path))
+            {
+                string[] parts = raw.Trim().Split((char[]?)null, 2, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length < 2) continue;
+                switch (parts[0].ToLowerInvariant())
+                {
+                    case "runtime": runtime = parts[1].Trim(); break;
+                    case "commit": commit = parts[1].Trim(); break;
+                    case "tag": tag = parts[1].Trim(); break;
+                    case "repo": repo = parts[1].Trim(); break;
+                }
+            }
+        }
+        if (commit.Length == 0)
+        {
+            string source = p.PathIn("tools", "source_version.txt");
+            if (File.Exists(source))
+            {
+                string first = File.ReadAllText(source).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+                if (Regex.IsMatch(first, @"^[0-9a-fA-F]{40}$")) commit = first.ToLowerInvariant();
+            }
+        }
+        return new(runtime, commit, tag, repo);
+    }
+
+    static string DragoonReleaseApiBase(ShippedMeta meta)
+    {
+        string? explicitApi = Environment.GetEnvironmentVariable("OPENSMASH_DRAGOON_RELEASE_API")?.Trim();
+        if (!string.IsNullOrEmpty(explicitApi)) return explicitApi.TrimEnd('/');
+        string? envRepo = Environment.GetEnvironmentVariable("OPENSMASH_DRAGOON_RELEASE_REPO")?.Trim();
+        string repo = !string.IsNullOrEmpty(envRepo) ? envRepo
+            : !string.IsNullOrEmpty(meta.Repo) ? meta.Repo
+            : DefaultDragoonReleaseRepo;
+        return "https://api.github.com/repos/" + repo.Trim('/');
+    }
+
+    static (string Name, string Url, string? Sha256, string? Sha256Url)? SelectDragoonAsset(JsonElement assets, DesktopPlatform platform)
+    {
+        if (assets.ValueKind != JsonValueKind.Array) return null;
+        var list = new List<(string Name, string Url, string? Digest)>();
+        foreach (var item in assets.EnumerateArray())
+        {
+            string name = item.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
+            string url = item.TryGetProperty("browser_download_url", out var u) ? u.GetString() ?? "" : "";
+            string? digest = item.TryGetProperty("digest", out var d) ? d.GetString() : null;
+            if (name.Length > 0 && url.Length > 0) list.Add((name, url, digest));
+        }
+        (string Name, string Url, string? Digest)? picked = platform switch
+        {
+            DesktopPlatform.Linux => list.FirstOrDefault(a => a.Name.EndsWith(".AppImage", StringComparison.OrdinalIgnoreCase) && a.Name.Contains("x86_64", StringComparison.OrdinalIgnoreCase)) is { Name.Length: > 0 } x64
+                ? x64
+                : list.FirstOrDefault(a => a.Name.EndsWith(".AppImage", StringComparison.OrdinalIgnoreCase)) is { Name.Length: > 0 } anyApp
+                    ? anyApp
+                    : null,
+            DesktopPlatform.Windows => list.FirstOrDefault(a => a.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) && a.Name.Contains("win", StringComparison.OrdinalIgnoreCase)) is { Name.Length: > 0 } winZip
+                ? winZip
+                : null,
+            _ => null,
+        };
+        if (picked == null) return null;
+        string? sha = ParseSha256Digest(picked.Value.Digest);
+        var shaAsset = list.FirstOrDefault(a => a.Name.Equals(picked.Value.Name + ".sha256", StringComparison.OrdinalIgnoreCase));
+        return (picked.Value.Name, picked.Value.Url, sha, shaAsset.Url is { Length: > 0 } ? shaAsset.Url : null);
+    }
+
+    static string? ParseSha256Digest(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        string s = text.Trim();
+        if (s.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase)) s = s[7..].Trim();
+        string first = s.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+        return Regex.IsMatch(first, @"^[0-9a-fA-F]{64}$") ? first.ToLowerInvariant() : null;
+    }
+
+    static bool SameReleaseCommit(string localCommit, string releaseCommit)
+    {
+        if (localCommit.Length < 7 || releaseCommit.Length < 7) return false;
+        return localCommit.StartsWith(releaseCommit, StringComparison.OrdinalIgnoreCase)
+            || releaseCommit.StartsWith(localCommit, StringComparison.OrdinalIgnoreCase);
+    }
+
+    async Task CheckDragoonUpdate(bool atBoot = false)
+    {
+        if (_closed || _updateBusy || _project == null) return;
+        string? apiOverride = Environment.GetEnvironmentVariable("OPENSMASH_DRAGOON_RELEASE_API")?.Trim();
+        if (string.Equals(apiOverride, "off", StringComparison.OrdinalIgnoreCase))
+        {
+            _dragoonRelease = null;
+            _updateStatus = "uptodate";
+            Surface.SetUpdateResult("uptodate", "Binary release updates are disabled.");
+            return;
+        }
+        var p = _project;
+        var meta = ReadShippedMeta(p);
+        string apiBase = DragoonReleaseApiBase(meta);
+        _updateBusy = true;
+        _updateStatus = "checking";
+        _dragoonRelease = null;
+        Surface.SetUpdateResult("checking", "");
+        string localShown = meta.Tag.Length > 0 ? meta.Tag : meta.Commit;
+        string remoteShown = "", message = "";
+        int behind = 0;
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, apiBase + "/releases/latest");
+            request.Headers.UserAgent.ParseAdd("OpenSmash-Launcher/1.0");
+            using var response = await Http.SendAsync(request);
+            if (response.StatusCode == HttpStatusCode.NotFound)
+            {
+                _updateStatus = "uptodate";
+                message = "No binary release has been published on GitHub yet.";
+            }
+            else
+            {
+                response.EnsureSuccessStatusCode();
+                using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                var root = doc.RootElement;
+                string tag = root.TryGetProperty("tag_name", out var tn) ? tn.GetString()?.Trim() ?? "" : "";
+                string commit = root.TryGetProperty("target_commitish", out var tc) ? tc.GetString()?.Trim() ?? "" : "";
+                remoteShown = tag.Length > 0 ? tag : commit;
+                var asset = root.TryGetProperty("assets", out var assets) ? SelectDragoonAsset(assets, p.Platform) : null;
+                if (tag.Length == 0 || asset == null)
+                {
+                    _updateStatus = "uptodate";
+                    message = tag.Length > 0
+                        ? $"Release {tag} has no binary package for {p.Platform}."
+                        : "No binary release is available yet.";
+                }
+                else if ((meta.Tag.Length > 0 && meta.Tag.Equals(tag, StringComparison.OrdinalIgnoreCase))
+                    || SameReleaseCommit(meta.Commit, commit))
+                {
+                    _updateStatus = "uptodate";
+                    message = $"OpenSmash {tag} is up to date.";
+                }
+                else if (meta.Tag.Length > 0
+                    && SemVer.TryParse(meta.Tag.TrimStart('v', 'V'), out var localVer)
+                    && SemVer.TryParse(tag.TrimStart('v', 'V'), out var remoteVer)
+                    && localVer.CompareTo(remoteVer) >= 0)
+                {
+                    _updateStatus = "uptodate";
+                    message = $"You have a newer build ({meta.Tag}) than release {tag}.";
+                }
+                else
+                {
+                    _dragoonRelease = new DragoonRelease(tag, commit, asset.Value.Name, asset.Value.Url, asset.Value.Sha256, asset.Value.Sha256Url);
+                    _updateStatus = "available";
+                    behind = 1;
+                    message = $"Binary release {tag} is available ({asset.Value.Name}). Your save, mods and settings stay.";
+                }
+            }
+        }
+        catch (Exception error)
+        {
+            // At boot, offline/rate-limited checks shouldn't alarm the user; show clearly on manual check.
+            if (atBoot)
+            {
+                _updateStatus = "uptodate";
+                message = "Could not reach GitHub for binary updates (" + error.Message + ").";
+            }
+            else
+            {
+                _updateStatus = "error";
+                message = error.Message;
+            }
+        }
+        finally
+        {
+            _updateBusy = false;
+            if (!_closed) Surface.SetUpdateResult(_updateStatus, message, localShown, remoteShown, behind);
+        }
+    }
+
+    async Task ApplyDragoonUpdate()
+    {
+        if (_closed || _updateBusy || Surface.OperationRunning || Surface.GameRunning || _project == null) return;
+        if (_dragoonRelease == null)
+        {
+            await CheckDragoonUpdate();
+            if (_dragoonRelease == null) return;
+        }
+        var p = _project;
+        var rel = _dragoonRelease;
+        _updateBusy = true;
+        Surface.SetOperationLabel($"DOWNLOADING {rel.Tag}");
+        Surface.OperationRunning = true;
+        Surface.SetUpdateResult("updating", $"Downloading {rel.AssetName} ({rel.Tag})...");
+        string launcherBefore = LauncherStamp();
+        string updatesDir = p.PathIn("build", "updates");
+        string partial = Path.Combine(updatesDir, rel.AssetName + ".partial");
+        string finalAsset = Path.Combine(updatesDir, rel.AssetName);
+        string failure = "";
+        bool launcherReplaced = false;
+        try
+        {
+            Directory.CreateDirectory(updatesDir);
+            string? expectedSha = rel.Sha256;
+            if (expectedSha == null && !string.IsNullOrEmpty(rel.Sha256Url))
+            {
+                using var shaReq = new HttpRequestMessage(HttpMethod.Get, rel.Sha256Url);
+                shaReq.Headers.UserAgent.ParseAdd("OpenSmash-Launcher/1.0");
+                using var shaRes = await Http.SendAsync(shaReq);
+                if (shaRes.IsSuccessStatusCode) expectedSha = ParseSha256Digest(await shaRes.Content.ReadAsStringAsync());
+            }
+            using (var req = new HttpRequestMessage(HttpMethod.Get, rel.DownloadUrl))
+            {
+                req.Headers.UserAgent.ParseAdd("OpenSmash-Launcher/1.0");
+                using var res = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+                res.EnsureSuccessStatusCode();
+                await using var input = await res.Content.ReadAsStreamAsync();
+                await using var output = File.Create(partial);
+                using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                byte[] buf = new byte[131072];
+                int read;
+                while ((read = await input.ReadAsync(buf)) > 0)
+                {
+                    await output.WriteAsync(buf.AsMemory(0, read));
+                    hasher.AppendData(buf, 0, read);
+                }
+                string actualSha = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+                if (expectedSha != null && !actualSha.Equals(expectedSha, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException($"Checksum mismatch for {rel.AssetName} (expected {expectedSha[..12]}..., got {actualSha[..12]}...).");
+            }
+            File.Move(partial, finalAsset, overwrite: true);
+
+            Surface.SetOperationLabel($"INSTALLING {rel.Tag}");
+            Surface.SetUpdateResult("updating", $"Installing binary release {rel.Tag}...");
+            if (p.Platform == DesktopPlatform.Linux && finalAsset.EndsWith(".AppImage", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!OperatingSystem.IsWindows())
+                    File.SetUnixFileMode(finalAsset, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                        | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+                var applyCmd = new Command(finalAsset, ["--update-only"], p.Root)
+                {
+                    Environment = new Dictionary<string, string>
+                    {
+                        ["APPIMAGE_EXTRACT_AND_RUN"] = "1",
+                        ["OPENSMASH_HOME"] = p.Root,
+                    }
+                };
+                await RunUpdateStep(applyCmd, "binary_update.log");
+            }
+            else if (finalAsset.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            {
+                ApplyDragoonZip(finalAsset, p.Root);
+            }
+            else
+            {
+                throw new InvalidOperationException($"Unsupported binary release format: {rel.AssetName}");
+            }
+            try { File.Delete(finalAsset); } catch (IOException) { }
+
+            // Re-prepare the 3 boot modules only if the new runtime changed its HLE/wrap table (runtime_id).
+            string exefs = p.PathIn("dump", "exefs");
+            if (Directory.Exists(exefs) && File.Exists(p.PathIn("dump", "modules", "main.module.bin")))
+            {
+                int stale = await ProcessRunner.Run(new Command(p.Python, ["-c",
+                    "import sys; sys.path.insert(0, 'tools'); import dragoon; sys.exit(0 if dragoon.for_another_program('.') else 1)"], p.Root),
+                    _ => { }, CancellationToken.None);
+                if (stale == 0)
+                {
+                    Surface.SetOperationLabel("UPDATING BOOT MODULES");
+                    await RunUpdateStep(new Command(p.Python, [p.PathIn("tools", "dragoon.py"), exefs,
+                        "--out", p.PathIn("dump", "modules"), "--nro", p.PathIn("dump", "nro")], p.Root), "dragoon_update.log");
+                }
+            }
+            launcherReplaced = LauncherStamp() != launcherBefore;
+            _dragoonRelease = null;
+        }
+        catch (Exception error)
+        {
+            failure = error.Message;
+            try { if (File.Exists(partial)) File.Delete(partial); } catch (IOException) { }
+        }
+        finally
+        {
+            _updateBusy = false;
+            Surface.OperationRunning = false;
+            Surface.InvalidateVisual();
+        }
+        if (_closed) return;
+        if (failure.Length > 0)
+        {
+            Surface.SetUpdateResult("error", "Update did not finish: " + failure);
+            Surface.Alert("UPDATE DID NOT FINISH", failure + "\n\nYour existing install, save, mods and settings were left intact.");
+            return;
+        }
+        await CheckDragoonUpdate();
+        if (!_closed)
+            Surface.Alert("OPENSMASH UPDATED", launcherReplaced
+                ? $"Updated to {rel.Tag}. Your save, mods and settings were kept. Close and reopen the launcher to use the updated launcher."
+                : $"Updated to {rel.Tag}. Your save, mods and settings were kept.");
+    }
+
+    static void ApplyDragoonZip(string zipPath, string root)
+    {
+        string[] keep = ["save", "mods", "config", "dump", "reports", "screenshots", "album", "captures", "online_server.txt", "online_name.txt", "online_direct.txt"];
+        using var archive = ZipFile.OpenRead(zipPath);
+        string? prefix = null;
+        var entries = archive.Entries.Where(e => !string.IsNullOrEmpty(e.Name)).ToList();
+        if (entries.Count > 0)
+        {
+            string first = entries[0].FullName.Replace('\\', '/');
+            int slash = first.IndexOf('/');
+            if (slash > 0)
+            {
+                string cand = first[..(slash + 1)];
+                if (entries.All(e => e.FullName.Replace('\\', '/').StartsWith(cand, StringComparison.Ordinal))) prefix = cand;
+            }
+        }
+        foreach (var entry in entries)
+        {
+            string rel = entry.FullName.Replace('\\', '/');
+            if (prefix != null) rel = rel[prefix.Length..];
+            if (string.IsNullOrEmpty(rel) || rel.StartsWith('/') || rel.Split('/').Contains("..")) continue;
+            string top = rel.Split('/')[0];
+            if (keep.Any(k => k.Equals(top, StringComparison.OrdinalIgnoreCase))) continue;
+            string dest = Path.Combine(root, rel.Replace('/', Path.DirectorySeparatorChar));
+            Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+            string tmp = dest + ".upd";
+            entry.ExtractToFile(tmp, overwrite: true);
+            File.Move(tmp, dest, overwrite: true);
+        }
+    }
+}
