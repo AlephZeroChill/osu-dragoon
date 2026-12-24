@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""What an OpenSmash AppImage does when it is started (tools/linux/ready_made.py makes one).
+
+An AppImage cannot be written to, and OpenSmash keeps its save, mods and settings beside the program. So
+OpenSmash goes into a folder of its own, ~/.local/share/OpenSmash (OPENSMASH_HOME names another), and runs
+from there. Another version of the AppImage replaces that folder's OpenSmash files when it is started, and
+removes those it no longer has; your save, mods, settings and the game's data are not among them."""
+import fcntl
+import os
+import shutil
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PACKAGE = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, HERE)
+from install_linux import merge_online_server, read_text, removed_paths, write_atomic  # noqa: E402
+
+FILES = "deps/package/files.txt"   # ("<sha256 or link target> <mode> <path>", a line for each file of the package)
+OF_ANY_LAUNCHER = {"fighter-icons", "licenses", "setup_reports_sent.txt"}   # (what the launcher of any OpenSmash keeps in ~/.local/share/OpenSmash)
+LOBBY = "online_server.txt"
+LOBBY_AS_IT_CAME = "deps/package/online_server.txt"
+
+
+def home(env=os.environ):
+    data = env.get("XDG_DATA_HOME") or os.path.join(env.get("HOME") or os.path.expanduser("~"), ".local", "share")
+    return os.path.abspath(env.get("OPENSMASH_HOME") or os.path.join(data, "OpenSmash"))
+
+
+def listed(folder):
+    """The package's files that a folder says it has: {path: (contents, mode)}."""
+    lines = (line.split(" ", 2) for line in read_text(os.path.join(folder, FILES)).splitlines())
+    return {path: (contents, mode) for contents, mode, path in lines}
+
+
+def put(package, folder, path):
+    source, to = os.path.join(package, path), os.path.join(folder, path)
+    if os.path.islink(source):
+        os.makedirs(os.path.dirname(to), exist_ok=True)
+        if os.path.lexists(to):
+            os.remove(to)
+        os.symlink(os.readlink(source), to)
+        return
+    with open(source, "rb") as f:
+        data = f.read()
+    if path == LOBBY and os.path.isfile(to):   # (your lobby's address or code stays)
+        data = merge_online_server(read_text(to), read_text(os.path.join(folder, LOBBY_AS_IT_CAME)),
+                                   data.decode("utf-8")).encode("utf-8")
+    write_atomic(to, data)
+    shutil.copymode(source, to)
+
+
+def install(package, folder):
+    """The package's files in the folder; how many were written or removed."""
+    note = os.path.join(folder, FILES)
+    if not os.path.isfile(note):
+        if os.path.isdir(folder) and set(os.listdir(folder)) - OF_ANY_LAUNCHER:
+            raise SystemExit(f"{folder} is there already and did not come from an AppImage. Move it away, or name another "
+                             "folder in OPENSMASH_HOME.")
+        write_atomic(note, b"")
+    with open(note + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)   # (a second start waits for the first one)
+        new, old = listed(package), listed(folder)
+        changed = [p for p in new if new[p] != old.get(p)]
+        for path in sorted(changed, key=lambda p: p == LOBBY_AS_IT_CAME):   # (after LOBBY, which compares with the old one)
+            put(package, folder, path)
+        gone = [p for p in removed_paths(old, new) if os.path.lexists(os.path.join(folder, p))]
+        for path in gone:
+            os.remove(os.path.join(folder, path))
+        if new != old:   # (last: one that was stopped is done again)
+            with open(os.path.join(package, FILES), "rb") as f:
+                write_atomic(note, f.read())
+        return len(changed) + len(gone)
+
+
+def show(message):
+    print(message, file=sys.stderr)
+    for command in (["zenity", "--error", "--title=OpenSmash", "--no-markup", "--text=" + message],
+                    ["kdialog", "--title", "OpenSmash", "--error", message]):
+        if shutil.which(command[0]):
+            subprocess.run(command, stderr=subprocess.DEVNULL)
+            return
+
+
+def main():
+    folder = home()
+    try:
+        install(PACKAGE, folder)
+    except (OSError, SystemExit) as e:
+        show(f"OpenSmash could not be put into {folder}: {e.strerror if isinstance(e, OSError) and e.strerror else e}")
+        return 1
+    os.chdir(folder)
+    os.execvp("bash", ["bash", os.path.join(folder, "opensmash-launcher.sh"), *sys.argv[1:]])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

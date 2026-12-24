@@ -10,8 +10,10 @@ The same recompiled game as the Windows build, as a native x86-64 Linux program.
   cache from the Windows build comes with this folder.
 - The window, controllers and sound use **SDL2**.
 
-There are two ways to get it:
+There are several ways to get it:
 
+- **The AppImage** (this fork's): one file with the finished program. Nothing is built, and it is ready in about a minute. See
+  [The AppImage](DRAGOON.md#the-appimage).
 - **The OpenSmash Launcher** (the easiest): double-click `OpenSmash Launcher` in the folder, or run
   `bash opensmash-launcher.sh`. Setup, updates, Play, settings and the mod manager in a window, with a
   mouse or a game pad, no terminal. It works in Steam's Game Mode too. See
@@ -598,6 +600,9 @@ built for and `build-vkd3d/linux/isa.txt` what vkd3d-shader was; `build_linux.py
 when vkd3d-shader has none (an older version built it, with other flags), and `build_game.py` builds it again.
 `build_linux.py --link-only` links only when nothing is left to compile, so that `build-linux/isa.txt` says
 what all of it is compiled for.
+
+`SSBU_LINUX_SYSROOT=1` builds on Linux with the `sysroot/` of the table below too, for a program that also runs on
+older systems than your own. [`tools/linux/ready_made.py`](../tools/linux/ready_made.py) uses that, and fetches those packages.
 
 On Windows, the Linux program is cross-compiled next to the Windows build. It compiles the same
 generated C again, so build the game for Windows first (`tools/build_game.py`, or

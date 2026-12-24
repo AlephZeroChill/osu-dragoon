@@ -13,7 +13,8 @@ Everything third-party lives outside the repository: in this checkout's deps/lin
   dxvk-headers/   their headers (DXVK's include/native and mingw-directx-headers)
   src/vkd3d-*/    vkd3d source; build-vkd3d/ holds its generated parsers and libraries
 Cross-compiled, linking against glibc 2.35 keeps the program runnable on Ubuntu 22.04 and
-anything newer."""
+anything newer. SSBU_LINUX_SYSROOT=1 uses the sysroot on Linux too, for a program to give to
+others (tools/linux/ready_made.py): built natively, it runs on systems as new as this one only."""
 import glob
 import os
 import re
@@ -32,12 +33,13 @@ EXE = "" if HOST_LINUX else ".exe"
 OWN_TOOLCHAIN = os.path.join(REPO, "deps", "linux-toolchain")
 TOOLCHAIN = os.environ.get("SSBU_LINUX_TOOLCHAIN") or (
     OWN_TOOLCHAIN if os.path.isdir(OWN_TOOLCHAIN) else os.path.join(os.path.dirname(REPO), "linux-toolchain"))
-SYSROOT = "/" if HOST_LINUX else os.path.join(TOOLCHAIN, "sysroot")
+FOR_OTHERS = not HOST_LINUX or os.environ.get("SSBU_LINUX_SYSROOT", "").strip() == "1"   # (with the sysroot)
+SYSROOT = os.path.join(TOOLCHAIN, "sysroot") if FOR_OTHERS else "/"
 DXVK_LIBS = os.path.join(TOOLCHAIN, "dxvk-native", "usr", "lib")
 DXVK_INCLUDE = os.path.join(TOOLCHAIN, "dxvk-headers", "include", "native")
 VKD3D_SRC = sorted(glob.glob(os.path.join(TOOLCHAIN, "src", "vkd3d-*")))[-1:] or [""]
 VKD3D_SRC = VKD3D_SRC[0]
-VKD3D_BUILD = os.path.join(TOOLCHAIN, "build-vkd3d")
+VKD3D_BUILD = os.path.join(TOOLCHAIN, "build-vkd3d-sysroot" if HOST_LINUX and FOR_OTHERS else "build-vkd3d")
 
 # The game tree (dump/, build/, save/) a Linux build is made from unless --port names another:
 # this checkout when it has game data of its own (dump/), otherwise a
@@ -132,7 +134,9 @@ CLANG = os.path.join(LLVM, "clang" + EXE)
 LLVM_AR = os.path.join(LLVM, "llvm-ar" + EXE)
 LLVM_NM = os.path.join(LLVM, "llvm-nm" + EXE)
 # (on Linux, the system's own target and headers)
-TARGET = [] if HOST_LINUX else ["--target=x86_64-linux-gnu", "--sysroot=" + SYSROOT]
+TARGET = ["--target=x86_64-linux-gnu", "--sysroot=" + SYSROOT] if FOR_OTHERS else []
+if HOST_LINUX and FOR_OTHERS:   # (no folder of this PC in the program: assert and the like name their source file)
+    TARGET += [f"-ffile-prefix-map={TOOLCHAIN}/src/=", f"-ffile-prefix-map={REPO}=."]
 # The instruction set (tools/isa.py): avx2, or x86-64-v2 for older processors; whether SSBU_ISA chose
 # it (build-linux/isa.txt keeps that for the next build); why, in words.
 ISA, ISA_TOLD, ISA_WHY = isa.target(os.path.join(REPO, "build-linux"))

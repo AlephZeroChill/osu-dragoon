@@ -22,6 +22,30 @@ renderer, sound, input and online play.
 | First start | | Compiles all of the game's functions in the background, on a few threads with low priority |
 | Later starts | | The same, but first what the last run used (`dump/modules/regions.bin`) |
 
+## The AppImage
+
+For Linux there is a file with everything in it: `OpenSmash-x86_64.AppImage`, about 90 MB. The program in it is finished, so
+nothing is compiled or installed on your PC. You need a processor with AVX2, a graphics driver with Vulkan, Ubuntu 22.04 or
+anything newer, and your own copy of the game with its 13.0.5 update, your keys and, if you have it, the DLC.
+
+1. Make the file executable and start it. It puts OpenSmash into `~/.local/share/OpenSmash` (`OPENSMASH_HOME` names another
+   folder) and opens the launcher.
+2. Choose the folder with your game files and the one with your keys, type a name and press **Set up**. yuzu's and Ryujinx's
+   folders are filled in. It took 30 seconds and 4.4 GB here, most of it for the update and the standard plugins.
+3. Press **Play**. **OpenSmash Launcher** is in the applications menu from now on.
+
+The game is read from your own files while you play, so leave them where they are. If you move them, run the setup again.
+
+To update, start a newer AppImage: it replaces OpenSmash's own files in that folder, and your save, mods and settings stay. To
+remove OpenSmash, delete the folder. Your save is in it, under `save/`.
+
+If your system has no FUSE, start it with `APPIMAGE_EXTRACT_AND_RUN=1`.
+
+[`tools/linux/ready_made.py`](../tools/linux/ready_made.py) makes the file from a commit, with Dragoon's committed source. It
+needs what [Building it](#building-it) names, the .NET 8 SDK, and `mksquashfs` (squashfs-tools). It links against Ubuntu 22.04's
+libraries and stops if a folder of your PC is anywhere in the package. There is no game code or data in it; the source of
+OpenSmash and Dragoon is.
+
 ## Building it
 
 You need what the recompiled build needs ([Linux](LINUX.md#installing-on-linux), [Windows](BUILDING.md)), a processor with
@@ -271,4 +295,5 @@ To compare with the recompiled build, `tests/dragoon/made_up_game.py --recompile
 - Online play against people, and through the official lobbies. What was tried is under [Rollback](#rollback).
 - The installer's steps before the build, which need the game. The build step itself was run with the made-up game.
 - Windows itself: see [Windows](#windows).
-- Other Linux distributions beyond the primary test host.
+- Other Linux distributions beyond the primary test host. The AppImage's launcher also opened on Ubuntu 22.04 and Debian 12, in containers
+  without a graphics card.

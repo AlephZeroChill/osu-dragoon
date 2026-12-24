@@ -36,7 +36,7 @@ import threading
 import time
 from collections import Counter
 
-from toolchain import (CFLAGS, CLANG, DXVK_INCLUDE, DXVK_LIBS, HOST_LINUX, ISA, ISA_TOLD, ISA_WHY, LLVM, LLVM_NM, REPO,
+from toolchain import (CFLAGS, CLANG, DXVK_INCLUDE, DXVK_LIBS, FOR_OTHERS, HOST_LINUX, ISA, ISA_TOLD, ISA_WHY, LLVM, LLVM_NM, REPO,
                        RUNTIME, SYSROOT, TARGET, TOOLCHAIN, VKD3D_BUILD, VKD3D_SRC, compile_command, default_port,
                        read_port_stamp, run, same_path, wrapped, write_port_stamp)
 
@@ -550,7 +550,7 @@ def codec_lib(name):
     """libopus or libvpx for the link: cross-compiling, the sysroot's static library; on Linux,
     the system's static one if it has one (then the program needs no copy at run time), else its
     shared one."""
-    if not HOST_LINUX:
+    if FOR_OTHERS:
         return os.path.join(SYSROOT, "usr", "lib", "x86_64-linux-gnu", f"lib{name}.a")
     r = subprocess.run([CLANG, f"-print-file-name=lib{name}.a"], capture_output=True, text=True)
     path = r.stdout.strip()

@@ -67,10 +67,15 @@ def include():
 def library(target, triple=None):
     """Dragoon's library, built by Cargo in the folder `target` if need be (its tests and other parts are not)."""
     name = "CARGO_TARGET_" + (triple or "").upper().replace("-", "_") + "_RUSTFLAGS"
+    flags = [os.environ["RUSTFLAGS"]] if os.environ.get("RUSTFLAGS") else []
+    if os.environ.get("SSBU_LINUX_SYSROOT", "").strip() == "1":   # (a program for others: no folder of this PC in it)
+        crates = os.environ.get("CARGO_HOME") or os.path.join(os.path.expanduser("~"), ".cargo")
+        flags += [f"--remap-path-prefix={where}={name_there}" for where, name_there in ((crates, "cargo"), (folder(), "dragoon"))]
     r = subprocess.run(["cargo", "build", "--quiet", "--release", "--package", "dragoon-capi", "--target-dir", target,
                         *(["--target", triple] if triple else [])], cwd=folder(),
                        # (Windows: with the C runtime inside of the program, as tools/cc.py has it)
-                       env={**os.environ, **({name: "-Ctarget-feature=+crt-static"} if triple == WINDOWS else {})})
+                       env={**os.environ, **({name: "-Ctarget-feature=+crt-static"} if triple == WINDOWS else {}),
+                            **({"RUSTFLAGS": " ".join(flags)} if flags else {})})
     if r.returncode:
         raise SystemExit(f"Dragoon did not build in {folder()} (SSBU_DRAGOON_DIR names another place)"
                          + (f". It needs Rust's libraries for Windows: rustup target add {triple}" if triple else ""))
@@ -80,15 +85,21 @@ def library(target, triple=None):
 def write_note(path):
     with open(path, "w", newline="\n") as f:
         f.write(f"Dragoon {commit(folder())}\n")
+    mark = os.path.join(os.path.dirname(path), SHIPPED)
+    if os.path.exists(mark):   # (built here now)
+        os.remove(mark)
 
 
 def windows_program(out):
     """<out>/ssbu.exe with Dragoon."""
     os.makedirs(out, exist_ok=True)
-    mark = os.path.join(os.path.dirname(path), SHIPPED)
-    if os.path.exists(mark):   # (built here now)
-        os.remove(mark)
     return recomp.link([], os.path.join(out, "ssbu.exe"), jit=library(os.path.join(out, "dragoon"), WINDOWS))
+
+
+def beside_program(tree, name):
+    """A file beside a tree's program, or None on a system that Dragoon isn't for."""
+    built = "build" if sys.platform == "win32" else "build-linux" if sys.platform.startswith("linux") else None
+    return built and os.path.join(tree, built, name)
 
 
 def built_with_it(tree):
@@ -118,12 +129,6 @@ def for_another_program(tree):
     except (OSError, ValueError, IndexError):
         return True
     return head != struct.pack("<8sQ", MAGIC, wanted)
-
-def beside_program(tree, name):
-    """A file beside a tree's program, or None on a system that Dragoon isn't for."""
-    built = "build" if sys.platform == "win32" else "build-linux" if sys.platform.startswith("linux") else None
-    return built and os.path.join(tree, built, name)
-
 
 
 def ready(tree, name):
