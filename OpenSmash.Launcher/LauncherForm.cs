@@ -4392,7 +4392,39 @@ namespace OpenSmash.Launcher
             Invalidate();
         }
 
-        bool ShadersDone()
+        string? HdrShaderStamp()
+        {
+            foreach (string mod in new[] { "hdr", "hdr-assets", "hdr-stages" })
+                if (!Directory.Exists(Path.Combine(_repo, "mods", mod))) return null;
+            string record = Path.Combine(_repo, "dump", "hdr", "installed.json");
+            if (!File.Exists(record)) return null;
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(record));
+                var root = doc.RootElement;
+                string? ver = root.TryGetProperty("version", out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String ? v.GetString()?.Trim() : null;
+                if (string.IsNullOrEmpty(ver) || ver.Equals("incomplete", StringComparison.OrdinalIgnoreCase)) return null;
+                ver = Regex.Replace(ver, @"\s+", "_");
+                string? sha = null;
+                if (root.TryGetProperty("sha256", out var s) && s.ValueKind == System.Text.Json.JsonValueKind.String) sha = s.GetString()?.Trim().ToLowerInvariant();
+                else if (root.TryGetProperty("pin", out var pin) && pin.ValueKind == System.Text.Json.JsonValueKind.String) sha = pin.GetString()?.Trim().ToLowerInvariant();
+                if (!string.IsNullOrEmpty(sha) && sha.Length > 12) sha = sha.Substring(0, 12);
+                return !string.IsNullOrEmpty(sha) ? ver + ":" + sha : ver;
+            }
+            catch { return null; }
+        }
+
+        bool HdrShadersPending()
+        {
+            string? stamp = HdrShaderStamp();
+            if (stamp == null) return false;
+            string marker = Path.Combine(_repo, "dump", "shadercache", "complete.txt");
+            if (!File.Exists(marker)) return true;
+            try { return !Regex.IsMatch(File.ReadAllText(marker), @"(?m)^hdr " + Regex.Escape(stamp) + @"\r?$"); }
+            catch { return true; }
+        }
+
+        bool BaseShadersDone()
         {
             string marker = Path.Combine(_repo, "dump", "shadercache", "complete.txt");
             if (!File.Exists(marker)) return false;
@@ -4412,18 +4444,23 @@ namespace OpenSmash.Launcher
             // first match made 300 pipelines in play (2026-11-16). The names must be this version's ("spirv g<version>.");
             // a newer glslang's library part is not checked: the game makes those in play.
             var spv = Regex.Match(header, @"#define SHADER_CACHE_SPV_VERSION \(SHADER_CACHE_VERSION \* 100 \+ (\d+)\)");
-            string want = spv.Success ? "\nspirv g" + (int.Parse(ver.Groups[1].Value) * 100 + int.Parse(spv.Groups[1].Value)) + "." : "\nspirv ";
+            var exact = Regex.Match(header, @"#define SHADER_CACHE_SPV_EXACT_F16 (\d+)");
+            int spvVer = spv.Success ? int.Parse(ver.Groups[1].Value) * 100 + int.Parse(spv.Groups[1].Value) : 0;
+            string want = spv.Success ? "\nspirv g" + spvVer + "." : "\nspirv ";
+            string? wantExact = spv.Success && exact.Success ? "\nspirv g" + (spvVer + int.Parse(exact.Groups[1].Value)) + "." : null;
             // Auto may fall back from Vulkan to Direct3D 11 (no Vulkan device, or one that fails): its programs must be this
             // DXBC revision's too (#567 raised it), so only an explicit Vulkan asks for the SPIR-V alone.
             string renderer = RendererAsked();
             if (renderer != "direct3d11" && File.Exists(Path.Combine(_repo, "build", "ssbu_glslang.dll")))
             {
-                if (!text.Contains(want)) return false;
+                if (!text.Contains(want) && (wantExact == null || !text.Contains(wantExact))) return false;
                 if (renderer == "vulkan") return true;
             }
             var dxbc = Regex.Match(header, @"#define SHADER_CACHE_DXBC_VERSION \(SHADER_CACHE_VERSION \* 100 \+ (\d+)\)");
             return !dxbc.Success || Regex.IsMatch(text, @"(?m)^dxbc v" + (int.Parse(ver.Groups[1].Value) * 100 + int.Parse(dxbc.Groups[1].Value)) + @"\r?$");
         }
+
+        bool ShadersDone() => BaseShadersDone() && !HdrShadersPending();
 
         // (OPENSMASH_BUILD_STOPS_SHADERS: Updater.BuildStopsShaders) Prepare Shaders runs build\ssbu.exe with no window and
         // holds it and build\ssbu_game.dll: a game build that links them stops it first. true when it was running.
@@ -4459,6 +4496,7 @@ namespace OpenSmash.Launcher
             psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
             psi.EnvironmentVariables["PYTHONUNBUFFERED"] = "1";
             psi.ArgumentList.Add(Path.Combine(_repo, "tools", "shader_aot.py"));
+            if (BaseShadersDone() && HdrShadersPending()) psi.ArgumentList.Add("--hdr");
             psi.ArgumentList.Add("--priority");
             psi.ArgumentList.Add(priority);
             var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };

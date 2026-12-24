@@ -18,6 +18,20 @@ public sealed record HdrInstall(HdrPhase Phase, string? Version, string? Pinned,
 
     public bool Installed => Phase is HdrPhase.Ready or HdrPhase.UpdateAvailable;
 
+    /// <summary>Matches tools/shader_aot.py hdr_stamp: written to dump/shadercache/complete.txt as "hdr &lt;stamp&gt;" so
+    /// the launcher knows when HDR was installed or updated after the last shader preparation; null if HDR is not installed.</summary>
+    public static string? ShaderStamp(Project p)
+    {
+        if (!Mods.All(m => Directory.Exists(p.PathIn("mods", m)))) return null;
+        string record = p.PathIn("dump", "hdr", "installed.json");
+        string? ver = Text(record, "version")?.Trim();
+        if (string.IsNullOrEmpty(ver) || ver.Equals("incomplete", StringComparison.OrdinalIgnoreCase)) return null;
+        ver = Regex.Replace(ver, @"\s+", "_");
+        string? sha = (Text(record, "sha256") ?? Text(record, "pin"))?.Trim().ToLowerInvariant();
+        if (!string.IsNullOrEmpty(sha) && sha.Length > 12) sha = sha[..12];
+        return !string.IsNullOrEmpty(sha) ? $"{ver}:{sha}" : ver;
+    }
+
     public static HdrInstall Read(Project p)
     {
         var (pinned, size, sha) = Pin(p);

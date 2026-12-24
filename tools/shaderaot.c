@@ -179,20 +179,37 @@ static int compile_to(const char *hlsl, const char *name, int stage, const char 
 /* ---- --spirv: the Vulkan back end's file of a key ------------------------------------------------- */
 static int spirv_on;   /* --spirv, and glslang's library is there */
 static int spirv_only; /* --spirv-only: no DXBC is compiled (serve mode) */
+static int sinfo_only; /* --sinfo-only: translate glslang dialect for ShaderInfo records only (serve mode) */
+static FILE *sinfo_fp; /* --sinfo-out <file>: append ShaderInfoRecord for each translated glslang key */
 /* The SPIR-V's version in its names: with SSBU_EXACT_F16=1 (set by an AMD card's game for the preparation it runs,
  * gpu_vk.c) the exact-f32tof16 translation's, under names of its own (#353), as the game's spv_version. */
 static inline unsigned spv_version(void) { return SHADER_CACHE_SPV_VERSION + (shader_exact_f16() ? SHADER_CACHE_SPV_EXACT_F16 : 0); }
 enum { SPV_OFF, SPV_EXISTING, SPV_MADE, SPV_TABLES, SPV_FAILED };
+
+static void sinfo_write(u64 file_hash, u32 vs_outputs, int stage, const ShaderInfo *info) {
+    if (!sinfo_fp || info->ntables) return;
+    ShaderInfoRecord rec;
+    memset(&rec, 0, sizeof rec);
+    rec.hash = file_hash;
+    rec.vs_outputs = vs_outputs;
+    rec.stage = (u32)stage;
+    rec.info = *info;
+    fwrite(&rec, sizeof rec, 1, sinfo_fp);
+}
 
 #if defined(_WIN32) || defined(__linux__)
 /* A key's SPIR-V, if its file is not there yet: the program in the glslang dialect (gpu_vk.c's
  * find_shader), through glslang, written dated as not yet used. file_hash: the cache's (an
  * alpha-tested variant's salted one). */
 static int spirv_to(Program *p, int stage, u32 vs_outputs, int alpha, u64 file_hash, const char *name, const char *dir) {
-    if (!spirv_on) return SPV_OFF;
+    if (!spirv_on && !sinfo_only) return SPV_OFF;
     char path[1200], tmp[1300], err[600];
-    shader_cache_file_spv_v(path, sizeof path, dir, spv_version(), stage, file_hash, vs_outputs, 0, spirv_glslang_version());
-    if (exists(path)) return SPV_EXISTING;
+    int spv_have = 0;
+    if (!sinfo_only) {
+        shader_cache_file_spv_v(path, sizeof path, dir, spv_version(), stage, file_hash, vs_outputs, 0, spirv_glslang_version());
+        spv_have = exists(path);
+        if (spv_have && !sinfo_fp) return SPV_EXISTING;
+    }
     ShaderInfo info;
     char *volatile hlsl = NULL;
     if (!setjmp(on_fatal))
@@ -200,6 +217,11 @@ static int spirv_to(Program *p, int stage, u32 vs_outputs, int alpha, u64 file_h
                      : shader_translate(SHADER_HLSL_GLSLANG, p->bytes, p->size, stage, vs_outputs, NULL, 0, &info, zero_cbuf, NULL);
     if (!hlsl) { count.spirv_failed++; return SPV_FAILED; }
     if (info.ntables) { free(hlsl); return SPV_TABLES; }   /* (its key depends on a draw's constant buffers) */
+    sinfo_write(file_hash, vs_outputs, stage, &info);
+    if (sinfo_only || spv_have) {
+        free(hlsl);
+        return sinfo_only ? SPV_MADE : SPV_EXISTING;
+    }
     SpirvCode spv;
     err[0] = 0;
     int ok = spirv_from_hlsl(hlsl, stage, &spv, err, sizeof err);
@@ -316,21 +338,26 @@ static int serve_keys(Program *prog, u32 total, const char *dir) {
             snprintf(name, sizeof name, "%s_%016llx%s", stage == SHADER_VERTEX ? "vs" : "ps", hash, alpha ? "_alphatest" : "");
             /* (the alpha test's salt, as gpu_d3d11.c's find_shader_ex adds it to the cache key) */
             u64 file_hash = alpha ? (p->hash ^ 0x616C706861743032ull) * 1099511628211ull : p->hash;
-            shader_cache_file(path, sizeof path, dir, stage, file_hash, vs_outputs, 0);
-            if (exists(path)) outcome = "existing";
-            else {
-                char *hlsl = alpha ? shader_hlsl_alpha_tested(p->bytes, p->size, vs_outputs, &info, zero_cbuf, NULL) : translate(p, vs_outputs, &info);
-                if (!hlsl) { count.translate_failed++; outcome = "untranslated"; }
-                else if (info.ntables) { count.tables++; outcome = "tables"; }
-                else if (spirv_only) outcome = "existing";   /* (its DXBC is the second pass's: only the SPIR-V below) */
-                else outcome = compile_to(hlsl, name, stage, path) ? "compiled" : "failed";
-                free(hlsl);
-            }
-            /* (the Vulkan back end's file too; a key is "existing" when nothing was left to make) */
-            if (outcome[0] == 'e' || outcome[0] == 'c') {
+            if (sinfo_only) {
                 int v = spirv_to(p, stage, vs_outputs, alpha, file_hash, name, dir);
-                if (v == SPV_FAILED) outcome = "failed";
-                else if (v == SPV_MADE) outcome = "compiled";
+                outcome = v == SPV_MADE ? "compiled" : v == SPV_TABLES ? "tables" : "untranslated";
+            } else {
+                shader_cache_file(path, sizeof path, dir, stage, file_hash, vs_outputs, 0);
+                if (spirv_only || exists(path)) outcome = "existing";
+                else {
+                    char *hlsl = alpha ? shader_hlsl_alpha_tested(p->bytes, p->size, vs_outputs, &info, zero_cbuf, NULL) : translate(p, vs_outputs, &info);
+                    if (!hlsl) { count.translate_failed++; outcome = "untranslated"; }
+                    else if (info.ntables) { count.tables++; outcome = "tables"; }
+                    else outcome = compile_to(hlsl, name, stage, path) ? "compiled" : "failed";
+                    free(hlsl);
+                }
+                /* (the Vulkan back end's file too; a key is "existing" when nothing was left to make) */
+                if (outcome[0] == 'e' || outcome[0] == 'c') {
+                    int v = spirv_to(p, stage, vs_outputs, alpha, file_hash, name, dir);
+                    if (v == SPV_FAILED) outcome = "failed";
+                    else if (v == SPV_TABLES) { count.tables++; outcome = "tables"; }
+                    else if (v == SPV_MADE) outcome = "compiled";
+                }
             }
             if (outcome[0] == 'e') count.existing++;
         }
@@ -338,6 +365,7 @@ static int serve_keys(Program *prog, u32 total, const char *dir) {
         else printf("done %s %016llx %08x %s %llu\n", alpha ? "pa" : "ps", hash, mask, outcome, clock_ms() - t0);
         fflush(stdout);
     }
+    if (sinfo_fp) { fclose(sinfo_fp); sinfo_fp = NULL; }
     if (spirv_on) fprintf(stderr, "spirv: %u made, %u failures\n", count.spirv, count.spirv_failed);
     fprintf(stderr, "served: %u keys; %u compiled, %u already cached, %u with jump tables (left out), %u fxc failures, %u not translated\n",
             count.keys, count.compiled, count.existing, count.tables, count.failed, count.translate_failed);
@@ -353,8 +381,13 @@ int main(int argc, char **argv) {
         return 0;
     }
 #endif
+    if (argc == 2 && !strcmp(argv[1], "--sinfo-size")) {
+        printf("%zu %zu\n", sizeof(ShaderInfo), sizeof(ShaderInfoRecord));
+        return 0;
+    }
     if (argc < 3) { fprintf(stderr, "usage: shaderaot <pack> <cache dir> [<part> <parts>] [--dry] [--keys <file>] [--serve] [--spirv]\n"); return 2; }
     const char *dir = argv[2];
+    const char *sinfo_out = NULL;
     int dry = 0, serve = 0, positional = 0, spirv = 0;
     part = 0;
     parts = 1;
@@ -363,6 +396,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[a], "--serve")) serve = 1;
         else if (!strcmp(argv[a], "--spirv")) spirv = 1;
         else if (!strcmp(argv[a], "--spirv-only")) spirv = spirv_only = 1;
+        else if (!strcmp(argv[a], "--sinfo-only")) sinfo_only = 1;
+        else if (!strcmp(argv[a], "--sinfo-out") && a + 1 < argc) sinfo_out = argv[++a];
+        else if (!strcmp(argv[a], "--sinfo-size")) { printf("%zu %zu\n", sizeof(ShaderInfo), sizeof(ShaderInfoRecord)); return 0; }
         else if (argv[a][0] != '-' && positional < 2) {   /* <part> <parts> */
             if (positional++ == 0) part = (u32)atoi(argv[a]); else parts = (u32)atoi(argv[a]);
         }
@@ -416,6 +452,10 @@ int main(int argc, char **argv) {
     }
     ShaderInfo info;
     char path[1200], name[64];
+    if (sinfo_out) {
+        sinfo_fp = fopen(sinfo_out, "wb");
+        if (!sinfo_fp) { fprintf(stderr, "cannot open %s\n", sinfo_out); return 1; }
+    }
     if (serve) return serve_keys(prog, total, dir);
     /* every vertex program: its key and outputs (what the pixel programs paired with it read);
        which of them are this part's to compile */
@@ -499,6 +539,7 @@ int main(int argc, char **argv) {
         }
     }
     fprintf(stderr, "progress %u %u\n", progress_done, progress_of);
+    if (sinfo_fp) { fclose(sinfo_fp); sinfo_fp = NULL; }
     if (spirv_on) fprintf(stderr, "spirv: %u made, %u failures\n", count.spirv, count.spirv_failed);
     fprintf(stderr, "part %u/%u: %u keys; %u compiled, %u already cached, %u with jump tables (left out), %u fxc failures, %u not translated\n",
             part, parts, count.keys, count.compiled, count.existing, count.tables, count.failed, count.translate_failed);

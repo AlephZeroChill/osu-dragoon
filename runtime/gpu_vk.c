@@ -1249,6 +1249,7 @@ static void destroy_swapchain(void) {
 static int make_swapchain(void) {
     destroy_swapchain();
     recreate = 0;
+    if (!vk_surface || !vkGetPhysicalDeviceSurfaceCapabilitiesKHR) return 0;
     VkSurfaceCapabilitiesKHR caps;
     if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, vk_surface, &caps) != VK_SUCCESS) return 0;
     VkExtent2D ext = caps.currentExtent;
@@ -1467,7 +1468,7 @@ static void vk_present_(u64 guest, u32 width, u32 height) {
     uint32_t index = 0;
     VkResult ar = swapchain ? vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, f->acquired, VK_NULL_HANDLE, &index) : VK_ERROR_OUT_OF_DATE_KHR;
     int showing = ar == VK_SUCCESS || ar == VK_SUBOPTIMAL_KHR;
-    if (ar == VK_SUBOPTIMAL_KHR || ar == VK_ERROR_OUT_OF_DATE_KHR) recreate = 1;
+    if (vk_surface && (ar == VK_SUBOPTIMAL_KHR || ar == VK_ERROR_OUT_OF_DATE_KHR)) recreate = 1;
     Surface *src = find_color(guest);
     Readback shot[4];
     int nshots = 0;
@@ -2465,9 +2466,9 @@ typedef struct VShader {
     Job job;            /* (first: the job is the shader) */
     TranslationInput *input;
     volatile LONG translated;
-    u64 hash, table_hash;
+    u64 hash, base_hash, table_hash;
     u32 vs_outputs;
-    int stage;
+    int stage, alpha;
     volatile LONG state;   /* 0 being made, 1 ready, 2 failed */
     VkPipeline compute;    /* (a compute program's pipeline, made with it) */
     u32 written_mask, learn_runs;   /* compute: storage buffers it was seen to write, over its first runs */
@@ -2683,7 +2684,65 @@ static void translation_save(const VShader *s, const char *hlsl) {
 
 
 /* The program's SPIR-V by glslang: the disk cache's (shader_cache_file_spv), else made from the HLSL and kept there. */
-static int spirv_glslang(VShader *s, const char *hlsl, SpirvCode *spv) {
+static ShaderInfoRecord *sinfo_records;
+static u32 sinfo_count;
+
+static void sinfo_pack_open(void) {
+    if (!use_glslang()) return;
+    char path[1200];
+    shader_cache_file_sinfo(path, sizeof path, cache_dir(), spv_version(), spirv_glslang_version());
+    size_t size = 0;
+    u8 *data = read_file(path, &size);
+    if (!data) return;
+    if (size < sizeof(ShaderInfoPackHeader)) { free(data); return; }
+    ShaderInfoPackHeader h;
+    memcpy(&h, data, sizeof h);
+    if (h.magic != SHADER_INFO_PACK_MAGIC || h.version != SHADER_INFO_PACK_VERSION ||
+        h.info_size != sizeof(ShaderInfo) || size != sizeof h + (size_t)h.count * sizeof(ShaderInfoRecord)) {
+        free(data);
+        return;
+    }
+    sinfo_records = (ShaderInfoRecord *)(void *)(data + sizeof h);
+    sinfo_count = h.count;
+    fprintf(stderr, "[vulkan] shader info pack: %u entries from %s\n", sinfo_count, path);
+}
+
+static int sinfo_find(int stage, u64 hash, u32 vs_outputs, ShaderInfo *out) {
+    if (!sinfo_count || !sinfo_records) return 0;
+    u32 lo = 0, hi = sinfo_count;
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        const ShaderInfoRecord *r = &sinfo_records[mid];
+        int cmp = r->stage < (u32)stage ? -1 : r->stage > (u32)stage ? 1
+                : r->hash < hash ? -1 : r->hash > hash ? 1
+                : r->vs_outputs < vs_outputs ? -1 : r->vs_outputs > vs_outputs ? 1 : 0;
+        if (!cmp) {
+            if (!translation_info_ok(&r->info, stage)) return 0;
+            *out = r->info;
+            return 1;
+        }
+        if (cmp < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return 0;
+}
+
+static void note_drawn_key(const VShader *s) {
+    if (s->stage == SHADER_COMPUTE || s->info.ntables || s->table_hash) return;
+    static SRWLOCK keys_lock = SRWLOCK_INIT;
+    char kp[1100];
+    snprintf(kp, sizeof kp, "%s/drawn_keys.txt", cache_dir());
+    AcquireSRWLockExclusive(&keys_lock);
+    FILE *kf = fopen(kp, "a");
+    if (kf) {
+        if (s->stage == SHADER_VERTEX) fprintf(kf, "vs %016llx\n", (unsigned long long)s->base_hash);
+        else fprintf(kf, "%s %016llx %08x\n", s->alpha ? "pa" : "ps", (unsigned long long)s->base_hash, s->vs_outputs);
+        fclose(kf);
+    }
+    ReleaseSRWLockExclusive(&keys_lock);
+}
+
+static int spirv_glslang_cached(const VShader *s, SpirvCode *spv) {
     char path[1200];
     shader_cache_file_spv_v(path, sizeof path, cache_dir(), spv_version(), s->stage, s->hash, s->vs_outputs, s->table_hash, spirv_glslang_version());
     size_t size;
@@ -2694,12 +2753,20 @@ static int spirv_glslang(VShader *s, const char *hlsl, SpirvCode *spv) {
         return 1;
     }
     free(code);
-    char err[600];
+    return 0;
+}
+
+static int spirv_glslang(VShader *s, const char *hlsl, SpirvCode *spv) {
+    if (spirv_glslang_cached(s, spv)) return 1;
+    if (!hlsl) return 0;
+    char path[1200], err[600];
+    shader_cache_file_spv_v(path, sizeof path, cache_dir(), spv_version(), s->stage, s->hash, s->vs_outputs, s->table_hash, spirv_glslang_version());
     if (!spirv_from_hlsl(hlsl, s->stage, spv, err, sizeof err)) {
         fprintf(stderr, "[vulkan] %s: glslang failed: %.500s\n", s->name, err);
         return 0;
     }
     write_file(path, spv->code, spv->size);
+    note_drawn_key(s);
     return 1;
 }
 
@@ -2765,6 +2832,43 @@ static int spirv_vkd3d(VShader *s, const char *hlsl, SpirvCode *spv) {
 static void shader_job(Job *j) {
     VShader *s = (VShader *)j;
     TranslationInput *in = s->input;
+    const char *dump = getenv("SSBU_DUMP_HLSL");
+    /* Fast path: precompiled ShaderInfo pack + already-cached SPIR-V (or warm module) avoids Maxwell->HLSL
+     * re-translation and translation1_*.bin writes completely. */
+    if (s->glslang && !dump && s->stage != SHADER_COMPUTE && sinfo_find(s->stage, s->hash, s->vs_outputs, &s->info)) {
+        WarmShader *w = warm_find(&(WarmKey){s->hash, 0, s->vs_outputs, (u32)s->stage});
+        if (w && w->state == WARM_READY) {
+            translation_input_free(in);
+            s->input = NULL;
+            InterlockedExchange(&s->translated, 1);
+            s->module = w->module;
+            s->compute = w->compute;
+            InterlockedIncrement64((volatile LONG64 *)&vk_stat_warm_taken);
+            InterlockedExchange(&s->state, 1);
+            InterlockedIncrement64((volatile LONG64 *)&vk_stat_shaders);
+            return;
+        }
+        SpirvCode spv;
+        if (spirv_glslang_cached(s, &spv)) {
+            if (w && InterlockedCompareExchange(&w->state, WARM_GAME, WARM_LISTED) == WARM_LISTED) s->publish = w;
+            translation_input_free(in);
+            s->input = NULL;
+            InterlockedExchange(&s->translated, 1);
+            VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, spv.size, spv.code};
+            VkShaderModule module;
+            int made = vkCreateShaderModule(device, &ci, NULL, &module) == VK_SUCCESS;
+            spirv_free(&spv);
+            if (made) s->module = module;
+            InterlockedExchange(&s->state, made ? 1 : 2);
+            InterlockedIncrement64((volatile LONG64 *)(made ? &vk_stat_shaders : &vk_stat_shader_failures));
+            if (s->publish) {
+                s->publish->module = s->module;
+                s->publish->compute = s->compute;
+                InterlockedExchange(&s->publish->state, made ? WARM_READY : WARM_NONE);
+            }
+            return;
+        }
+    }
     char *hlsl = s->glslang ? translation_load(s) : NULL;
     int hit = hlsl != NULL;
     if (!hlsl && s->glslang) hlsl = in->alpha
@@ -2787,7 +2891,6 @@ static void shader_job(Job *j) {
         return;
     }
     if (s->glslang && !hit) translation_save(s, hlsl);
-    const char *dump = getenv("SSBU_DUMP_HLSL");
     if (dump) {
         char path[1024];
         snprintf(path, sizeof path, "%s/%s%s.hlsl", dump, s->name, s->glslang ? "_glslang" : "");
@@ -2863,8 +2966,8 @@ static VShader *find_shader_new(u64 g, int stage, u32 vs_outputs, const CbBindin
     u64 h = shader_program_hash(p + skip, size - skip);
     if (stage == SHADER_COMPUTE) h = (h ^ ((u64)local[0] | (u64)local[1] << 16 | (u64)local[2] << 32 | (u64)shared << 40)) * 1099511628211ull;
     u64 program_hash = h;
-    h = shader_cache_hash(h, p, size, stage);
-    if (alpha_tested) h = (h ^ 0x616C706861743032ull) * 1099511628211ull;
+    u64 base_hash = shader_cache_hash(h, p, size, stage);
+    h = alpha_tested ? (base_hash ^ 0x616C706861743032ull) * 1099511628211ull : base_hash;
     CbufSource src = {stage_cb};
     for (u32 i = 0; i < nvshaders; i++) {
         VShader *s = vshaders[i];
@@ -2882,7 +2985,7 @@ static VShader *find_shader_new(u64 g, int stage, u32 vs_outputs, const CbBindin
     VShader *s = calloc(1, sizeof *s);
     if (!s) return NULL;
     vshaders[nvshaders++] = s;
-    s->hash = h; s->stage = stage; s->vs_outputs = vs_outputs;
+    s->hash = h; s->base_hash = base_hash; s->alpha = alpha_tested != 0; s->stage = stage; s->vs_outputs = vs_outputs;
     *slot = (VSlot){g, key, fingerprint(p + skip, size - skip), size, s, 0};
     snprintf(s->name, sizeof s->name, "%s_%016llx%s", stage == SHADER_VERTEX ? "vs" : stage == SHADER_PIXEL ? "ps" : "cs", program_hash,
              alpha_tested ? "_alphatest" : "");
@@ -3845,6 +3948,43 @@ static void warm_shader_put(const WarmKey *k) {
     }
 }
 
+/* Join an additional warm list (shipped vanilla, shipped HDR, or dump/hdr/vulkan_pipelines.warm) onto data/size.
+ * Accepts either plain or exact-f16 SPIR-V headers since warm records name programs and pipeline states, not SPIR-V. */
+static void warm_list_join_buf(u8 *ship, size_t ship_size, const WarmHeader *head, const char *label,
+                               u8 **data, size_t *size, int *joined, int *fresh) {
+    if (!ship) return;
+    WarmHeader plain = *head, exact = *head;
+    plain.spv_version = SHADER_CACHE_SPV_VERSION;
+    exact.spv_version = SHADER_CACHE_SPV_VERSION + SHADER_CACHE_SPV_EXACT_F16;
+    if (ship_size < sizeof *head ||
+        (memcmp(ship, head, sizeof *head) && memcmp(ship, &plain, sizeof *head) && memcmp(ship, &exact, sizeof *head))) {
+        free(ship);
+        return;
+    }
+    memcpy(ship, head, sizeof *head);
+    if (*data && *size >= sizeof *head && !memcmp(*data, head, sizeof *head)) {
+        size_t extra = (ship_size - sizeof *head) / sizeof(WarmRecord) * sizeof(WarmRecord);
+        size_t mine = (*size - sizeof *head) / sizeof(WarmRecord) * sizeof(WarmRecord);
+        u8 *both = malloc(sizeof *head + mine + extra);
+        if (both) {
+            memcpy(both, *data, sizeof *head + mine);
+            memcpy(both + sizeof *head + mine, ship + sizeof *head, extra);
+            free(*data);
+            *data = both;
+            *size = sizeof *head + mine + extra;
+            *joined = 1;
+        }
+        free(ship);
+    } else {
+        free(*data);
+        *data = ship;
+        *size = ship_size;
+        *joined = 1;
+        *fresh = 1;
+        fprintf(stderr, "[vulkan] warm start: %s, %u records (none for this card yet)\n", label, (u32)((*size - sizeof *head) / sizeof(WarmRecord)));
+    }
+}
+
 /* The list read (its good records, once each: warm_records, and the table of their programs), the file put
  * right if it was not, and opened for more. */
 static void warm_list_open(void) {
@@ -3904,36 +4044,15 @@ static void warm_list_open(void) {
     u8 *ship = NULL;
     if (slash) { strcpy(slash + 1, "vulkan_pipelines.warm"); ship = read_file(shipped, &ship_size); }
     if (!ship) ship = read_file("media/vulkan_pipelines.warm", &ship_size);
-    /* (made on NVIDIA, under the plain SPIR-V version: its records name programs and pipeline states, not SPIR-V,
-     * so it serves the exact-f32tof16 names as well, #353 - taken with this start's header) */
-    WarmHeader plain = head;
-    plain.spv_version = SHADER_CACHE_SPV_VERSION;
-    if (ship && (ship_size < sizeof head || (memcmp(ship, &head, sizeof head) && memcmp(ship, &plain, sizeof head)))) { free(ship); ship = NULL; }
-    if (ship) memcpy(ship, &head, sizeof head);
     int joined = 0, fresh = 0;
-    if (ship) {
-        if (data && size >= sizeof head && !memcmp(data, &head, sizeof head)) {
-            size_t extra = (ship_size - sizeof head) / sizeof(WarmRecord) * sizeof(WarmRecord);
-            size_t mine = (size - sizeof head) / sizeof(WarmRecord) * sizeof(WarmRecord);
-            u8 *both = malloc(sizeof head + mine + extra);
-            if (both) {
-                memcpy(both, data, sizeof head + mine);
-                memcpy(both + sizeof head + mine, ship + sizeof head, extra);
-                free(data);
-                data = both;
-                size = sizeof head + mine + extra;
-                joined = 1;
-            }
-            free(ship);
-        } else {
-            free(data);
-            data = ship;
-            size = ship_size;
-            joined = 1;
-            fresh = 1;   /* (no list of this card's yet, or not one of this translator: written below, header first) */
-            fprintf(stderr, "[vulkan] warm start: the shipped list of pipelines, %u records (none for this card yet)\n", (u32)((size - sizeof head) / sizeof(WarmRecord)));
-        }
-    }
+    warm_list_join_buf(ship, ship_size, &head, "the shipped list of pipelines", &data, &size, &joined, &fresh);
+    /* Optional HDR pipeline warm lists: shipped beside the exe / in media/, and/or installed under dump/hdr/. */
+    ship_size = 0; ship = NULL;
+    if (slash) { strcpy(slash + 1, "vulkan_pipelines_hdr.warm"); ship = read_file(shipped, &ship_size); }
+    if (!ship) ship = read_file("media/vulkan_pipelines_hdr.warm", &ship_size);
+    warm_list_join_buf(ship, ship_size, &head, "the shipped HDR list of pipelines", &data, &size, &joined, &fresh);
+    ship_size = 0; ship = read_file("dump/hdr/vulkan_pipelines.warm", &ship_size);
+    warm_list_join_buf(ship, ship_size, &head, "HDR's list of pipelines", &data, &size, &joined, &fresh);
     int rewrite = !data || joined || recovered_header;
     u32 n = 0;
     if (data && (size < sizeof head || memcmp(data, &head, sizeof head))) { size = 0; rewrite = 1; }
@@ -4038,8 +4157,9 @@ static int warm_group_probable(const WarmGroup *g) {
     return g->kind == WG_MAYBE || (g->kind == WG_PAIR && g->key2);
 }
 
+static int vk_warm_only(void);   /* (SSBU_VK_WARM_ONLY: below, with the shader loading) */
 static int warm_group_open(const WarmGroup *g) {
-    return g->next < (LONG)g->n && (g->kind != WG_PAIR || g->wanted || g->likely);
+    return g->next < (LONG)g->n && (g->kind != WG_PAIR || g->wanted || g->likely || vk_warm_only());
 }
 
 typedef struct SumGroup { u32 sum, group; } SumGroup;
@@ -4768,7 +4888,6 @@ static char warm_capped[1200];   /* "<list>.capped": this card's driver crashed 
 static int warm_tries;   /* (what the marker says while the warm threads run) */
 extern void (*rt_crash_module_hook)(const char *module);   /* host.c: called with the faulting module's name */
 
-static int vk_warm_only(void);   /* (SSBU_VK_WARM_ONLY: below, with the shader loading) */
 /* The crash handler's report thread, while the process dies: a crash inside a graphics driver's shader compiler during
  * the warm start is written into the marker ("<n> driver <dll>"), so the next start does not warm the same list into
  * the same crash (warm_start). The same driver crash with no warm start running is written down as a lost device
@@ -5041,6 +5160,7 @@ static int vk_game_is_running(void) {
     return busy;
 #endif
 }
+static void trial_undo(void);
 static void vk_warm_only_run(void) {
     u64 t0 = GetTickCount64();
     int stopped = 0;
@@ -5056,6 +5176,7 @@ static void vk_warm_only_run(void) {
         Sleep(100);
     }
     if (!stopped) pipeline_cache_save();
+    trial_undo();   /* (warm-only exits before 600 frames by design: never count a clean warm pass as a Vulkan trial strike) */
     fprintf(stderr, "[vulkan] warm only: %lld pipelines made and %lld programs loaded of %u listed in %.1f s (%lld the driver could not make)%s\n",
             (long long)vk_stat_warm_pipelines, (long long)vk_stat_warm_loaded, warm_nrecords, (GetTickCount64() - t0) / 1000.0,
             (long long)vk_stat_pipeline_failures, stopped ? "; stopped: the game was started" : "");
@@ -7611,9 +7732,11 @@ static const GfxBackend *start_backend(char *why, size_t size, int automatic) {
             driver, props.driverVersion, float_controls ? ", float controls" : "", nframes, render_scale, have_immediate ? " immediate" : "",
             have_mailbox ? " mailbox" : "");
     rt_crash_module_hook = warm_crash_note;   /* (a driver crash: the warm start's marker, or lost_note outside it) */
+    sinfo_pack_open();
     makers_start();
     warm_start();
     if (limits_vendor == 0x10de) nv_cache_check(1);
+    if (vk_warm_only()) vk_warm_only_run();
     return &VULKAN;
 }
 

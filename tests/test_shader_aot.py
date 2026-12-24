@@ -177,6 +177,105 @@ class ScanTests(unittest.TestCase):
             self.assertEqual(unread, 1)
             self.assertEqual(len(errors), 1)
 
+    def test_hdr_stamp_and_marker_update(self):
+        import json, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(shader_aot.hdr_stamp(d), '')
+            for m in shader_aot.HDR_MODS:
+                (Path(d) / 'mods' / m).mkdir(parents=True)
+            (Path(d) / 'dump' / 'hdr').mkdir(parents=True)
+            (Path(d) / 'dump' / 'hdr' / 'installed.json').write_text(
+                json.dumps({'version': 'v0.50.12', 'sha256': 'cb344d669538d1766524e0a694ec3b9a'}))
+            self.assertEqual(shader_aot.hdr_stamp(d), 'v0.50.12:cb344d669538')
+            cache = Path(d) / 'dump' / 'shadercache'
+            cache.mkdir(parents=True)
+            # Without complete.txt, update_marker_hdr is a no-op
+            self.assertFalse(shader_aot.update_marker_hdr(str(cache), 'v0.50.12:cb344d669538'))
+            (cache / 'complete.txt').write_text(shader_aot.marker_text(10, 'g1052.01100600', 1002))
+            self.assertTrue(shader_aot.update_marker_hdr(str(cache), 'v0.50.12:cb344d669538'))
+            self.assertIn('\nhdr v0.50.12:cb344d669538\n', (cache / 'complete.txt').read_text())
+            # hdr._invalidate_hdr_shaders strips the hdr line and removes vulkan_pipelines.done
+            import hdr as hdr_mod
+            (cache / 'vulkan_pipelines.done').write_text('x\n')
+            hdr_mod._invalidate_hdr_shaders(types.SimpleNamespace(root=d))
+            self.assertNotIn('hdr ', (cache / 'complete.txt').read_text())
+            self.assertFalse((cache / 'vulkan_pipelines.done').exists())
+
+    def test_warm_list_keys_recovers_alphatest_and_cross_file_ps(self):
+        import struct, tempfile
+        base_ps = 0x039bcf313656c472
+        alpha_ps = int(shader_aot.alpha_file_hash(f'{base_ps:016x}'), 16)
+        cross_ps = 0x596ce6db051a1464
+        with tempfile.TemporaryDirectory() as d:
+            media = Path(d) / 'media'
+            cache = Path(d) / 'dump' / 'shadercache'
+            media.mkdir(parents=True)
+            cache.mkdir(parents=True)
+            rec_sz = 440
+            hdr = b'OSVKWRM\x00' + struct.pack('<6I', rec_sz, 384, 1002, 0x01100600, 1, 0)
+            def make_rec(ps_h, vso):
+                buf = bytearray(rec_sz)
+                struct.pack_into('<2I', buf, 0, 1, 0)
+                struct.pack_into('<QQII', buf, 32, ps_h, 0, vso, 1)
+                struct.pack_into('<I', buf, 4, shader_aot._desc_hash32(buf[8:]))
+                return bytes(buf)
+            (media / 'vulkan_pipelines.warm').write_bytes(hdr + make_rec(alpha_ps, 0xff) + make_rec(cross_ps, 0x104))
+            got = shader_aot.warm_list_keys(d, str(cache), {f'{base_ps:016x}', f'{cross_ps:016x}'})
+            got_set = {k.key for k in got}
+            self.assertIn(('pa', f'{base_ps:016x}', '000000ff'), got_set)
+            self.assertIn(('ps', f'{cross_ps:016x}', '00000104'), got_set)
+
+    def test_sinfo_pack_merge_and_sort(self):
+        import struct, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            info_sz = 16
+            rec_sz = 16 + info_sz
+            p1 = Path(d) / 'part1.bin'
+            p2 = Path(d) / 'part2.bin'
+            r_b = struct.pack('<QII', 0x20, 0x0f, 1) + b'B' * info_sz
+            r_a = struct.pack('<QII', 0x10, 0x00, 0) + b'A' * info_sz
+            p1.write_bytes(r_b)
+            p2.write_bytes(r_a + r_b)   # duplicate r_b deduplicated
+            n = shader_aot.merge_sinfo_pack(d, 'g1052.01100600', [str(p1), str(p2)], info_sz, rec_sz)
+            self.assertEqual(n, 2)
+            self.assertFalse(p1.exists())
+            self.assertFalse(p2.exists())
+            dest = Path(shader_aot.sinfo_path(d, 'g1052.01100600'))
+            raw = dest.read_bytes()
+            magic, ver, isz, count = struct.unpack_from('<4I', raw, 0)
+            self.assertEqual((magic, ver, isz, count), (shader_aot.SINFO_MAGIC, 1, info_sz, 2))
+            k0 = struct.unpack_from('<QII', raw, 16)
+            k1 = struct.unpack_from('<QII', raw, 16 + rec_sz)
+            self.assertEqual(k0, (0x10, 0x00, 0))
+            self.assertEqual(k1, (0x20, 0x0f, 1))
+
+    def test_export_hdr_warm_normalizes_amd_depth_and_dedups(self):
+        import struct, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            media = Path(d) / 'media'
+            cache = Path(d) / 'dump' / 'shadercache'
+            media.mkdir(parents=True)
+            cache.mkdir(parents=True)
+            rec_sz = 440
+            hdr_nv = b'OSVKWRM\x00' + struct.pack('<6I', rec_sz, 384, 1002, 0x01100600, 1, 0)
+            hdr_amd = b'OSVKWRM\x00' + struct.pack('<6I', rec_sz, 384, 1052, 0x01100600, 1, 0)
+            def make_rec(vs_h, depth):
+                buf = bytearray(rec_sz)
+                struct.pack_into('<2I', buf, 0, 1, 0)
+                struct.pack_into('<QQII', buf, 8, vs_h, 0, 0, 0)
+                struct.pack_into('<I', buf, 56 + 30 * 4, depth)
+                struct.pack_into('<I', buf, 4, shader_aot._desc_hash32(buf[8:]))
+                return bytes(buf)
+            # Same pipeline: depth 129 in vanilla, depth 130 on AMD -> must dedup!
+            (media / 'vulkan_pipelines.warm').write_bytes(hdr_nv + make_rec(0x111, 129))
+            (cache / 'vulkan_1002_1586.warm').write_bytes(hdr_amd + make_rec(0x111, 130) + make_rec(0x222, 130))
+            out = Path(d) / 'dump' / 'hdr' / 'vulkan_pipelines.warm'
+            n = shader_aot.export_hdr_warm(d, str(cache), str(out))
+            self.assertEqual(n, 1)
+            raw = out.read_bytes()
+            self.assertEqual(struct.unpack_from('<I', raw, 16)[0], 1002)
+            self.assertEqual(struct.unpack_from('<I', raw, 32 + 56 + 30 * 4)[0], 129)
+
 
 class WarmShadersTests(unittest.TestCase):
     """Prepare Shaders' last step on Linux draws the cache through DXVK (build-linux/ssbu). On Windows

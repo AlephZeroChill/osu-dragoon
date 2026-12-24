@@ -241,6 +241,7 @@ namespace OpenSmash.Launcher
                 _hdrBusy = false;
                 _hdrProcess = null;
                 HdrStatusChanged();
+                if (HdrInstalledVersion() != null) AskShadersIfNeeded();
             }
         }
 

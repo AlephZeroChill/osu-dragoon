@@ -408,6 +408,30 @@ def place(tree, stage, record, log=print):
     _finish(tree, journal, log)
 
 
+def _invalidate_hdr_shaders(tree):
+    """After installing or updating HDR: strip any stale 'hdr ...' line from dump/shadercache/complete.txt and
+    remove vulkan_pipelines.done so the launcher prepares HDR's new shaders and warms its pipelines."""
+    cache = os.path.join(tree.root, "dump", "shadercache")
+    marker = os.path.join(cache, "complete.txt")
+    try:
+        with open(marker, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        kept = [ln for ln in lines if not ln.startswith("hdr ")]
+        if len(kept) != len(lines):
+            tmp = marker + ".tmp"
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                f.write("\n".join(kept) + ("\n" if kept else ""))
+            os.replace(tmp, marker)
+    except OSError:
+        pass
+    pipe_done = os.path.join(cache, "vulkan_pipelines.done")
+    try:
+        if os.path.exists(pipe_done):
+            os.remove(pipe_done)
+    except OSError:
+        pass
+
+
 def _finish(tree, journal, log=print):
     """After every new folder is in: the old copies and the stage gone, the standard plugins, installed.json, the
     menu files and the switch as before; then the journal is removed (each step can run again)."""
@@ -419,6 +443,7 @@ def _finish(tree, journal, log=print):
     newer_standard(tree, keep, log)
     with open(os.path.join(folder(tree), "installed.json"), "w", encoding="utf-8") as f:
         json.dump(journal["record"], f, indent=1)
+    _invalidate_hdr_shaders(tree)
     quickplay(tree, log)
     set_on(tree, journal.get("was_on", False), log)
     os.remove(journal_path(tree))
@@ -1095,6 +1120,7 @@ def update(tree, progress=None, log=print, pin=None):
         apply_delta(tree, target, c["latest"], log, (lambda f: progress(f, 1)) if progress else None, deleted)
         with open(os.path.join(folder(tree), "installed.json"), "w", encoding="utf-8") as f:
             json.dump(record, f, indent=1)
+        _invalidate_hdr_shaders(tree)
         os.remove(journal_path(tree))
     else:
         stage = unpack(tree, target, (lambda f: progress(f, 1)) if progress else None)

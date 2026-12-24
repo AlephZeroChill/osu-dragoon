@@ -78,6 +78,24 @@ static inline void shader_cache_file_spv(char *out, size_t n, const char *dir, i
     shader_cache_file_spv_v(out, n, dir, SHADER_CACHE_SPV_VERSION, stage, hash, vs_outputs, table_hash, library);
 }
 
+/* Packed ShaderInfo cache for precompiled SPIR-V (tools/shaderaot.c writes per-worker records,
+ * tools/shader_aot.py merges & sorts them into one file): lets gpu_vk.c skip Maxwell->HLSL
+ * re-translation on first use when a program's SPIR-V is already cached on disk. */
+#define SHADER_INFO_PACK_MAGIC 0x53494E46u   /* "SINF" */
+#define SHADER_INFO_PACK_VERSION 1u
+typedef struct ShaderInfoPackHeader {
+    u32 magic, version, info_size, count;
+} ShaderInfoPackHeader;
+typedef struct ShaderInfoRecord {
+    u64 hash;
+    u32 vs_outputs, stage;
+    ShaderInfo info;
+} ShaderInfoRecord;
+
+static inline void shader_cache_file_sinfo(char *out, size_t n, const char *dir, unsigned version, unsigned library) {
+    snprintf(out, n, "%s/sinfo1_g%u.%08x.bin", dir, version, library);
+}
+
 static inline void shader_cache_file_msl(char *out, size_t n, const char *dir, int stage, u64 hash, u32 vs_outputs, u64 table_hash) {
     snprintf(out, n, "%s/m%u_%s_%016llx_%08x_%016llx.metal", dir, SHADER_CACHE_MSL_VERSION,
              stage == SHADER_VERTEX ? "vs" : stage == SHADER_PIXEL ? "ps" : "cs", (unsigned long long)hash, vs_outputs,

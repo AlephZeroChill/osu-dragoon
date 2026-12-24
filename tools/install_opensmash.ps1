@@ -1989,15 +1989,27 @@ function Step-GameFiles {
     # The OpenSmash window already asked. -NoWizard with -Game and -Keys uses those answers and does not open this window or ask in the console.
     if ($NoWizard -and $ScriptBound.ContainsKey('Game') -and $ScriptBound.ContainsKey('Keys')) {
         $fw = if ($NoFirmware -or -not $Firmware) { '' } else { $Firmware }
-        foreach ($pair in @(
+        $shipped = Test-ShippedDragoon
+        $checks = @(
             @{ Name = 'keys'; Result = (Test-KeysFolder $Keys) },
-            @{ Name = 'firmware'; Result = (Test-FirmwareFolder $fw) },
-            @{ Name = 'game'; Result = (Test-GameFolder $Game $Keys) }
-        )) {
+            @{ Name = 'firmware'; Result = (Test-FirmwareFolder $fw) }
+        )
+        if ($shipped) {
+            # Shipped Dragoon validates the game folder immediately in build_game.py [1/6]; avoid scanning twice.
+            $ok = $Game -and (Test-Path -LiteralPath $Game -PathType Container)
+            $checks += @{ Name = 'game'; Result = @{ Ok = $ok; Text = $(if ($ok) { "$Game (verified in the next step)" } else { 'Choose the folder with your game files.' }) } }
+        } else {
+            $checks += @{ Name = 'game'; Result = (Test-GameFolder $Game $Keys) }
+        }
+        foreach ($pair in $checks) {
             Write-Info "$($pair.Name): $($pair.Result.Text)"
             if (-not $pair.Result.Ok -and -not $DryRun) { throw $pair.Result.Text }
         }
-        if (-not $DryRun -and $default -and -not (Test-Path -LiteralPath $nameFile)) { [IO.File]::WriteAllText($nameFile, $default + "`r`n") }
+        if (-not $DryRun -and $default -and ($OnlineName -or -not (Test-Path -LiteralPath $nameFile))) {
+            $nameDir = Split-Path -Parent $nameFile
+            if ($nameDir -and -not (Test-Path -LiteralPath $nameDir)) { New-Item -ItemType Directory -Force -Path $nameDir | Out-Null }
+            [IO.File]::WriteAllText($nameFile, $default + "`r`n")
+        }
         Write-Info "online name: $default"
         return @{ Game = $Game; Keys = $Keys; Firmware = $fw; OnlineName = $default; Shortcut = [bool]$Shortcut; Firewall = [bool]$Firewall; Shaders = [bool]$Shaders }
     }

@@ -102,6 +102,7 @@ public sealed partial class ClassicSurface : Control
     string _loadLabel="";
     string _operationLabel="WORKING";
     public void SetOperationLabel(string label){_operationLabel=label;_loadLabel=label;_loadProgress=-1;InvalidateVisual();}
+    public void SetOperationProgress(float progress){_loadProgress=Math.Clamp(progress,0f,1f);InvalidateVisual();}
     float _loadProgress=-1;
 
     string _gamePath="",_keysPath="",_fwPath="";

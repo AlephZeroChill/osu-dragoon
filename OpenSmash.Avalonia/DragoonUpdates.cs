@@ -14,11 +14,30 @@ namespace OpenSmash;
 public sealed partial class MainWindow
 {
     const string DefaultDragoonReleaseRepo = "AlephZeroChill/osu-dragoon";
+    static readonly HttpClient DownloadHttp = new() { Timeout = Timeout.InfiniteTimeSpan };
 
     sealed record DragoonRelease(string Tag, string Commit, string AssetName, string DownloadUrl, string? Sha256, string? Sha256Url);
     sealed record ShippedMeta(string Runtime, string Commit, string Tag, string Repo);
 
     DragoonRelease? _dragoonRelease;
+
+    // Remove *.old executables/DLLs renamed aside during an earlier in-app update on Windows.
+    static void CleanupOldUpdateFiles(Project p)
+    {
+        try
+        {
+            string[] dirs = [p.Root, p.PathIn("build"), p.PathIn("deps", "python")];
+            foreach (string dir in dirs)
+            {
+                if (!Directory.Exists(dir)) continue;
+                foreach (string file in Directory.EnumerateFiles(dir, "*.old"))
+                {
+                    try { File.Delete(file); } catch (Exception) { }
+                }
+            }
+        }
+        catch (Exception) { }
+    }
 
     static ShippedMeta ReadShippedMeta(Project p)
     {
@@ -196,6 +215,12 @@ public sealed partial class MainWindow
             _updateBusy = false;
             if (!_closed) Surface.SetUpdateResult(_updateStatus, message, localShown, remoteShown, behind);
         }
+        if (atBoot && !_closed && _updateStatus == "available" && Surface.UpdatePromptEnabled
+            && !Surface.GameRunning && !Surface.OperationRunning && !Surface.HasPrompt)
+        {
+            string choice = await Surface.ShowUpdatePrompt();
+            if (choice == "update" && !_closed) await ApplyDragoonUpdate();
+        }
     }
 
     async Task ApplyDragoonUpdate()
@@ -218,6 +243,7 @@ public sealed partial class MainWindow
         bool launcherReplaced = false;
         try
         {
+            await StopShadersForUpdate();
             Directory.CreateDirectory(updatesDir);
             string? expectedSha = rel.Sha256;
             if (expectedSha == null && !string.IsNullOrEmpty(rel.Sha256Url))
@@ -230,17 +256,35 @@ public sealed partial class MainWindow
             using (var req = new HttpRequestMessage(HttpMethod.Get, rel.DownloadUrl))
             {
                 req.Headers.UserAgent.ParseAdd("OpenSmash-Launcher/1.0");
-                using var res = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+                using var headerCts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+                using var res = await DownloadHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, headerCts.Token);
                 res.EnsureSuccessStatusCode();
+                long totalBytes = res.Content.Headers.ContentLength ?? 0;
                 await using var input = await res.Content.ReadAsStreamAsync();
                 await using var output = File.Create(partial);
                 using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                 byte[] buf = new byte[131072];
-                int read;
-                while ((read = await input.ReadAsync(buf)) > 0)
+                long received = 0;
+                int lastPct = -1;
+                while (true)
                 {
+                    using var readCts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+                    int read = await input.ReadAsync(buf, readCts.Token);
+                    if (read == 0) break;
                     await output.WriteAsync(buf.AsMemory(0, read));
                     hasher.AppendData(buf, 0, read);
+                    received += read;
+                    if (totalBytes > 0)
+                    {
+                        int pct = (int)Math.Clamp(received * 100 / totalBytes, 0, 100);
+                        if (pct != lastPct)
+                        {
+                            lastPct = pct;
+                            Surface.SetOperationLabel($"DOWNLOADING {rel.Tag} ({pct}%)");
+                            Surface.SetOperationProgress(pct / 100f);
+                            Surface.SetUpdateResult("updating", $"Downloading {rel.AssetName} ({rel.Tag})... {pct}%");
+                        }
+                    }
                 }
                 string actualSha = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
                 if (expectedSha != null && !actualSha.Equals(expectedSha, StringComparison.OrdinalIgnoreCase))
@@ -270,7 +314,7 @@ public sealed partial class MainWindow
             }
             else if (finalAsset.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
             {
-                ApplyDragoonZip(finalAsset, p.Root);
+                await Task.Run(() => ApplyDragoonZip(finalAsset, p.Root));
             }
             else
             {
@@ -279,11 +323,11 @@ public sealed partial class MainWindow
             try { File.Delete(finalAsset); } catch (IOException) { }
 
             var afterMeta = ReadShippedMeta(p);
-            if (rel.Tag.Length > 0 && afterMeta.Tag.Length > 0
-                && !afterMeta.Tag.Equals(rel.Tag, StringComparison.OrdinalIgnoreCase))
+            if (rel.Tag.Length > 0 && !afterMeta.Tag.Equals(rel.Tag, StringComparison.OrdinalIgnoreCase))
             {
+                string got = afterMeta.Tag.Length > 0 ? afterMeta.Tag : "(missing tag)";
                 throw new InvalidOperationException(
-                    $"Update package ran, but the installed version is still {afterMeta.Tag} instead of {rel.Tag}.");
+                    $"Update package ran, but the installed version is still {got} instead of {rel.Tag}.");
             }
 
             // Re-prepare the 3 boot modules only if the new runtime changed its HLE/wrap table (runtime_id).
@@ -376,7 +420,8 @@ public sealed partial class MainWindow
 
     static void ApplyDragoonZip(string zipPath, string root)
     {
-        string[] keep = ["save", "mods", "config", "dump", "reports", "screenshots", "album", "captures", "online_server.txt", "online_name.txt", "online_direct.txt"];
+        string[] keepDirs = ["save", "mods", "config", "dump", "reports", "screenshots", "album", "captures"];
+        var keepConfigs = new HashSet<string>(Project.ConfigNames.Concat(["netplay_address.txt", "online_ticket.txt"]), StringComparer.OrdinalIgnoreCase);
         using var archive = ZipFile.OpenRead(zipPath);
         string? prefix = null;
         var entries = archive.Entries.Where(e => !string.IsNullOrEmpty(e.Name)).ToList();
@@ -396,8 +441,9 @@ public sealed partial class MainWindow
             if (prefix != null) rel = rel[prefix.Length..];
             if (string.IsNullOrEmpty(rel) || rel.StartsWith('/') || rel.Split('/').Contains("..")) continue;
             string top = rel.Split('/')[0];
-            if (keep.Any(k => k.Equals(top, StringComparison.OrdinalIgnoreCase))) continue;
+            if (keepDirs.Any(k => k.Equals(top, StringComparison.OrdinalIgnoreCase))) continue;
             string dest = Path.Combine(root, rel.Replace('/', Path.DirectorySeparatorChar));
+            if (!rel.Contains('/') && keepConfigs.Contains(top) && File.Exists(dest)) continue;
             Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
             string tmp = dest + ".upd";
             entry.ExtractToFile(tmp, overwrite: true);
@@ -411,7 +457,16 @@ public sealed partial class MainWindow
                 string old = dest + ".old";
                 try { if (File.Exists(old)) File.Delete(old); } catch (Exception) { }
                 File.Move(dest, old, overwrite: true);
-                File.Move(tmp, dest, overwrite: true);
+                try
+                {
+                    File.Move(tmp, dest, overwrite: true);
+                }
+                catch
+                {
+                    try { if (!File.Exists(dest) && File.Exists(old)) File.Move(old, dest, overwrite: true); } catch (Exception) { }
+                    try { if (File.Exists(tmp)) File.Delete(tmp); } catch (Exception) { }
+                    throw;
+                }
             }
         }
     }

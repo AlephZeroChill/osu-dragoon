@@ -5,6 +5,17 @@ namespace OpenSmash;
 public sealed partial class MainWindow
 {
     CancellationTokenSource? _shaderCancel;
+    Task? _shaderTask;
+    async Task StopShadersForUpdate()
+    {
+        var task=_shaderTask;
+        if(_shaderCancel is {IsCancellationRequested:false} cts)cts.Cancel();
+        if(task is {IsCompleted:false})
+        {
+            try{await Task.WhenAny(task,Task.Delay(5000));}
+            catch(Exception){}
+        }
+    }
     // Linux: the shaders are compiled, but the warm pass after it (tools/shader_aot.py warm_state: DXVK's and the driver's
     // code, which a match's first draws otherwise wait for) was cut short: this launcher closed, or the PC turned off.
     // An install from before warm.state has only warm.done, written when a pass had ended.
@@ -16,7 +27,17 @@ public sealed partial class MainWindow
         catch(IOException){return false;}
     }
     bool ShadersDone()=>ShadersCompiled()&&!WarmPending();
-    bool ShadersCompiled()
+    bool HdrShadersPending()
+    {
+        if(OperatingSystem.IsMacOS())return false;
+        var p=RequireProject();
+        if(HdrInstall.ShaderStamp(p) is not { } stamp)return false;
+        string marker=p.PathIn("dump","shadercache","complete.txt");
+        if(!File.Exists(marker))return true;
+        try{return !Regex.IsMatch(File.ReadAllText(marker),@"(?m)^hdr "+Regex.Escape(stamp)+@"\r?$");}
+        catch(IOException){return true;}
+    }
+    bool BaseShadersCompiled()
     {
         // macOS draws with Metal, which makes its own cache as it plays: tools/shader_aot.py prepares Direct3D 11 / Vulkan
         // programs (fxc on Windows, vkd3d-shader on Linux) and has nothing to do there (#542).
@@ -46,15 +67,16 @@ public sealed partial class MainWindow
         var dxbc=Regex.Match(source,@"#define SHADER_CACHE_DXBC_VERSION \(SHADER_CACHE_VERSION \* 100 \+ (\d+)\)");
         return !dxbc.Success||Regex.IsMatch(text,@"(?m)^dxbc v"+(int.Parse(version.Groups[1].Value)*100+int.Parse(dxbc.Groups[1].Value))+@"\r?$");
     }
+    bool ShadersCompiled()=>BaseShadersCompiled()&&!HdrShadersPending();
     async Task AskShaders()
     {
         if(_closed||_project?.IsBuilt!=true||ShadersDone()||Surface.HasPrompt||_shaderCancel!=null)return;
         // As the Windows launcher (LauncherForm.AskShadersIfNeeded): prepared in the background at low priority, not asked -
         // a player who answered "later" played with every shader made at its first draw (menus and first matches stutter).
         // tools/shader_aot.py pauses while the game runs and resumes where it stopped. OPENSMASH_SHADERS_AUTO=0: asked, as before.
-        if(Environment.GetEnvironmentVariable("OPENSMASH_SHADERS_AUTO")!="0"){_=CompileShaders("low");return;}
+        if(Environment.GetEnvironmentVariable("OPENSMASH_SHADERS_AUTO")!="0"){_shaderTask=CompileShaders("low");return;}
         string priority=await Surface.ShowShaderPrompt();
-        if(priority is "low" or "medium" or "high")_=CompileShaders(priority);
+        if(priority is "low" or "medium" or "high")_shaderTask=CompileShaders(priority);
     }
     async Task CompileShaders(string priority)
     {
@@ -64,7 +86,10 @@ public sealed partial class MainWindow
         using var cancel=new CancellationTokenSource();_shaderCancel=cancel;Surface.ShaderActivity(true);
         try
         {
-            int exit=await ProcessRunner.Run(new Command(p.Python,[p.PathIn("tools","shader_aot.py"),"--priority",priority,..(ShadersCompiled()&&WarmPending()?new[]{"--warm-only"}:[])],p.Root),
+            string[] extra=BaseShadersCompiled()
+                ?(HdrShadersPending()?["--hdr"]:WarmPending()?["--warm-only"]:[])
+                :[];
+            int exit=await ProcessRunner.Run(new Command(p.Python,[p.PathIn("tools","shader_aot.py"),"--priority",priority,..extra],p.Root),
                 line=>Dispatcher.UIThread.Post(()=>
                 {
                     if(!_closed&&ReferenceEquals(_shaderCancel,cancel))Surface.ShaderActivity(true,line);
@@ -73,6 +98,6 @@ public sealed partial class MainWindow
         }
         catch(OperationCanceledException){}
         catch(Exception error){if(!_closed)Surface.Alert("SHADER COMPILE STOPPED",error.Message);}
-        finally{_shaderCancel=null;Surface.ShaderActivity(false);}
+        finally{_shaderCancel=null;_shaderTask=null;Surface.ShaderActivity(false);}
     }
 }

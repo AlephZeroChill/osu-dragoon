@@ -14,6 +14,7 @@ here, so a changed release is noticed (update the entry after checking the new o
 import hashlib
 import io
 import os
+import ssl
 import sys
 import urllib.request
 import zipfile
@@ -85,10 +86,24 @@ def folder(tree):
     return os.path.join(tree, "skyline", "plugins")
 
 
+def _ssl_context():
+    try:
+        import certifi   # (embeddable / python.org Python on Windows or macOS may lack CA certs)
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return ssl.create_default_context()
+
+
 def download(url):
     req = urllib.request.Request(url, headers={"User-Agent": "OpenSmash"})
-    with urllib.request.urlopen(req, timeout=120) as r:
-        return r.read()
+    try:
+        with urllib.request.urlopen(req, timeout=120, context=_ssl_context()) as r:
+            return r.read()
+    except OSError as e:
+        import msvc_deps
+        if not msvc_deps.cert_refused(e):
+            raise
+        return msvc_deps.curl_get(url)
 
 
 def fetch(tree, name, log=print):

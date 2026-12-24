@@ -49,7 +49,9 @@ of an earlier run, which is the floor: 450 CPU-minutes over 14, with the two lon
 """
 import argparse
 import collections
+import glob
 import hashlib
+import json
 import os
 import re
 import struct
@@ -263,6 +265,42 @@ def hdr_files(tree):
     return loose_files(dirs) if dirs else []
 
 
+def hdr_stamp(tree):
+    """A short, deterministic stamp for the currently installed HDR (from dump/hdr/installed.json), or '' if HDR is
+    not installed. Written into complete.txt as 'hdr <stamp>' so the launcher knows when HDR was installed or updated
+    after the last shader preparation."""
+    if not all(os.path.isdir(os.path.join(tree, "mods", name)) for name in HDR_MODS):
+        return ""
+    try:
+        with open(os.path.join(tree, "dump", "hdr", "installed.json"), encoding="utf-8") as f:
+            rec = json.load(f)
+    except (OSError, ValueError):
+        return ""
+    ver = str(rec.get("version") or "").strip()
+    if not ver or ver.lower() == "incomplete":
+        return ""
+    ver = re.sub(r"\s+", "_", ver)
+    sha = str(rec.get("sha256") or rec.get("pin") or "").strip().lower()
+    return f"{ver}:{sha[:12]}" if sha else ver
+
+
+def update_marker_hdr(cache, stamp):
+    """Update or remove the 'hdr <stamp>' line in complete.txt (only if complete.txt already exists)."""
+    marker = os.path.join(cache, "complete.txt")
+    try:
+        with open(marker, encoding="utf-8") as f:
+            lines = [ln for ln in f.read().splitlines() if not ln.startswith("hdr ")]
+    except OSError:
+        return False
+    if stamp:
+        lines.append(f"hdr {stamp}")
+    tmp = marker + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(tmp, marker)
+    return True
+
+
 def loose_files(paths):
     """The .eff / .arc / .nushdb files among paths (folders searched), sorted."""
     out = []
@@ -325,10 +363,26 @@ def write_pack(programs, path):
             f.write(blob)
 
 
+def build_tool_windows(exe, sources=None):
+    """Build Windows shaderaot.exe (works natively on Windows and cross-compiling from Linux with deps/msvc)."""
+    sources = sources or [os.path.join(ROOT, "tools", "shaderaot.c"), os.path.join(ROOT, "runtime", "gpu_shader.c"),
+                          os.path.join(ROOT, "runtime", "gpu_spirv.c")]
+    os.makedirs(os.path.dirname(exe), exist_ok=True)
+    import cc
+    # (/U: gpu_spirv.c without its vkd3d-shader half, whose library a build that has it would need linked here)
+    r = subprocess.run([cc.CLANG, "/nologo", "/O2", *cc.LINK_FLAGS, *cc.CFLAGS, "/USSBU_HAVE_VKD3D", *sources, "/Fe" + exe, "/link", *cc.LINK_OPTIONS,
+                        "d3dcompiler.lib"],
+                       capture_output=True, text=True, cwd=os.path.dirname(exe))
+    if r.returncode:
+        raise SystemExit("cannot build shaderaot:\n" + (r.stdout + r.stderr)[-3000:])
+
+
 def build_tool(exe):
     import dragoon
-    if os.path.exists(exe) and dragoon.shipped(ROOT):   # (it came with the program)
-        return
+    if dragoon.shipped(ROOT):   # (it came with the program: never invoke a compiler on a shipped package)
+        if os.path.exists(exe):
+            return
+        raise SystemExit(f"missing prebuilt shader tool ({exe}); update or reinstall OpenSmash.")
     sources = [os.path.join(ROOT, "tools", "shaderaot.c"), os.path.join(ROOT, "runtime", "gpu_shader.c"),
                os.path.join(ROOT, "runtime", "gpu_spirv.c")]
     headers = [os.path.join(ROOT, "runtime", n) for n in ("host.h", "gpu_shader.h", "gpu_shader_cache.h", "gpu_spirv.h")]
@@ -340,13 +394,7 @@ def build_tool(exe):
     if LINUX:
         build_tool_linux(exe, sources)
         return
-    import cc
-    # (/U: gpu_spirv.c without its vkd3d-shader half, whose library a build that has it would need linked here)
-    r = subprocess.run([cc.CLANG, "/nologo", "/O2", *cc.LINK_FLAGS, *cc.CFLAGS, "/USSBU_HAVE_VKD3D", *sources, "/Fe" + exe, "/link", *cc.LINK_OPTIONS,
-                        "d3dcompiler.lib"],
-                       capture_output=True, text=True, cwd=os.path.dirname(exe))
-    if r.returncode:
-        raise SystemExit("cannot build shaderaot:\n" + (r.stdout + r.stderr)[-3000:])
+    build_tool_windows(exe, sources)
 
 
 SPIRV = None   # (main: the start of the SPIR-V files' names, "g<version>.<library>", when they are made too)
@@ -581,7 +629,12 @@ def main():
                            help="Linux: only draw what the last warm pass left, nothing is compiled (the launcher, when "
                                 "that pass was cut short)")
     ap.add_argument("--files", nargs="+", help="loose .eff/.nushdb/.arc files or folders instead of data.arc")
-    ap.add_argument("--tree", default=ROOT, help="with --files: the tree whose dump/shadercache gets the files")
+    ap.add_argument("--hdr", action="store_true", help="compile only installed HDR shader files (fast incremental update), "
+                    "warm Vulkan pipelines, and stamp HDR in complete.txt")
+    ap.add_argument("--export-hdr-warm", nargs="?", const="", default=None,
+                    help="export non-vanilla Vulkan pipelines from dump/shadercache/vulkan_*.warm into dump/hdr/vulkan_pipelines.warm "
+                         "(or the given output path)")
+    ap.add_argument("--tree", default=ROOT, help="with --files/--hdr/--export-hdr-warm: the tree whose dump/shadercache gets the files")
     ap.add_argument("--warm", action="store_true", help="with --files: date their cache files now (the start's prewarm makes them)")
     ap.add_argument("--no-spirv", action="store_true", help="leave out the Vulkan renderer's SPIR-V files (Windows makes them "
                     "when ssbu_glslang.dll is there; SSBU_AOT_SPIRV=0 does the same)")
@@ -610,10 +663,14 @@ def main():
     if a.forget_stale:
         forget_stale_marker()
         return 0
+    if a.export_hdr_warm is not None:
+        return main_export_hdr_warm(a)
     if a.no_spirv:
         os.environ["SSBU_AOT_SPIRV"] = "0"
     if a.files:
         return main_files(a)
+    if a.hdr:
+        return main_hdr(a)
     tree = ROOT
     global _POPEN_PRIORITY, PRIORITY_SAID, PREP
     _POPEN_PRIORITY, PRIORITY_SAID = apply_priority(a.priority), a.priority
@@ -687,7 +744,7 @@ def prepare(a, tree, cache, t0):
         if a.parts and not a.dry:
             ok = run_parts(exe, pack, cache, jobs)
         else:
-            ok = run_queue(exe, pack, cache, jobs, a.dry)
+            ok = run_queue(exe, pack, cache, jobs, a.dry, tree=tree)
     except KeyboardInterrupt:   # (said by run_parts or run_queue, under the bar)
         return 1
     if ok is None:   # (vulkan_part_only: the game goes on; the launcher's Prepare Shaders makes the rest)
@@ -696,7 +753,7 @@ def prepare(a, tree, cache, t0):
         return 0
     if not a.dry and ok:
         with open(marker, "w", encoding="utf-8", newline="\n") as f:
-            f.write(marker_text(cache_version(), SPIRV, dxbc_version()))
+            f.write(marker_text(cache_version(), SPIRV, dxbc_version(), hdr=hdr_stamp(tree) or None))
         write_vulkan_ready(cache, SPIRV)
     state = "skipped"
     if a.dry:
@@ -744,7 +801,7 @@ def main_files(a):
     cache = os.path.join(a.tree, "dump", "shadercache")
     os.makedirs(cache, exist_ok=True)
     try:
-        run_queue(exe, pack, cache, jobs_for(a.priority, a.jobs), a.dry)
+        run_queue(exe, pack, cache, jobs_for(a.priority, a.jobs), a.dry, tree=a.tree, loose=True)
     except KeyboardInterrupt:
         return 1
     if a.warm and not a.dry:
@@ -753,6 +810,67 @@ def main_files(a):
     if not a.dry:
         start_driver_warm(cache)
     print(f"done in {time.time() - t0:.0f} s")
+    return 0
+
+
+def main_hdr(a):
+    """Fast incremental shader preparation for an installed HewDraw Remix: scans only HDR's shader files,
+    populates SPIR-V, packed ShaderInfo, DXBC (unless Vulkan-only), warms Vulkan pipelines, and stamps HDR
+    in complete.txt."""
+    tree = a.tree
+    global _POPEN_PRIORITY, PRIORITY_SAID, PREP, SPIRV
+    _POPEN_PRIORITY, PRIORITY_SAID = apply_priority(a.priority), a.priority
+    t0 = time.time()
+    cache = os.path.join(tree, "dump", "shadercache")
+    os.makedirs(cache, exist_ok=True)
+    if share_on() and not a.dry:
+        PREP = PrepareLock(cache)
+        if not PREP.wait():
+            PREP = None
+            return 1
+    try:
+        files = hdr_files(tree)
+        stamp = hdr_stamp(tree)
+        if not files:
+            print("no installed HDR shader files to compile", flush=True)
+            if not a.dry:
+                update_marker_hdr(cache, stamp)
+            return 0
+        print(f"preparing {len(files)} HDR shader files", flush=True)
+        programs = find_loose_programs(files)
+        nvs = sum(1 for p in programs if p[0] == 0)
+        print(f"{len(programs)} distinct HDR programs ({nvs} vertex, {len(programs) - nvs} pixel) in {len(files)} files", flush=True)
+        work = os.path.join(tree, "dump", "aot")
+        os.makedirs(work, exist_ok=True)
+        pack = os.path.join(work, "programs_hdr.pack")
+        write_pack(programs, pack)
+        exe = os.path.join(ROOT, "build-linux", "shaderaot") if LINUX else os.path.join(ROOT, "build", "shaderaot.exe")
+        build_tool(exe)
+        SPIRV = spirv_names(exe)
+        if PREP and not SPIRV:
+            PREP.say("rest")
+        ok = run_queue(exe, pack, cache, jobs_for(a.priority, a.jobs), a.dry, tree=tree, loose=True)
+        if not a.dry and ok:
+            update_marker_hdr(cache, stamp)
+            if SPIRV:
+                write_vulkan_ready(cache, SPIRV)
+            start_driver_warm(cache)
+        print(f"HDR shaders done in {time.time() - t0:.0f} s", flush=True)
+        return 0 if (a.dry or ok) else 1
+    except KeyboardInterrupt:
+        return 1
+    finally:
+        if PREP:
+            PREP.release()
+            PREP = None
+
+
+def main_export_hdr_warm(a):
+    tree = a.tree
+    cache = os.path.join(tree, "dump", "shadercache")
+    out = a.export_hdr_warm or os.path.join(tree, "dump", "hdr", "vulkan_pipelines.warm")
+    count = export_hdr_warm(tree, cache, out)
+    print(f"exported {count:,} non-vanilla Vulkan pipeline records to {out}", flush=True)
     return 0
 
 
@@ -816,25 +934,159 @@ def spirv_keys(cache, spirv):
     return have
 
 
+SINFO_MAGIC = 0x53494E46
+SINFO_VERSION = 1
+
+
+def sinfo_path(cache, spirv):
+    """Packed ShaderInfo file for `spirv` (runtime/gpu_shader_cache.h shader_cache_file_sinfo)."""
+    return os.path.join(cache, f"sinfo1_{spirv}.bin")
+
+
+def sinfo_sizes(exe):
+    """(sizeof(ShaderInfo), sizeof(ShaderInfoRecord)) from shaderaot --sinfo-size, or (0, 0)."""
+    try:
+        r = subprocess.run([exe, "--sinfo-size"], capture_output=True, text=True, timeout=30)
+        parts = r.stdout.strip().split()
+        if r.returncode == 0 and len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            return int(parts[0]), int(parts[1])
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return 0, 0
+
+
+def sinfo_read_entries(path, info_size, rec_size):
+    """Existing {(stage, hash_int, vs_outputs_int): record_bytes} from a valid sinfo1 pack."""
+    out = {}
+    if not info_size or not rec_size or not os.path.isfile(path):
+        return out
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return out
+    if len(data) < 16:
+        return out
+    magic, ver, isz, count = struct.unpack_from("<4I", data, 0)
+    if magic != SINFO_MAGIC or ver != SINFO_VERSION or isz != info_size or len(data) != 16 + count * rec_size:
+        return out
+    for i in range(count):
+        off = 16 + i * rec_size
+        h, vso, st = struct.unpack_from("<QII", data, off)
+        out[(st, h, vso)] = data[off:off + rec_size]
+    return out
+
+
+def merge_sinfo_pack(cache, spirv, part_files, info_size, rec_size):
+    """Merge per-worker ShaderInfoRecord files into sorted <cache>/sinfo1_<spirv>.bin."""
+    if not spirv or not info_size or not rec_size:
+        return 0
+    dest = sinfo_path(cache, spirv)
+    entries = sinfo_read_entries(dest, info_size, rec_size)
+    added = 0
+    for pf in part_files:
+        try:
+            with open(pf, "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        finally:
+            try:
+                os.remove(pf)
+            except OSError:
+                pass
+        n = len(raw) // rec_size
+        for i in range(n):
+            off = i * rec_size
+            h, vso, st = struct.unpack_from("<QII", raw, off)
+            k = (st, h, vso)
+            if k not in entries:
+                added += 1
+            entries[k] = raw[off:off + rec_size]
+    if not added and os.path.isfile(dest):
+        return len(entries)
+    ordered = sorted(entries.items(), key=lambda kv: kv[0])
+    tmp = f"{dest}.{os.getpid()}.tmp"
+    with open(tmp, "wb") as f:
+        f.write(struct.pack("<4I", SINFO_MAGIC, SINFO_VERSION, info_size, len(ordered)))
+        for _k, rec in ordered:
+            f.write(rec)
+    os.replace(tmp, dest)
+    return len(ordered)
+
+
+def sinfo_key_of(key):
+    """(stage_int, file_hash_int, vs_outputs_int) matching ShaderInfoRecord for a Key."""
+    if key.kind == "vs":
+        return (0, int(key.hash, 16), 0)
+    h = int(alpha_file_hash(key.hash), 16) if key.kind == "pa" else int(key.hash, 16)
+    return (1, h, int(key.mask, 16))
+
+
+def run_sinfo_pass(exe, pack, cache, keys, jobs):
+    """Populate sinfo1_<spirv>.bin for keys whose SPIR-V is already on disk but lack a ShaderInfo entry."""
+    if not SPIRV:
+        return
+    info_size, rec_size = sinfo_sizes(exe)
+    if not info_size or not rec_size:
+        return
+    have_spv = spirv_keys(cache, SPIRV)
+    have_info = set(sinfo_read_entries(sinfo_path(cache, SPIRV), info_size, rec_size).keys())
+    todo = [k for k in keys if cached(k, have_spv) and sinfo_key_of(k) not in have_info]
+    if not todo:
+        return
+    jobs = max(1, min(jobs, len(todo)))
+    part_files = []
+
+    def popen():
+        pf = os.path.join(cache, f".sinfo_{os.getpid()}_{len(part_files)}.part")
+        part_files.append(pf)
+        return subprocess.Popen(tool_command(exe, pack, cache, "--serve", "--sinfo-only", "--sinfo-out", pf),
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, bufsize=1, **low_priority())
+
+    t0 = time.time()
+    print(f"indexing Vulkan shader metadata: {len(todo):,} shaders...", flush=True)
+    serve(exe, pack, cache, todo, jobs, {}, Progress(sys.stdout, window=None), popen=popen, paused=game_running)
+    total = merge_sinfo_pack(cache, SPIRV, part_files, info_size, rec_size)
+    print(f"Vulkan shader metadata pack: {total:,} entries in {time.time() - t0:.1f} s", flush=True)
+
+
 def run_spirv_pass(exe, pack, cache, keys, jobs):
     """The first pass (spirv_first): the keys without a SPIR-V file yet, through the same queue and workers, each
-    making only that file. True unless a worker died."""
+    making only that file (and capturing ShaderInfo records for sinfo1_<spirv>.bin). True unless a worker died."""
     have = spirv_keys(cache, SPIRV)
     todo = [k for k in keys if not cached(k, have)]
     print(f"the Vulkan renderer's shaders first: {len(keys) - len(todo):,} of {len(keys):,} are there, {len(todo):,} to make "
           "(the game can be played once these are done; Direct3D 11's follow)", flush=True)
-    if not todo:
-        return True
-    jobs = max(1, min(jobs, len(todo)))
-    # (the order of the keys' sizes: none is timed for this pass, and glslang's time goes by the size)
-    todo = sorted(todo, key=lambda k: -k.size)
-    popen = lambda: subprocess.Popen(tool_command(exe, pack, cache, "--serve", "--spirv-only"), stdin=subprocess.PIPE,   # noqa: E731
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1, **low_priority())
-    t0 = time.time()
-    totals = serve(exe, pack, cache, todo, jobs, {}, said_to_lock(Progress(sys.stdout, window=None)), popen=popen, paused=game_running)
-    print(f"the Vulkan renderer's shaders: {totals['compiled']:,} made in {time.time() - t0:.0f} s"
-          + (f", {totals['failed']:,} glslang could not make" if totals["failed"] else ""), flush=True)
-    return not totals["died"]
+    ok = True
+    info_size, rec_size = sinfo_sizes(exe)
+    if todo:
+        wjobs = max(1, min(jobs, len(todo)))
+        # (the order of the keys' sizes: none is timed for this pass, and glslang's time goes by the size)
+        todo = sorted(todo, key=lambda k: -k.size)
+        part_files = []
+
+        def popen():
+            extra = []
+            if info_size and rec_size:
+                pf = os.path.join(cache, f".sinfo_spv_{os.getpid()}_{len(part_files)}.part")
+                part_files.append(pf)
+                extra = ["--sinfo-out", pf]
+            return subprocess.Popen(tool_command(exe, pack, cache, "--serve", "--spirv-only", *extra),
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, bufsize=1, **low_priority())
+
+        t0 = time.time()
+        totals = serve(exe, pack, cache, todo, wjobs, {}, said_to_lock(Progress(sys.stdout, window=None)), popen=popen, paused=game_running)
+        if part_files:
+            merge_sinfo_pack(cache, SPIRV, part_files, info_size, rec_size)
+        print(f"the Vulkan renderer's shaders: {totals['compiled']:,} made in {time.time() - t0:.0f} s"
+              + (f", {totals['failed']:,} glslang could not make" if totals["failed"] else ""), flush=True)
+        ok = not totals["died"]
+    if ok:
+        run_sinfo_pass(exe, pack, cache, keys, jobs)
+    return ok
 
 
 PIPELINE_DONE = "vulkan_pipelines.done"   # (in the cache folder: the exe path whose driver cache pipeline_warm filled)
@@ -916,16 +1168,33 @@ def d3d11_first_warm(root=None):
     return ""
 
 
-def pipeline_warm(cache, game=None, limit=3600.0):
-    """The graphics driver's own pipelines, made before the first play (Windows, Vulkan): the game started once with
+def _pipeline_done_value(game, tree):
+    """Marker value for PIPELINE_DONE: exe path plus HDR stamp and warm-list sizes so installing/updating HDR or
+    shipping an HDR warm list re-warms the driver's Vulkan pipeline cache."""
+    parts = [os.path.normcase(game)]
+    stamp = hdr_stamp(tree)
+    if stamp:
+        parts.append("hdr=" + stamp)
+    for rel in (("media", "vulkan_pipelines.warm"), ("media", "vulkan_pipelines_hdr.warm"), ("dump", "hdr", "vulkan_pipelines.warm")):
+        p = os.path.join(tree, *rel)
+        try:
+            parts.append(f"{rel[-1]}={os.path.getsize(p)}")
+        except OSError:
+            pass
+    return "|".join(parts)
+
+
+def pipeline_warm(cache, game=None, limit=3600.0, tree=None):
+    """The graphics driver's own pipelines, made before the first play (Windows/Linux, Vulkan): the game started once with
     no window (SSBU_HEADLESS=1) and SSBU_VK_WARM_ONLY=1, where it makes every pipeline of its list from the SPIR-V
     just made and ends (runtime/gpu_vk.c vk_warm_only_run). The driver keeps what it compiled by the exe's path, so
     it must be the exe the game runs as, build\\ssbu.exe. Without this a new install compiled them while the player
     waited: 18 s before the first frame and up to 120 s before each of the first matches (measured 2026-11-17).
     At idle priority; it ends by itself when a game starts (and is started again here once that game has closed),
     and after `limit` seconds whatever happens (a PC whose game does not draw with Vulkan ends at once). Done once
-    for an exe path (PIPELINE_DONE). SSBU_SHADER_WARM=0: not at all; a game set to Direct3D 11: not either (#665,
-    warm_strict). True when it finished."""
+    for an exe path and warm list set (PIPELINE_DONE). SSBU_SHADER_WARM=0: not at all; a game set to Direct3D 11: not
+    either (#665, warm_strict). True when it finished."""
+    tree = tree or ROOT
     if os.environ.get("SSBU_SHADER_WARM") == "0":
         return False
     if os.environ.get("SSBU_AOT_BY_GAME"):
@@ -933,26 +1202,27 @@ def pipeline_warm(cache, game=None, limit=3600.0):
         # with code 3 and be started again for the whole `limit`, the game waiting. Its own warm start makes them.)
         print("the graphics driver's pipelines: left to the game's own start (this run was started by the game)", flush=True)
         return False
-    if warm_strict() and renderer_is_d3d11():
+    if warm_strict() and renderer_is_d3d11(tree):
         print("the graphics driver's pipelines: left out, the game is set to draw with Direct3D 11 (display.ini's renderer)",
               flush=True)
         return False
-    default_game = os.path.join(ROOT, "build-linux", "ssbu") if LINUX else os.path.join(ROOT, "build", "ssbu.exe")
+    default_game = os.path.join(tree, "build-linux", "ssbu") if LINUX else os.path.join(tree, "build", "ssbu.exe")
     game = os.path.abspath(game or default_game)
     marker = os.path.join(cache, PIPELINE_DONE)
     if not os.path.exists(game):
         return False
+    want_marker = _pipeline_done_value(game, tree)
     try:
         with open(marker, encoding="utf-8") as f:
-            if f.read().strip() == os.path.normcase(game):
+            if f.read().strip() == want_marker:
                 print("the graphics driver's pipelines: made before for this folder", flush=True)
                 return True
     except OSError:
         pass
-    data = os.path.join(ROOT, "dump", "aot", "warm_data")   # (a save of its own: the player's is not opened)
+    data = os.path.join(tree, "dump", "aot", "warm_data")   # (a save of its own: the player's is not opened)
     os.makedirs(data, exist_ok=True)
     env = dict(os.environ, SSBU_VK_WARM_ONLY="1", SSBU_HEADLESS="1", SSBU_ERROR_DIALOG="0", SDL_AUDIO_DRIVER="dummy",
-               SSBU_VOLUME="0", SSBU_SKIP_MOVIES="1", SSBU_DATA_ROOT=data, SSBU_CWD=ROOT)
+               SSBU_VOLUME="0", SSBU_SKIP_MOVIES="1", SSBU_DATA_ROOT=data, SSBU_CWD=tree)
     popen_kw = ({"creationflags": getattr(subprocess, "IDLE_PRIORITY_CLASS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)}
                 if os.name == "nt" else {"preexec_fn": lambda: os.nice(19)})
     print("the graphics driver's pipelines: made now, in the background, so the first matches do not wait for them "
@@ -963,7 +1233,7 @@ def pipeline_warm(cache, game=None, limit=3600.0):
         while game_running(cache):
             time.sleep(2.0)
         try:
-            p = subprocess.Popen([game, os.path.join("dump", "modules")], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+            p = subprocess.Popen([game, os.path.join("dump", "modules")], cwd=tree, env=env, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace", **popen_kw)
         except OSError as e:
             print(f"the graphics driver's pipelines: not made ({e})", flush=True)
@@ -992,7 +1262,7 @@ def pipeline_warm(cache, game=None, limit=3600.0):
         if p.returncode == 0 and "line" in result:
             print(result["line"].replace("[vulkan] warm only: ", "the graphics driver's pipelines: "), flush=True)
             with open(marker, "w", encoding="utf-8", newline="\n") as f:
-                f.write(os.path.normcase(game) + "\n")
+                f.write(want_marker + "\n")
             return True
         if p.returncode == 0:   # (it ended without making any: the game does not draw with Vulkan here, or has no list)
             print("the graphics driver's pipelines: nothing to make here (the game does not draw with Vulkan on this PC)", flush=True)
@@ -1003,15 +1273,23 @@ def pipeline_warm(cache, game=None, limit=3600.0):
     return False
 
 
-def run_queue(exe, pack, cache, jobs, dry):
+def run_queue(exe, pack, cache, jobs, dry, tree=None, loose=False):
     """Discovery once, then the keys not cached yet through N workers pulling from one queue."""
+    tree = tree or ROOT
     print("getting ready: listing the shaders (translating the vertex programs)...", flush=True)
     keys, untranslated = discover(exe, pack, cache)
     known = {k.key for k in keys}
-    drawn = [k for k in drawn_keys(cache) if k.key not in known]   # (the variants the game drew that the files don't say)
+    known_hashes = {k.hash for k in keys}
+    known_ps = {k.hash for k in keys if k.kind == "ps"}
+    drawn = [k for k in drawn_keys(cache) if k.key not in known and (not loose or k.hash in known_hashes)]   # (the variants the game drew that the files don't say)
     if drawn:
         print(f"{len(drawn):,} more keys the game compiled at a first draw ({DRAWN_KEYS})", flush=True)
     keys = keys + drawn
+    known.update(k.key for k in drawn)
+    warm_extra = [k for k in warm_list_keys(tree, cache, known_ps) if k.key not in known]
+    if warm_extra:
+        print(f"{len(warm_extra):,} more keys from Vulkan pipeline warm lists (alpha-tested & cross-file variants)", flush=True)
+    keys = keys + warm_extra
     if spirv_first() and not dry:
         made = run_spirv_pass(exe, pack, cache, keys, jobs)
         if made:
@@ -1021,7 +1299,7 @@ def run_queue(exe, pack, cache, jobs, dry):
         if vulkan_part_only():
             return None if made else False
         if made:
-            pipeline_warm(cache)
+            pipeline_warm(cache, tree=tree)
         if os.environ.get("SSBU_SHADER_VULKAN_ONLY") == "1":   # (for measuring the first pass alone: no DXBC pass)
             print("the Direct3D 11 pass is left out (SSBU_SHADER_VULKAN_ONLY=1)", flush=True)
             return False
@@ -1317,11 +1595,136 @@ def parse_key_line(line):
 
 
 ALPHA_SALT = 0x616C706861743032   # (gpu_d3d11.c find_shader_ex: an alpha-tested variant's cache key)
+FNV64_INV = pow(1099511628211, -1, 1 << 64)
 
 
 def alpha_file_hash(hash_):
     """The cache file's hash of a program's alpha-tested variant."""
     return f"{((int(hash_, 16) ^ ALPHA_SALT) * 1099511628211) & 0xFFFFFFFFFFFFFFFF:016x}"
+
+
+def unalpha_file_hash(hash_int):
+    """Inverse of alpha_file_hash: the unsalted base pixel program hash."""
+    return f"{(((hash_int * FNV64_INV) & 0xFFFFFFFFFFFFFFFF) ^ ALPHA_SALT):016x}"
+
+
+def _read_warm_records(path):
+    """(header_bytes, rec_size, [(kind, sum, ps_hash_int, ps_tbl_int, ps_vso_int, ps_stage, raw_bytes), ...])
+    from a Vulkan warm list (OSVKWRM), or (None, 0, [])."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None, 0, []
+    if len(data) < 32 or data[:8] != b"OSVKWRM\x00":
+        return None, 0, []
+    rec_sz, _key_sz, _spv_ver, _lib, _list_ver, _zero = struct.unpack_from("<6I", data, 8)
+    if rec_sz < 56:
+        return None, 0, []
+    n = (len(data) - 32) // rec_sz
+    out = []
+    for i in range(n):
+        off = 32 + i * rec_sz
+        kind, s = struct.unpack_from("<2I", data, off)
+        p_h, p_t, p_o, p_st = struct.unpack_from("<QQII", data, off + 32)
+        out.append((kind, s, p_h, p_t, p_o, p_st, data[off:off + rec_sz]))
+    return data[:32], rec_sz, out
+
+
+def warm_list_keys(tree, cache, known_ps_hashes):
+    """Extra pixel-shader keys referenced by Vulkan warm lists (shipped vanilla, shipped HDR, dump/hdr, and this
+    PC's vulkan_*.warm) whose base program is in `known_ps_hashes`: recovers alpha-tested ('pa') variants and
+    cross-file vs_outputs pairings that scanning files one by one misses."""
+    if not known_ps_hashes:
+        return []
+    paths = [
+        os.path.join(tree, "media", "vulkan_pipelines.warm"),
+        os.path.join(tree, "media", "vulkan_pipelines_hdr.warm"),
+        os.path.join(tree, "dump", "hdr", "vulkan_pipelines.warm"),
+    ]
+    if os.path.isdir(cache):
+        paths.extend(sorted(glob.glob(os.path.join(cache, "vulkan_*.warm"))))
+    found = {}
+    for p in paths:
+        _hdr, _rsz, recs = _read_warm_records(p)
+        for kind, _s, p_h, p_t, p_o, p_st, _raw in recs:
+            if kind != 1 or p_st != 1 or p_t != 0:
+                continue
+            h_hex = f"{p_h:016x}"
+            mask_hex = f"{p_o:08x}"
+            if h_hex in known_ps_hashes:
+                k = Key("ps", h_hex, mask_hex, 0)
+                found[k.key] = k
+            else:
+                base = unalpha_file_hash(p_h)
+                if base in known_ps_hashes:
+                    k = Key("pa", base, mask_hex, 0)
+                    found[k.key] = k
+    return list(found.values())
+
+
+def _desc_hash32(data):
+    """FNV-1a 32-bit hash matching runtime/gpu_vk.c desc_hash()."""
+    h = 2166136261
+    for b in data:
+        h = ((h ^ b) * 16777619) & 0xFFFFFFFF
+    return h
+
+
+def _normalize_warm_record(raw):
+    """Normalize an AMD D32S8 (130) depth format back to D24S8 (129) so a warm list recorded on AMD
+    matches NVIDIA/Intel and deduplicates cleanly against media/vulkan_pipelines.warm (gpu_vk.c warm_one
+    maps D24S8 back to D32S8 on AMD). Returns (sum, normalized_raw)."""
+    kind, s = struct.unpack_from("<2I", raw, 0)
+    # PipeKey starts at offset 56; PipeKey.depth is at offset 56 + 30*4 = 176 (after vs, ps, 19 u32s, color[8])
+    depth_off = 56 + 30 * 4
+    if kind == 1 and len(raw) >= depth_off + 4 and struct.unpack_from("<I", raw, depth_off)[0] == 130:
+        buf = bytearray(raw)
+        struct.pack_into("<I", buf, depth_off, 129)
+        s = _desc_hash32(buf[8:])
+        struct.pack_into("<I", buf, 4, s)
+        return s, bytes(buf)
+    return s, raw
+
+
+def export_hdr_warm(tree, cache, out_path):
+    """Export valid Vulkan warm records from <cache>/vulkan_*.warm that are not in media/vulkan_pipelines.warm,
+    normalized to base SHADER_CACHE_SPV_VERSION and D24S8 depth so the list works across NVIDIA, AMD and Intel GPUs."""
+    vanilla = os.path.join(tree, "media", "vulkan_pipelines.warm")
+    _vh, _vsz, vrecs = _read_warm_records(vanilla)
+    vanilla_sums = {_normalize_warm_record(r[6])[0] for r in vrecs}
+    base_spv = cache_version() * 100
+    try:
+        text = open(os.path.join(ROOT, "runtime", "gpu_shader_cache.h"), encoding="utf-8").read()
+        m = SPV_VERSION.search(text)
+        if m:
+            base_spv += int(m.group(1))
+    except OSError:
+        pass
+    hdr_bytes = None
+    seen, kept = set(), []
+    for p in sorted(glob.glob(os.path.join(cache, "vulkan_*.warm"))):
+        h, _rsz, recs = _read_warm_records(p)
+        if not h or not recs:
+            continue
+        if hdr_bytes is None:
+            rec_sz, key_sz, _spv_ver, lib, list_ver, zero = struct.unpack_from("<6I", h, 8)
+            hdr_bytes = b"OSVKWRM\x00" + struct.pack("<6I", rec_sz, key_sz, base_spv, lib, list_ver, zero)
+        for rec in recs:
+            s, norm = _normalize_warm_record(rec[6])
+            if s in vanilla_sums or s in seen:
+                continue
+            seen.add(s)
+            kept.append(norm)
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    if hdr_bytes and kept:
+        tmp = out_path + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(hdr_bytes)
+            for raw in kept:
+                f.write(raw)
+        os.replace(tmp, out_path)
+    return len(kept)
 
 
 def cached(key, have):
@@ -1813,13 +2216,14 @@ def summary(totals):
     return text
 
 
-def marker_text(version, spirv, dxbc=None):
-    """complete.txt: the cache's version, "dxbc v<version>" for the D3D11 HLSL revision, and "spirv <names>"
-    when the Vulkan renderer's SPIR-V was made too (the launcher asks for Prepare Shaders again when a
-    required part is missing or older)."""
+def marker_text(version, spirv, dxbc=None, hdr=None):
+    """complete.txt: the cache's version, "dxbc v<version>" for the D3D11 HLSL revision, "spirv <names>"
+    when the Vulkan renderer's SPIR-V was made too, and "hdr <stamp>" when HDR shaders are included
+    (the launcher asks for Prepare Shaders again when a required part is missing or older)."""
     return (f"version {version}\n"
             + (f"dxbc v{dxbc}\n" if dxbc is not None else "")
-            + (f"spirv {spirv}\n" if spirv else ""))
+            + (f"spirv {spirv}\n" if spirv else "")
+            + (f"hdr {hdr}\n" if hdr else ""))
 
 
 def cache_version():

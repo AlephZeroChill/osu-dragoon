@@ -66,6 +66,7 @@ public sealed partial class MainWindow
         if (!HdrInstall.Read(p).Installed) return false;
         Surface.SetLaunchMode("hdr");
         await RefreshMods();
+        if (_backgroundActions) _ = AskShaders();   // (precompile HDR's shaders in the background if not prepared yet)
         return true;
     }
 
