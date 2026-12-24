@@ -201,11 +201,9 @@ public sealed partial class MainWindow
     async Task ApplyDragoonUpdate()
     {
         if (_closed || _updateBusy || Surface.OperationRunning || Surface.GameRunning || _project == null) return;
-        if (_dragoonRelease == null)
-        {
-            await CheckDragoonUpdate();
-            if (_dragoonRelease == null) return;
-        }
+        // Always refresh from GitHub so a launcher left open for hours installs the actual latest release.
+        await CheckDragoonUpdate();
+        if (_dragoonRelease == null) return;
         var p = _project;
         var rel = _dragoonRelease;
         _updateBusy = true;
@@ -266,6 +264,9 @@ public sealed partial class MainWindow
                     }
                 };
                 await RunUpdateStep(applyCmd, "binary_update.log");
+                // If the launcher was started from an AppImage file on disk, update that AppImage in place too
+                // so re-launching it later won't downgrade ~/.local/share/OpenSmash back to the old bundle.
+                TryReplaceHostAppImage(finalAsset);
             }
             else if (finalAsset.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
             {
@@ -276,6 +277,14 @@ public sealed partial class MainWindow
                 throw new InvalidOperationException($"Unsupported binary release format: {rel.AssetName}");
             }
             try { File.Delete(finalAsset); } catch (IOException) { }
+
+            var afterMeta = ReadShippedMeta(p);
+            if (rel.Tag.Length > 0 && afterMeta.Tag.Length > 0
+                && !afterMeta.Tag.Equals(rel.Tag, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    $"Update package ran, but the installed version is still {afterMeta.Tag} instead of {rel.Tag}.");
+            }
 
             // Re-prepare the 3 boot modules only if the new runtime changed its HLE/wrap table (runtime_id).
             string exefs = p.PathIn("dump", "exefs");
@@ -341,6 +350,27 @@ public sealed partial class MainWindow
         catch (Exception)
         {
             return false;
+        }
+    }
+
+    static void TryReplaceHostAppImage(string newAppImage)
+    {
+        string? host = Environment.GetEnvironmentVariable("APPIMAGE");
+        if (string.IsNullOrWhiteSpace(host) || !File.Exists(host)) return;
+        try
+        {
+            string fullHost = Path.GetFullPath(host);
+            if (fullHost.Equals(Path.GetFullPath(newAppImage), StringComparison.Ordinal)) return;
+            string tmp = fullHost + ".upd";
+            File.Copy(newAppImage, tmp, overwrite: true);
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(tmp, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                    | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+            File.Move(tmp, fullHost, overwrite: true);
+        }
+        catch (Exception)
+        {
+            // Read-only location or external mount: ~/.local/share/OpenSmash is still updated.
         }
     }
 

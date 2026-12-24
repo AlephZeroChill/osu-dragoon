@@ -7,6 +7,7 @@ from there. Another version of the AppImage replaces that folder's OpenSmash fil
 removes those it no longer has; your save, mods, settings and the game's data are not among them."""
 import fcntl
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -50,6 +51,40 @@ def put(package, folder, path):
     shutil.copymode(source, to)
 
 
+def _shipped_tag(folder):
+    path = os.path.join(folder, "build-linux", "shipped.txt")
+    try:
+        for line in read_text(path).splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) == 2 and parts[0].lower() == "tag":
+                return parts[1].strip()
+    except OSError:
+        pass
+    return ""
+
+
+def _tag_key(tag):
+    """Comparable tuple for tags like v0.6.4-dragoon.3 or v0.6.4 (None if unparseable)."""
+    m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)(?:-(.+))?$", tag.strip(), re.I)
+    if not m:
+        return None
+    base = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    pre = m.group(4)
+    if not pre:
+        return (base, 1, ())
+    parts = tuple((0, int(tok)) if tok.isdigit() else (1, tok.lower()) for tok in pre.split("."))
+    return (base, 0, parts)
+
+
+def is_older_than_installed(package, folder, env=os.environ):
+    """True when `folder` already holds a newer Dragoon release tag than `package` (e.g. after an in-app update)."""
+    if env.get("OPENSMASH_ALLOW_DOWNGRADE", "").strip() == "1":
+        return False
+    pkg_key = _tag_key(_shipped_tag(package))
+    cur_key = _tag_key(_shipped_tag(folder))
+    return pkg_key is not None and cur_key is not None and pkg_key < cur_key
+
+
 def install(package, folder):
     """The package's files in the folder; how many were written or removed."""
     note = os.path.join(folder, FILES)
@@ -60,6 +95,8 @@ def install(package, folder):
         write_atomic(note, b"")
     with open(note + ".lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)   # (a second start waits for the first one)
+        if is_older_than_installed(package, folder):
+            return 0
         new, old = listed(package), listed(folder)
         changed = [p for p in new if new[p] != old.get(p)]
         for path in sorted(changed, key=lambda p: p == LOBBY_AS_IT_CAME):   # (after LOBBY, which compares with the old one)
@@ -107,13 +144,14 @@ def main(argv=None):
     update_only = "--update-only" in args
     folder = home()
     try:
-        install(PACKAGE, folder)
+        changed = install(PACKAGE, folder)
         refresh_modules_if_stale(folder)
     except (OSError, SystemExit, subprocess.CalledProcessError) as e:
         msg = e.strerror if isinstance(e, OSError) and e.strerror else str(e)
         show(f"OpenSmash could not be put into {folder}: {msg}")
         return 1
     if update_only:
+        print(f"updated {changed} file(s) in {folder}", flush=True)
         return 0
     os.chdir(folder)
     os.execvp("bash", ["bash", os.path.join(folder, "opensmash-launcher.sh"), *args])

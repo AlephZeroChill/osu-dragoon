@@ -108,6 +108,20 @@ class Start(unittest.TestCase):
             self.assertEqual(self.start.main(['--update-only']), 0)
         self.assertEqual(self.read('tools/a.py'), 'v2')
 
+    def test_older_appimage_does_not_downgrade_newer_install(self):
+        newer = self.package('newer', {
+            'build-linux/shipped.txt': 'runtime 0x1\ntag v0.6.4-dragoon.3\n',
+            'tools/a.py': 'v3',
+        })
+        older = self.package('older', {
+            'build-linux/shipped.txt': 'runtime 0x1\ntag v0.6.4-dragoon.1\n',
+            'tools/a.py': 'v1',
+        })
+        self.assertGreater(self.start.install(newer, self.home), 0)
+        self.assertEqual(self.start.install(older, self.home), 0)
+        self.assertEqual(self.read('tools/a.py'), 'v3')
+        self.assertIn('v0.6.4-dragoon.3', self.read('build-linux/shipped.txt'))
+
 
 if __name__ == '__main__':
     unittest.main()
