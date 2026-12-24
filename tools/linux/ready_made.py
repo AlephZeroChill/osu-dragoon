@@ -9,8 +9,8 @@ third_party/dragoon) are taken out of git into <out>/ready-made/OpenSmash and bu
 22.04's libraries, so that it runs on that and anything newer. That folder, source included, is what the
 AppImage holds; tools/linux/appimage_start.py puts it on the player's disk.
 
-Needs what docs/LINUX.md and docs/DRAGOON.md name for a build, the .NET 8 SDK, and mksquashfs
-(squashfs-tools; MKSQUASHFS names another one). The other parts are downloaded once into deps/linux-toolchain
+Needs what docs/LINUX.md and docs/DRAGOON.md name for a build, the .NET 8 SDK, podman (or Docker) for SDL, and
+mksquashfs (squashfs-tools; MKSQUASHFS names another one). The other parts are downloaded once into deps/linux-toolchain
 and checked. A package with this PC's folders or user name anywhere in it is not finished."""
 import argparse
 import getpass
@@ -23,7 +23,6 @@ import struct
 import subprocess
 import sys
 import tarfile
-import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -52,8 +51,33 @@ SYSROOT = [   # (22.04 as released: these files stay where they are)
 PYTHON = ("https://github.com/astral-sh/python-build-standalone/releases/download/20261215/"
           "cpython-3.14.11%2B20261215-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
           "af8720bd1e0d71d84f3da6cbf0d8ac93fc1bc381e868f173c880a3f134bd0b19")   # (its packages: ready_made.txt)
-SDL = ("https://files.pythonhosted.org/packages/2b/1c/91fb667c3968b420de5dd76e840259b44b876b6fc84c5889151633fcc06e/pysdl2_dll-2.32.10-py2.py3-none-manylinux_2_28_x86_64.whl",
-       "1e6139e3ce832d95d8376b77f4c9288bef34d6b131f844f2a5fcc8873ce8e6da")   # (SDL 2.32.10: Ubuntu's is too old for some controllers)
+# SDL from its own source. The builds others give away leave out libusb, and without that SDL does not see Nintendo's
+# GameCube adapter. sdl2-compat is SDL 2's interface to SDL 3, as newer distributions have it.
+SDL = [("https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22.tar.gz",
+        "60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427"),
+       ("https://github.com/libsdl-org/sdl2-compat/releases/download/release-2.32.76/sdl2-compat-2.32.76.tar.gz",
+        "36494b2094f0db24abdc8881c00ac584dc2e2b610d32cb2ffcd6aeac61eea936")]
+SDL_FILES = ("libSDL2-2.0.so.0", "libSDL3.so.0")
+SDL_SYSTEM = "docker.io/library/ubuntu:22.04"   # (built in a container of it, with its headers: runs on it and on anything newer)
+SDL_BUILD = r"""set -eu
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq --no-install-recommends gcc g++ cmake ninja-build pkg-config \
+  libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev libxtst-dev libxfixes-dev libwayland-dev \
+  libdecor-0-dev libxkbcommon-dev libgl-dev libegl-dev libgles-dev libgbm-dev libdrm-dev libasound2-dev libpulse-dev \
+  libpipewire-0.3-dev libdbus-1-dev libudev-dev libusb-1.0-0-dev libibus-1.0-dev >/dev/null
+mkdir /src && cd /src
+for archive in /in/SDL3-*.tar.gz /in/sdl2-compat-*.tar.gz; do tar -xf "$archive"; done
+cmake -S SDL3-* -B sdl3 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/sdl3 -DCMAKE_INSTALL_LIBDIR=lib \
+  -DSDL_STATIC=OFF -DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_EXAMPLES=OFF -DSDL_HIDAPI_LIBUSB=ON -DSDL_HIDAPI_LIBUSB_SHARED=ON
+cmake --build sdl3 && cmake --install sdl3 >/dev/null
+cmake -S sdl2-compat-* -B sdl2 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/opt/sdl3 -DSDL2COMPAT_TESTS=OFF \
+  -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON '-DCMAKE_INSTALL_RPATH=$ORIGIN'
+cmake --build sdl2
+for name in libSDL2-2.0.so.0 libSDL3.so.0; do
+  cp -L "$(find sdl2 /opt/sdl3/lib -name "$name" | head -n 1)" /out/ && strip --strip-unneeded "/out/$name"
+done
+"""
 APPIMAGE = ("https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64",
             "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d")
 # Of Python, what no tool here uses
@@ -116,6 +140,27 @@ def make_sysroot():
         f.write(wanted)
 
 
+def make_sdl():
+    """SDL's two libraries for the package (SDL_BUILD), in a folder of the toolchain."""
+    out, wanted = os.path.join(T.TOOLCHAIN, "sdl"), hashlib.sha256(repr((SDL, SDL_SYSTEM, SDL_BUILD)).encode()).hexdigest()
+    if parts.read_text(os.path.join(out, "made.txt")) == wanted:
+        return out
+    downloads = os.path.dirname([fetch(*one) for one in SDL][0])
+    container = shutil.which("podman") or shutil.which("docker")
+    if not container:
+        raise SystemExit("SDL is built in a container: install podman.")
+    shutil.rmtree(out, ignore_errors=True)
+    os.makedirs(out)
+    mounts = [f"--volume={folder}:{there}" for folder, there in ((downloads, "/in:ro"), (out, "/out"))]
+    run([container, "run", "--rm", "--security-opt", "label=disable", *mounts, SDL_SYSTEM, "bash", "-c", SDL_BUILD])
+    with open(os.path.join(out, SDL_FILES[1]), "rb") as f:
+        if b"libusb-1.0.so" not in f.read():
+            raise SystemExit("This SDL was built without libusb: no GameCube adapter would work with it.")
+    with open(os.path.join(out, "made.txt"), "w") as f:
+        f.write(wanted)
+    return out
+
+
 def git(folder, *arguments):
     return subprocess.run(["git", "-C", folder, *arguments], check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
 
@@ -163,13 +208,12 @@ def build(tree, work):
 
 def add_parts(tree):
     """SDL beside the program, and Python with its packages where every script here looks for it."""
-    with zipfile.ZipFile(fetch(*SDL)) as z:
-        name = next(n for n in z.namelist() if "/libSDL2-2.0.so" in n)
-        path = os.path.join(tree, "build-linux", "lib", "libSDL2-2.0.so.0")
-        with open(path, "wb") as f:
-            f.write(z.read(name))
-        os.chmod(path, 0o755)
-        licences(tree, "SDL2", {os.path.basename(n): z.read(n) for n in z.namelist() if "/licenses/" in n and not n.endswith("/")})
+    built = make_sdl()
+    for name in SDL_FILES:
+        shutil.copy2(os.path.join(built, name), os.path.join(tree, "build-linux", "lib", name))
+    for url, sha in SDL:
+        with tarfile.open(fetch(url, sha)) as t:
+            licences(tree, os.path.basename(url).rsplit("-", 1)[0], {"LICENSE.txt": t.extractfile(next(m for m in t if m.name.count("/") == 1 and m.name.endswith("/LICENSE.txt"))).read()})
     python = os.path.join(tree, "deps", "venv")
     parts.extract_part(fetch(*PYTHON), python, "python/")   # (its licence is lib/python3.14/LICENSE.txt, its packages' in their .dist-info)
     run([os.path.join(python, "bin", "python"), "-IB", "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--no-compile",

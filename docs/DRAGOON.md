@@ -42,8 +42,9 @@ remove OpenSmash, delete the folder. Your save is in it, under `save/`.
 If your system has no FUSE, start it with `APPIMAGE_EXTRACT_AND_RUN=1`.
 
 [`tools/linux/ready_made.py`](../tools/linux/ready_made.py) makes the file from a commit, with Dragoon's committed source. It
-needs what [Building it](#building-it) names, the .NET 8 SDK, and `mksquashfs` (squashfs-tools). It links against Ubuntu 22.04's
-libraries and stops if a folder of your PC is anywhere in the package. There is no game code or data in it; the source of
+needs what [Building it](#building-it) names, the .NET 8 SDK, `mksquashfs` (squashfs-tools), and podman or Docker. It links
+against Ubuntu 22.04's libraries, builds SDL there with libusb, which Nintendo's GameCube adapter needs, and stops if a folder of
+your PC is anywhere in the package. There is no game code or data in it; the source of
 OpenSmash and Dragoon is.
 
 ## Building it
