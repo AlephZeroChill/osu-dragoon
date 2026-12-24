@@ -469,7 +469,11 @@ static pthread_mutex_t descs_lock = PTHREAD_MUTEX_INITIALIZER;
 #ifdef __APPLE__
 static RtTid self_tid(void) { return pthread_mach_thread_np(pthread_self()); }   /* (no system call, no thread-local) */
 #else
-static RtTid self_tid(void) { return gettid(); }
+static RtTid self_tid(void) {   /* (kept: a system call each time, and the renderer asks at every draw) */
+    static _Thread_local RtTid tid;
+    if (!tid) tid = gettid();
+    return tid;
+}
 #endif
 
 const char *rt_thread_description(RtTid tid) {

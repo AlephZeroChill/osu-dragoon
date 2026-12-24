@@ -38,7 +38,6 @@
 #include <sys/file.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
-#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -1701,19 +1700,14 @@ static int guest_same(const void *a, const void *src, size_t n) {
     if (!ok) { gone_note(); return 0; }
     return same;
 }
-#else   /* (Linux: process_vm_readv fails with EFAULT where a read would fault, as gpu_d3d11.c's read_guarded) */
+#else
+size_t rt_copy_guarded(void *dst, const void *src, size_t n);   /* (host.c: how many bytes could not be read) */
 static int guest_read(void *dst, const void *src, size_t n) {
-    if (!n) return 1;
-    struct iovec to = {dst, n}, from = {(void *)src, n};
-    ssize_t got = process_vm_readv(getpid(), &to, 1, &from, 1, 0);
-    if (got == (ssize_t)n) return 1;
-    if (got >= 0 || errno == EFAULT) {
-        gone.fault = (u64)(uintptr_t)src + (got > 0 ? (u64)got : 0);
-        gone_note();
-        return 0;
-    }
-    memcpy(dst, src, n);   /* (sandbox where process_vm_readv is not allowed: plain read) */
-    return 1;
+    size_t left = rt_copy_guarded(dst, src, n);
+    if (!left) return 1;
+    gone.fault = (u64)(uintptr_t)src + (n - left);
+    gone_note();
+    return 0;
 }
 static int guest_same(const void *a, const void *src, size_t n) {
     if (gone_in(src, n)) return 0;
