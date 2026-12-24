@@ -158,10 +158,10 @@ public sealed partial class MainWindow
         {
             using var doc = JsonDocument.Parse(result[7..]);
             if (doc.RootElement.GetProperty("ok").GetBoolean()) return doc.RootElement.Clone();
-            throw new InvalidOperationException(doc.RootElement.TryGetProperty("error", out var why) ? why.GetString() : text);
+            throw new InvalidOperationException(ToolFailure(p, text));
         }
         if (exit != 0 || command[0] == "os_mods.py")
-            throw new InvalidOperationException(lines.LastOrDefault(l => l.StartsWith("error: "))?[7..] ?? string.Join("\n", lines.TakeLast(6)));
+            throw new InvalidOperationException(ToolFailure(p, text));
         return default;
     }
 }

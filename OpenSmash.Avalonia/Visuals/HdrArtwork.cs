@@ -62,7 +62,7 @@ public sealed partial class ClassicSurface
             HdrPhase.UpdateAvailable => ("UPDATE & PLAY HDR", $"HDR {hdr.Pinned} available ({size})."),
             HdrPhase.Installing => ("INSTALLING HDR", $"{_hdrPercent}%"),
             HdrPhase.Incomplete => ("REPAIR HDR", "Incomplete install — click to repair."),
-            HdrPhase.Error => ("RETRY HDR", "Install failed: " + HdrError),
+            HdrPhase.Error => ("RETRY HDR", "Install failed: " + HdrError?.Replace("\n\n", " ").Replace('\n', ' ')),
             _ => ("INSTALL HDR", $"Total conversion mod ({size} download)."),
         };
         string id = live ? "play:hdr" : "";
