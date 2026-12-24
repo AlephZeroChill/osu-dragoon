@@ -28,6 +28,14 @@ static class FinishedSetupChecks
         Check(p.IsBuilt && !p.IsFinished, "a program built here is ready once it is there");
         File.WriteAllText(Path.Combine(beside, "shipped.txt"), "runtime 0x1\n");
         Check(p.IsFinished && !p.IsBuilt, "a finished program is not ready before the game files are read");
+        Check(!SetupReport.Enabled(home), "shipped Dragoon builds do not auto-send setup error reports to upstream");
+        var winProj = new Project(home, DesktopPlatform.Windows);
+        Directory.CreateDirectory(Path.Combine(home, "build"));
+        foreach (string name in new[] { "ssbu.exe", "dragoon.txt", "shipped.txt" }) File.WriteAllText(Path.Combine(home, "build", name), "fixture");
+        Check(winProj.IsFinished, "Windows shipped project detected via build/shipped.txt");
+        var winInst = Commands.Install(winProj, new Commands.InstallOptions(files, files, "", "Player", 4, Shortcuts: true, Firewall: true, Shaders: true, Updates: true));
+        Check(winInst.Arguments.Contains("-NoUpdate") && !winInst.Arguments.Contains("-Shaders"),
+            "shipped Windows install passes -NoUpdate and omits -Shaders");
 
         var window = new MainWindow([], home, enableBackgroundActions: false); window.Show();
         var surface = window.Surface; surface.FrozenTime = 10;

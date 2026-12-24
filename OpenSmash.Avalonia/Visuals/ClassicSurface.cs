@@ -235,10 +235,74 @@ public sealed partial class ClassicSurface : Control
         try { return Directory.Exists(path) && Directory.EnumerateFiles(path).Any(f => f.EndsWith(".nca", StringComparison.OrdinalIgnoreCase)); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
     }
-    static bool HasEntries(string path)
+    static bool HasGameImages(string path)
     {
-        try { return Directory.Exists(path) && Directory.EnumerateFileSystemEntries(path).Any(); }
+        try
+        {
+            if (!Directory.Exists(path)) return false;
+            foreach (string f in Directory.EnumerateFiles(path))
+            {
+                string ext = Path.GetExtension(f);
+                if (ext.Equals(".nsp", StringComparison.OrdinalIgnoreCase) || ext.Equals(".xci", StringComparison.OrdinalIgnoreCase)
+                    || ext.Equals(".nsz", StringComparison.OrdinalIgnoreCase) || ext.Equals(".xcz", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            int checkedDirs = 0;
+            foreach (string sub in Directory.EnumerateDirectories(path))
+            {
+                if (++checkedDirs > 32) break;
+                foreach (string f in Directory.EnumerateFiles(sub))
+                {
+                    string ext = Path.GetExtension(f);
+                    if (ext.Equals(".nsp", StringComparison.OrdinalIgnoreCase) || ext.Equals(".xci", StringComparison.OrdinalIgnoreCase)
+                        || ext.Equals(".nsz", StringComparison.OrdinalIgnoreCase) || ext.Equals(".xcz", StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+            return false;
+        }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+    }
+    static IEnumerable<string> EmulatorGameDirs(string dir)
+    {
+        var found = new List<string>();
+        // Ryujinx: Config.json -> "game_dirs": [ ... ]
+        try
+        {
+            string cfg = Path.Combine(dir, "Config.json");
+            if (File.Exists(cfg))
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(cfg));
+                if (doc.RootElement.TryGetProperty("game_dirs", out var arr) && arr.ValueKind == System.Text.Json.JsonValueKind.Array)
+                    foreach (var el in arr.EnumerateArray())
+                        if (el.ValueKind == System.Text.Json.JsonValueKind.String && !string.IsNullOrWhiteSpace(el.GetString()))
+                            found.Add(el.GetString()!);
+            }
+        }
+        catch { }
+        // yuzu / eden / sudachi / citron / suyu: config/qt-config.ini -> Paths\gamedirs\N\path=...
+        try
+        {
+            string ini = Path.Combine(dir, "config", "qt-config.ini");
+            if (File.Exists(ini))
+            {
+                foreach (string raw in File.ReadLines(ini))
+                {
+                    string line = raw.Trim();
+                    int eq = line.IndexOf('=');
+                    if (eq <= 0) continue;
+                    string key = line[..eq].Trim();
+                    if (!key.StartsWith("Paths\\gamedirs\\", StringComparison.OrdinalIgnoreCase)
+                        || !key.EndsWith("\\path", StringComparison.OrdinalIgnoreCase)) continue;
+                    string val = line[(eq + 1)..].Trim().Trim('"');
+                    if (val.Length > 0 && !val.Equals("SDMC", StringComparison.OrdinalIgnoreCase)
+                        && !val.Equals("NAND", StringComparison.OrdinalIgnoreCase))
+                        found.Add(val);
+                }
+            }
+        }
+        catch { }
+        return found;
     }
     void LoadFolders()
     {
@@ -256,7 +320,7 @@ public sealed partial class ClassicSurface : Control
         {
             string dir=Path.Combine(basePath,name);
             foreach(string key in new[]{Path.Combine(dir,"keys"),Path.Combine(dir,"system")}) if(_keysPath==""&&File.Exists(Path.Combine(key,"prod.keys")))_keysPath=key;
-            foreach(string game in new[]{Path.Combine(dir,"nand","user","Contents","registered"),Path.Combine(dir,"sdmc","Nintendo","Contents","registered"),Path.Combine(dir,"bis","user","Contents","registered"),Path.Combine(dir,"sdcard","Nintendo","Contents","registered")}) if(_gamePath==""&&HasEntries(game))_gamePath=game;
+            if(_gamePath=="") foreach(string game in EmulatorGameDirs(dir)) if(HasGameImages(game)){_gamePath=game;break;}
             foreach(string fw in new[]{Path.Combine(dir,"nand","system","Contents","registered"),Path.Combine(dir,"bis","system","Contents","registered")}) if(_fwPath==""&&HasNca(fw))_fwPath=fw;
         }
         if(_keysPath==""&&File.Exists(Path.Combine(home,".switch","prod.keys")))_keysPath=Path.Combine(home,".switch");

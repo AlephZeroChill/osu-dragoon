@@ -109,9 +109,29 @@ namespace OpenSmash.Core
             File.WriteAllText(Path.Combine(root, "config", SettingFile), on ? "on\n" : "off\n");
         }
 
-        /// <summary>reports go out: the switch, this setting, and the crash reports' setting (config/crash_reports.txt) all on</summary>
+        static bool IsShippedDragoon(string root)
+        {
+            if (string.IsNullOrEmpty(root)) return false;
+            try
+            {
+                return File.Exists(Path.Combine(root, "build", "shipped.txt"))
+                    || File.Exists(Path.Combine(root, "build-linux", "shipped.txt"));
+            }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+
+        static bool ExplicitOn()
+        {
+            string v = (Environment.GetEnvironmentVariable(Variable) ?? "").Trim();
+            return v == "1" || v.Equals("on", StringComparison.OrdinalIgnoreCase) || v.Equals("true", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>reports go out: the switch, this setting, and the crash reports' setting (config/crash_reports.txt) all on.
+        /// Shipped Dragoon builds keep reports off by default so fork errors do not post to upstream's endpoint.</summary>
         public static bool Enabled(string root) =>
-            SwitchOn() && SettingOn(root) && (string.IsNullOrEmpty(root) || !FileSaysOff(Path.Combine(root, "config", CrashSettingFile)));
+            (!IsShippedDragoon(root) || ExplicitOn()) && SwitchOn() && SettingOn(root)
+            && (string.IsNullOrEmpty(root) || !FileSaysOff(Path.Combine(root, "config", CrashSettingFile)));
 
         // ------------------------------------------------------------------ kind and code
         static readonly Regex BuildStep = new Regex(@"\bbuild(ing)?\s+the\s+game\b|\bbuild_game\b|\bthe\s+(game\s+)?(re)?build\s+stopped\b|\bcompil(e|ing|er\s+error)|\blink(ing|er)?\s+(error|failed)|\bLNK\d{4}\b|\bskyline\b|\barcropolis\b|\bplugin(s)?\b.*\b(build|compile|failed)|\brecomp(\.py)?\b.*\b(fail|error)", RegexOptions.IgnoreCase);

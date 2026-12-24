@@ -2011,13 +2011,20 @@ function Test-FirewallRule {
     return $false
 }
 
+function Test-ShippedDragoon {
+    return (Test-Path -LiteralPath (Join-Path $Root 'build\ssbu.exe') -PathType Leaf) -and
+           (Test-Path -LiteralPath (Join-Path $Root 'build\dragoon.txt') -PathType Leaf) -and
+           (Test-Path -LiteralPath (Join-Path $Root 'build\shipped.txt') -PathType Leaf)
+}
+
 function Step-Extras {
     param([hashtable]$Answers)
     Write-Step '[8/10] Shortcut and firewall'
     # OpenSmash-Launcher (the launcher) and OpenSmash-Ultimate (--play: the game without the launcher), both with
     # OpenSmash's icon; an older OpenSmash / Play SSBU shortcut on the desktop to this folder's exe is replaced.
     $desk = Get-DesktopFolder
-    $launcher = Join-Path $Root 'OpenSmash.exe'
+    $avalonia = Join-Path $Root 'OpenSmash.Avalonia.exe'
+    $launcher = if (Test-Path -LiteralPath $avalonia -PathType Leaf) { $avalonia } else { Join-Path $Root 'OpenSmash.exe' }
     $shortcuts = @(
         @{ Name = 'OpenSmash-Launcher.lnk'; Args = ''; What = 'OpenSmash launcher: play, settings and mods' },
         @{ Name = 'OpenSmash-Ultimate.lnk'; Args = '--play'; What = 'Super Smash Bros. Ultimate (OpenSmash), without the launcher' }
@@ -2069,6 +2076,22 @@ function Step-Extras {
 # ---- step 9: the build ---------------------------------------------------------------------------------------
 function Step-Build {
     param([hashtable]$Answers)
+    if (Test-ShippedDragoon) {
+        Write-Step 'Prepare the game files'
+        $build = @((Join-Path $Root 'tools\build_game.py'), '--dragoon')
+        if ($Answers.Game) { $build += @('--game', (ConvertTo-FolderArgument $Answers.Game)) }
+        if ($Answers.Keys) { $build += @('--keys', (ConvertTo-FolderArgument $Answers.Keys)) }
+        if ($Answers.Firmware) { $build += @('--firmware', (ConvertTo-FolderArgument $Answers.Firmware)) } else { $build += '--no-firmware' }
+        if ($Jobs) { $build += @('--jobs', "$Jobs") }
+        if ($BuildAfterUpdate) { $build += '--no-input' }
+        if ($DryRun) { Write-Would ('run: ' + ($Script:Python -join ' ') + ' ' + ($build -join ' ')); return $false }
+        Write-Info 'reading the game files in place (no compilation needed)'
+        if ((Invoke-Python $build) -ne 0) { throw 'Setup stopped while reading the game files (the message above says why).' }
+        if ((Invoke-Python @((Join-Path $Root 'tools\online_files.py'), (Join-Path $Root 'build'))) -ne 0) {
+            Write-Warn 'the Discord files could not be fetched (see above): Play in the launcher tries again'
+        }
+        return $true
+    }
     Write-Step '[9/10] Build the game'
     $build = @((Join-Path $Root 'tools\build_game.py'))
     if ($Answers.Game) { $build += @('--game', (ConvertTo-FolderArgument $Answers.Game)) }   # (none: the update's build, whose saved folder is gone)
@@ -2367,7 +2390,8 @@ function Main {
             if ($Script:LauncherIsRelease) { return 0 }
             return 1
         }
-        $updated = Step-Update
+        $shipped = Test-ShippedDragoon
+        $updated = if ($shipped) { $false } else { Step-Update }
         if ($UpdateOnly) {
             # the launcher only asked for the files: do not run the rest of setup.
             $swapped = Update-LauncherExe
@@ -2388,12 +2412,19 @@ function Main {
         Step-CheckPc
         Step-Python
         if (-not $Script:Python) { Write-Host ''; Write-Host '(dry run) the later steps need Python; stopping here' -ForegroundColor DarkGray; return 0 }
-        Step-Compiler
-        Step-Sdl3
-        Step-Codecs
+        if (-not $shipped) {
+            Step-Compiler
+            Step-Sdl3
+            Step-Codecs
+        }
         $answers = Step-GameFiles
         Step-Extras $answers
         $built = Step-Build $answers
+        if ($shipped) {
+            Write-Host ''
+            Write-Host 'Done. Start the game from the launcher, or the shortcut on the desktop.' -ForegroundColor Green
+            return 0
+        }
         if ($built) { Step-StaleShaders }
         # the launcher before the shaders (an hour or more on some PCs): the game can be played while they compile,
         # and the launcher can go on with them later (Prepare Shaders). OPENSMASH_SHADERS_FIRST=1: the old order.
