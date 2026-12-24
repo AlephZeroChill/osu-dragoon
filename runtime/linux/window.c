@@ -152,6 +152,8 @@ static void video_hints(void) {
     setenv("DXVK_WSI_DRIVER", "SDL2", 0);   /* (DXVK's native build asks which window system) */
     SDL_SetHint(SDL_HINT_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR, "0");
     SDL_SetHint(SDL_HINT_APP_NAME, "Super Smash Bros. Ultimate");
+    if (getenv("SSBU_SKYLINE_PROBE") && getenv("DISPLAY"))   /* (unseen, below: X11 first, also on a Wayland desktop) */
+        SDL_SetHint("SDL_VIDEODRIVER", "x11,wayland");   /* (SDL_HINT_VIDEODRIVER: not in the headers of 2.0.20) */
 }
 
 /* --warm-shaders (gpu_d3d11.c): DXVK's native build presents through SDL, so SDL's video system
@@ -166,8 +168,8 @@ int rt_video_init(void) {
     return 1;
 }
 
-/* A mod's test start (tools/skyline.py, SSBU_SKYLINE_PROBE) shows no window, as on Windows. (Not with Wayland:
- * nothing takes a hidden window's pictures there, and the game would wait for that.) */
+/* A mod's test start (tools/skyline.py, SSBU_SKYLINE_PROBE) shows no window, as on Windows. Only with X11, which video_hints
+ * asks for: with Wayland nothing takes a hidden window's pictures, and the game would wait for that. */
 static int unseen(void) {
     const char *driver = SDL_GetCurrentVideoDriver();
     return getenv("SSBU_SKYLINE_PROBE") && driver && !strcmp(driver, "x11");
