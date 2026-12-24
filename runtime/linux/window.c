@@ -198,7 +198,7 @@ int rt_window_init(void) {
     width = (int)((float)height * display_aspect() + 0.5f);   /* (the picture's shape: no bars when windowed) */
     int hidden = unseen();
     mode = hidden ? DISPLAY_WINDOWED : display_window_mode();
-    window = SDL_CreateWindow("Super Smash Bros. Ultimate (native)", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, width, height,
+    window = SDL_CreateWindow("Super Smash Bros. Ultimate", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, width, height,
                               SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (hidden ? SDL_WINDOW_HIDDEN : 0) |
                               (mode == DISPLAY_WINDOWED ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP));
     if (!window) {
@@ -284,7 +284,7 @@ void rt_window_loop(int every, void (*status)(void)) {
             EnterCriticalSection(&title_lock);
             snprintf(buf, sizeof buf, "%s", title_pending);
             LeaveCriticalSection(&title_lock);
-            SDL_SetWindowTitle(window, buf[0] ? buf : "Super Smash Bros. Ultimate (native)");
+            SDL_SetWindowTitle(window, buf[0] ? buf : "Super Smash Bros. Ultimate");
         }
         if (window) idle_pointer(now);
         if (every > 0 && status && now - last >= (Uint64)every * 1000) {

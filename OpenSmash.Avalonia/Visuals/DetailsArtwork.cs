@@ -11,28 +11,28 @@ public sealed partial class ClassicSurface
             ["theme_background"] = "Open the color wheel or enter a hex code.",
             ["theme_text"] = "Pick a color readable against your background.",
             ["theme_reset"] = "Restore the original launcher colors.",
-            ["window"] = "A window you can resize, borderless over the monitor, or full screen. F11 switches while playing.",
-            ["window_size"] = "The inside of the window. The picture stays 16:9.",
-            ["pacing"] = "Steady 60 on any monitor. G-Sync / FreeSync shows each frame as soon as it is ready.",
-            ["preload_shaders"] = "Runs the installer's shader compilation. Progress appears along the bottom; completed work is kept.",
-            ["game_files"] = "DLC bought after the first build, or another game, keys or firmware folder. Only what changed is rebuilt.",
-            ["render_scale"] = "How big the game draws. 2 is four times the pixels of 1.",
-            ["gpu"] = "Auto picks the fastest card.",
-            ["renderer"] = "Auto uses Vulkan on AMD, NVIDIA and Intel graphics. Direct3D 11 is available as a fallback.",
-            ["hide_cursor"] = "Hides the pointer over the game after 2 seconds without moving it.",
-            ["overlay"] = "The frame rate in the corner. F1 shows or hides it while playing.",
-            ["volume"] = "The game's whole sound (display.ini volume, the same setting as the in-game menu's Volume row). 100 is full. It applies the next time you press Play.",
-            ["name"] = "What other players see. Leave it empty and the game picks one.",
-            ["lobby"] = "Official lobby: your region's server, every match relayed. Private: only players with the same code. LAN: players on this network. Offline: no network.",
-            ["code"] = "A word your friends type too. Capital letters count.",
-            ["server"] = "host:port of a lobby you run, for example 192.168.1.20:39420.",
-            ["direct"] = "On is faster. Off sends everything through the lobby, so your address stays private.",
-            ["region"] = "Players on another region are not listed.",
-            ["keyboard_player"] = "The keyboard adds to that player's controller.",
-            ["background"] = "Off: controllers work only while the game's window is in front.",
-            ["ui_language"] = "The launcher's and the game's menus. System language follows your computer's.",
-            ["remap"] = "Press a button for each of the game's buttons, one controller at a time.",
-            ["pads"] = "Pins and button layouts. Each controller is also set up in the game, under Controllers.",
+            ["window"] = "Display mode. Press F11 in-game to toggle fullscreen.",
+            ["window_size"] = "Windowed resolution (16:9).",
+            ["pacing"] = "Clock targets steady 60 FPS; VRR presents immediately on G-Sync / FreeSync monitors.",
+            ["preload_shaders"] = "Pre-compile game shaders in the background.",
+            ["game_files"] = "Change your game files, keys, firmware, or add new DLC.",
+            ["render_scale"] = "Internal rendering resolution multiplier.",
+            ["gpu"] = "Auto selects the fastest available GPU.",
+            ["renderer"] = "Auto uses Vulkan on AMD, NVIDIA, and Intel GPUs, with Direct3D 11 fallback.",
+            ["hide_cursor"] = "Auto-hide cursor after 2 seconds of inactivity.",
+            ["overlay"] = "Show FPS counter in the corner (toggle in-game with F1).",
+            ["volume"] = "Master volume (0–100). Applied on next launch.",
+            ["name"] = "Display name shown online.",
+            ["lobby"] = "Matchmaking and room connection mode.",
+            ["code"] = "Shared case-sensitive code for private lobbies.",
+            ["server"] = "Custom lobby server address (host:port, e.g. 192.168.1.20:39420).",
+            ["direct"] = "Direct peer connections are faster; Off relays traffic through the lobby.",
+            ["region"] = "Official matchmaking server region.",
+            ["keyboard_player"] = "Player slot controlled by the keyboard.",
+            ["background"] = "Allow controller input while the game window is unfocused.",
+            ["ui_language"] = "Language for launcher and in-game menus.",
+            ["remap"] = "Configure controller button mappings.",
+            ["pads"] = "Edit raw controller configuration file.",
         };
 
         void PaintSettings(Graphics g, int W, int H)
@@ -369,7 +369,7 @@ public sealed partial class ClassicSurface
             ArtworkTheme.Label(g, "STORAGE", hf, A(ArtworkTheme.Accent), x + pad, listTop, 52 * s, hsp);
             float rule = x + pad + ArtworkTheme.TextWidth(g, "STORAGE", hf, hsp) + 14 * s;
             if (rule < x + cwIn - pad) HLine(g, rule, x + cwIn - pad, listTop + 26 * s);
-            string text = _storageText.Length > 0 ? _storageText : "The game's files (dump) and the game build (build) take tens of GB. They can live on another drive: the move leaves a link in their place.";
+            string text = _storageText.Length > 0 ? _storageText : "Move game data folders (dump/ and build/) to another drive using symbolic links.";
             ArtworkTheme.DrawWrapped(g, text, FB(14 * s), A(ArtworkTheme.Muted), x + pad, listTop + 50 * s, cwIn - pad * 2, ch - 140 * s);
             float bh = 44 * s, by = listTop + ch - bh - 28 * s, wMove = 260 * s, wRef = 150 * s;
             float xMove = x + cwIn - pad - wMove, xRef = xMove - 12 * s - wRef;
@@ -410,7 +410,7 @@ public sealed partial class ClassicSurface
             }
             ArtworkTheme.Label(g, status, FD(34 * s), A(color), x + pad, listTop + 38 * s, 34 * s, 0.34f * s);
             float ty = listTop + 90 * s;
-            string message = string.IsNullOrEmpty(_updateMessage) ? "Check GitHub for a newer version of OpenSmash. Play is paused while an update installs." : _updateMessage;
+            string message = string.IsNullOrEmpty(_updateMessage) ? "Check GitHub for newer releases." : _updateMessage;
             ArtworkTheme.DrawWrapped(g, message, FB(15 * s), A(ArtworkTheme.Muted), x + pad, ty, cwIn - pad * 2, 64 * s);
             if (!string.IsNullOrEmpty(_updateDetail)) ArtworkTheme.DrawWrapped(g, _updateDetail, FB(13 * s), A(ArtworkTheme.Dim), x + pad, ty + 70 * s, cwIn - pad * 2, 54 * s);
             // (the three versions a report asks for: OpenSmash.Core.VersionInfo; the game's Esc menu shows them too)
@@ -453,12 +453,12 @@ public sealed partial class ClassicSurface
             PaintCard(g, "act:browse", x, cardY, cardW, cardH, 0, _keys && _sel == 0,
                 "GAMEBANANA", ArtworkTheme.Text, ArtworkTheme.Bg, "BROWSE MODS", "Find and install mods from GameBanana.");
             PaintCard(g, "act:setup", x + (cardW + gap), cardY, cardW, cardH, 1, _keys && _sel == 1,
-                "PLUGINS", ArtworkTheme.Text, ArtworkTheme.Bg, "PLUGINS", "Community plugins movesets and new characters are built on.");
+                "PLUGINS", ArtworkTheme.Text, ArtworkTheme.Bg, "PLUGINS", "Shared runtime plugins required by character and moveset mods.");
             // (TRLLZR's mod manager ideas, NOTICE.md: conflicts, updates, shared lists - tools/os_mods.py)
             PaintCard(g, "act:check", x + 2 * (cardW + gap), cardY, cardW, cardH, 2, _keys && _sel == 2,
-                "CHECK", ArtworkTheme.Text, ArtworkTheme.Bg, "CONFLICTS & UPDATES", "Files two mods both change, and newer versions on GameBanana.");
+                "CHECK", ArtworkTheme.Text, ArtworkTheme.Bg, "CONFLICTS & UPDATES", "Check for file conflicts and GameBanana updates.");
             PaintCard(g, "act:share", x + 3 * (cardW + gap), cardY, cardW, cardH, 3, _keys && _sel == 3,
-                "SHARE", ArtworkTheme.Text, ArtworkTheme.Bg, "MOD LIST", "Save your mods as a list, or install a friend's list.");
+                "SHARE", ArtworkTheme.Text, ArtworkTheme.Bg, "MOD LIST", "Export or import a mod list.");
 
             // List. _modScroll is a pixel offset in unscaled units; rows grow when they carry a description.
             float top = ModListTop;
@@ -489,7 +489,7 @@ public sealed partial class ClassicSurface
                 g.TranslateTransform(x, top + 34 * s - b.Top);
                 using (var pen = new Pen(A(ArtworkTheme.Dim), Math.Max(1, 1.5f * s))) g.DrawPath(pen, path);
                 g.Restore(ps);
-                ArtworkTheme.Label(g, "Browse GameBanana above. A download is installed and turned on by itself.", FB(15 * s), A(ArtworkTheme.Muted), x, top + 34 * s + b.Height + 14 * s, 22 * s);
+                ArtworkTheme.Label(g, "Browse GameBanana above — downloaded mods are installed and enabled automatically.", FB(15 * s), A(ArtworkTheme.Muted), x, top + 34 * s + b.Height + 14 * s, 22 * s);
                 PopFade(g, st);
             }
 
@@ -584,15 +584,15 @@ public sealed partial class ClassicSurface
                         }
                         var ink = Color.FromArgb(36, 255, 255, 255);
                         if (m.Online == "unsafe") Chip("NOT ONLINE SAFE", Color.FromArgb(56, 255, 59, 48), ArtworkTheme.Bad);
-                        else if (m.Online == "same") Chip("EVERYONE NEEDS IT", Color.FromArgb(48, 255, 194, 26), ArtworkTheme.Warn);
-                        else if (m.Online == "caution") Chip("CHECK BEFORE ONLINE", Color.FromArgb(48, 255, 194, 26), ArtworkTheme.Warn);
+                        else if (m.Online == "same") Chip("SYNC REQUIRED", Color.FromArgb(48, 255, 194, 26), ArtworkTheme.Warn);
+                        else if (m.Online == "caution") Chip("CAUTION ONLINE", Color.FromArgb(48, 255, 194, 26), ArtworkTheme.Warn);
                         else if (m.Online == "safe") Chip("ONLINE SAFE", Color.FromArgb(40, 61, 255, 138), ArtworkTheme.Ready);
                         if (m.NewSlots) Chip("NEW COSTUME SLOTS", Color.FromArgb(40, 59, 224, 255), ArtworkTheme.Info);
                         if (m.Code == "waiting") Chip("PLUGIN NOT BUILT", Color.FromArgb(56, 255, 59, 48), ArtworkTheme.Bad);
-                        else if (m.Code == "built") Chip("PLUGIN BUILT IN", Color.FromArgb(40, 61, 255, 138), ArtworkTheme.Ready);
+                        else if (m.Code == "built") Chip("PLUGIN READY", Color.FromArgb(40, 61, 255, 138), ArtworkTheme.Ready);
                         if (m.Added > 0) Chip(m.Added + " NEW FILES", ink, ArtworkTheme.Muted, true);
                         if (m.Merged > 0) Chip(m.Merged + " PATCHES", ink, ArtworkTheme.Muted, true);
-                        if (m.KeptShared > 0) Chip(m.KeptShared + " ON ALL COSTUMES", ink, ArtworkTheme.Muted, true);
+                        if (m.KeptShared > 0) Chip(m.KeptShared + " ALL COSTUMES", ink, ArtworkTheme.Muted, true);
                         if (m.Skipped > 0) Chip(m.Skipped + " NOT LOADED", Color.FromArgb(56, 255, 59, 48), ArtworkTheme.Bad);
                         ty += 26 * s;
                     }
@@ -753,7 +753,7 @@ public sealed partial class ClassicSurface
 
             {
                 var st = PushReveal(g, 0);
-                ArtworkTheme.DrawWrapped(g, "The community plugins movesets and new characters are built on. Downloading them here is the same list OpenSmash Mods keeps under Settings.",
+                ArtworkTheme.DrawWrapped(g, "Shared runtime plugins required by character and moveset mods.",
                     FB(16 * s), A(ArtworkTheme.Muted), x, ContentTop * s - 4 * s, cw, 52 * s);
                 PopFade(g, st);
             }

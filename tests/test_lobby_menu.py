@@ -36,7 +36,7 @@ D3D11_STAND_IN = ('typedef struct ID3D11Device ID3D11Device;\ntypedef struct ID3
                   'typedef struct ID3D11RenderTargetView ID3D11RenderTargetView;\n')
 LOBBY_PAGE = 4   # (the Lobby page's number in the menu, less one)
 PAGES = 7        # (Display, Controllers, Online, Game, Lobby, Mods, Experimental)
-NO_ANSWER = 'no answer from the lobby (A: ask again)'
+NO_ANSWER = 'lobby unreachable (A: retry)'
 
 
 def build(folder, yuzu=False):
@@ -408,7 +408,7 @@ class Pages(MenuTest):
         self.assertEqual(m.labels(), ['Now', 'Play online in', 'Your name', 'Direct connections', 'Input delay'] + (['Rollback netcode'] if os.name == 'nt' or sys.platform.startswith('linux') else [])
                          + ['Netplay version'])   # (offline: no code; rollback: Windows and Linux)
         m.type('6')
-        self.assertEqual(m.labels(), ['Mods', 'ARCropolis code patches', 'No mod installed'])   # (the harness has no mods)
+        self.assertEqual(m.labels(), ['Mods', 'ARCropolis code patches', 'No mods installed'])   # (the harness has no mods)
         m.type('7')
         self.assertEqual(m.labels(), ['Ultrawide online'] + (['Open log folder'] if os.name == 'nt' else []))   # (Explorer: Windows only)
         m.type('4')
@@ -426,7 +426,7 @@ class Pages(MenuTest):
         labels = m.labels()
         at = labels.index('Renderer')
         self.assertEqual(m.row('Renderer')['value'], own)
-        self.assertIn('Vulkan on an AMD, NVIDIA or Intel card', m.row('Renderer')['help'])
+        self.assertIn('Auto uses Vulkan on AMD, NVIDIA, and Intel GPUs', m.row('Renderer')['help'])
         m.key('DOWN', sum(1 for r in m.rows()[:at] if r['kind'] != 0))   # (read-only rows are passed over: Viewtype at 16:9)
         self.assertEqual(m.at()['label'], 'Renderer')
         m.key('RIGHT')
@@ -792,13 +792,13 @@ class Version(MenuTest):
         m = self.menu()
         m.open_lobby()
         m.key('RIGHT')
-        self.assertEqual(m.row('Netplay version')['value'], '3 (being tried out)')
+        self.assertEqual(m.row('Netplay version')['value'], '3 (beta)')
         self.assertEqual(m.file('online_protocol.txt'), '3')
         self.assertIn('Restart now', m.labels())   # (next start)
         self.assertIn('Takes effect when the game starts again', ' '.join(m.draw()))
         m.type('3')
         r = m.row('Netplay version')
-        self.assertEqual((r['value'], r['note'], r['kind']), ('3 (being tried out)', '', 1))
+        self.assertEqual((r['value'], r['note'], r['kind']), ('3 (beta)', '', 1))
         self.assertIn('Restart now', m.labels())
         m.go_to('Netplay version')
         m.key('LEFT')
@@ -806,7 +806,7 @@ class Version(MenuTest):
         m.key('RIGHT')
         m.key('ESC')
         m.key('ESC')   # (opened again: read from the file)
-        self.assertEqual(m.row('Netplay version')['value'], '3 (being tried out)')
+        self.assertEqual(m.row('Netplay version')['value'], '3 (beta)')
 
     def join_of(self, **kw):
         """The first JOIN a menu's game sends to a fake lobby."""
@@ -834,7 +834,7 @@ class Version(MenuTest):
         m.key('ESC')
         m.type('3')
         r = m.row('Netplay version')
-        self.assertEqual((r['value'], r['note']), ('3 (being tried out)', 'SSBU_NET_PROTOCOL set'))   # (the file's, and what wins)
+        self.assertEqual((r['value'], r['note']), ('3 (beta)', 'SSBU_NET_PROTOCOL set'))   # (the file's, and what wins)
         join, _ = self.join_of(protocol=3, files={'online_protocol.txt': '2\n'})
         self.assertEqual(join[2], 3)
 
@@ -939,9 +939,8 @@ class Version2(MenuTest):
         m.open_lobby()
         rows = m.rows()
         self.assertEqual([(r['label'], r['value']) for r in rows], [('Room browser', 'off: set Netplay version to 3 below'), ('Netplay version', '2')])
-        self.assertEqual(rows[0]['help'], "The lobby's room browser and matchmaking are off, because they need Netplay version 3 (being tried out). To "
-                                          "turn them on, set Netplay version to 3 (the row below, or on the Online page) and restart the game, or "
-                                          "start it with SSBU_NET_PROTOCOL=3.")
+        self.assertEqual(rows[0]['help'], "Room browser and matchmaking require Netplay version 3 (beta). Set Netplay version to 3 below "
+                                          "(or on the Online page) and restart, or launch with SSBU_NET_PROTOCOL=3.")
         self.assertIn('off: set Netplay version to 3 below', m.draw())
         m.key('ENTER', 3)
         self.assertNotIn(R.ROOMS, lobby.kinds())   # (no ROOMS and no MATCH in version 2)
@@ -963,14 +962,14 @@ class Rooms(MenuTest):
     def test_states_and_asking_again(self):
         m, lobby = self.v3()
         seq = lobby.next(R.ROOMS)[8:12]   # (asked as the page showed)
-        self.assertEqual(m.row('Rooms')['value'], 'asking the lobby...')
+        self.assertEqual(m.row('Rooms')['value'], 'fetching rooms...')
         m.value_until('Rooms', lambda v: v == NO_ANSWER)   # (3 s unanswered)
         m.go_to('Rooms')
         m.key('ENTER')
         again = lobby.next(R.ROOMS)[8:12]
         self.assertNotEqual(again, seq)
         lobby.rooms(again, room(FAKE_IP + 7, 'Bravo'))
-        self.assertEqual(m.value_until('Rooms', lambda v: v != 'asking the lobby...'), '1, 1 you can join')
+        self.assertEqual(m.value_until('Rooms', lambda v: v != 'fetching rooms...'), '1, 1 you can join')
         self.assertEqual(m.row('Bravo')['value'], '2/4 players, open - A: join')
         m.type('1')
         m.type('5')   # (shown again: asked again)
@@ -994,7 +993,7 @@ class Rooms(MenuTest):
                     room(FAKE_IP + 5, 'Delta', flags=1, sim=SIM - 1),
                     room(FAKE_IP + 6, 'Echo', flags=1, build=OTHER_BUILD),
                     room(FAKE_IP + 7, 'Foxtrot', flags=1 | 4, mod_set=mods((b'Alpha', 5))))
-        self.assertEqual(m.value_until('Rooms', lambda v: v != 'asking the lobby...'), '7, 2 you can join')
+        self.assertEqual(m.value_until('Rooms', lambda v: v != 'fetching rooms...'), '7, 2 you can join')
         rows = {r['label']: r for r in m.rows()}
         self.assertEqual([(k, rows[k]['value']) for k in ('Alpha (you)', 'Bravo', 'Golf', 'Charlie', 'Delta', 'Echo', 'Foxtrot')],
                          [('Alpha (you)', '1/4 players, open'), ('Bravo', '2/4 players, open - A: join'), ('Golf', '4/4 players, full or closed'),
@@ -1027,29 +1026,29 @@ class Rooms(MenuTest):
         m, lobby = self.v3()
         seq = lobby.next(R.ROOMS)[8:12]
         lobby.rooms(seq, *[room(FAKE_IP + 1 + i, 'R%02d' % i) for i in range(40)])
-        self.assertEqual(m.value_until('Rooms', lambda v: v != 'asking the lobby...'), '40, 40 you can join')
+        self.assertEqual(m.value_until('Rooms', lambda v: v != 'fetching rooms...'), '40, 40 you can join')
         labels = m.labels()
         self.assertIn('R29', labels)
         self.assertNotIn('R30', labels)
-        self.assertEqual(m.row('More rooms')['value'], '31-40 of 40')
-        self.assertEqual(m.row("Game's Rooms List shows")['value'], 'rooms 1-24 of 40 (A: next)')
-        m.go_to('More rooms')
+        self.assertEqual(m.row('Next page')['value'], '31-40 of 40')
+        self.assertEqual(m.row("Local Wireless room page")['value'], 'rooms 1-24 of 40 (A: next)')
+        m.go_to('Next page')
         m.key('ENTER')
         labels = m.labels()
         self.assertIn('R30', labels)
         self.assertNotIn('R29', labels)
-        self.assertEqual(m.row('Earlier rooms')['value'], '1-30')
+        self.assertEqual(m.row('Previous page')['value'], '1-30')
         m.go_to('R35')
         m.key('ENTER')
         self.assertEqual(m.toast(), "R35's room comes first now: close this menu, then Local Wireless > Rooms List")
         self.assertEqual(m.row('R35')['value'], '2/4 players, open - picked: first in your Rooms List')
-        self.assertEqual(m.row("Game's Rooms List shows")['value'], 'rooms 1-24 of 39 (A: next)')
-        m.go_to("Game's Rooms List shows")
+        self.assertEqual(m.row("Local Wireless room page")['value'], 'rooms 1-24 of 39 (A: next)')
+        m.go_to("Local Wireless room page")
         m.key('ENTER')
-        self.assertEqual(m.row("Game's Rooms List shows")['value'], 'rooms 25-39 of 39 (A: next)')
+        self.assertEqual(m.row("Local Wireless room page")['value'], 'rooms 25-39 of 39 (A: next)')
         m.key('ENTER')
-        self.assertEqual(m.row("Game's Rooms List shows")['value'], 'rooms 1-24 of 39 (A: next)')
-        m.go_to('Earlier rooms')
+        self.assertEqual(m.row("Local Wireless room page")['value'], 'rooms 1-24 of 39 (A: next)')
+        m.go_to('Previous page')
         m.key('ENTER')
         self.assertIn('R00', m.labels())
 

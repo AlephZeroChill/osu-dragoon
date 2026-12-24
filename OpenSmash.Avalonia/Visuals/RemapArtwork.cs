@@ -65,7 +65,7 @@ internal sealed class RemapState
         Pads = source.Pads();
         if (Selected != null && !Pads.Contains(Selected)) { Selected = null; Capturing = null; }
         if (Selected == null && Pads.Count > 0) Selected = Pads[0];
-        if (source.Problem == "" && Pads.Count == 0) SetStatus("Connect a controller: it shows here as soon as the system sees it.", false);
+        if (source.Problem == "" && Pads.Count == 0) SetStatus("Connect a controller to configure it.", false);
         else if (source.Problem == "" && Status.StartsWith("Connect a controller")) SetStatus("", false);
     }
 
@@ -92,7 +92,7 @@ internal sealed class RemapState
         else if (clock() > captureUntil)
         {
             Capturing = null;
-            SetStatus("Nothing was pressed: press SET to try again.", false);
+            SetStatus("Timed out. Press SET to try again.", false);
         }
     }
 
@@ -120,8 +120,8 @@ internal sealed class RemapState
             string text = PadProfile.Set(IniText(), PadProfile.SectionFor(Selected.Guid), key, value, Selected.Name + " (" + Selected.Type + ")");
             Save(text);
             if (PadProfile.Buttons.Contains(key))
-                SetStatus(value == null ? UiLocale.Format("{0}: back to the default.", PadProfile.ButtonLabel(key))
-                                        : UiLocale.Format("{0} is now {1}. The game uses it at its next start.", PadProfile.ButtonLabel(key), PadProfile.SourceLabel(value)), false);
+                SetStatus(value == null ? UiLocale.Format("{0}: reset to default.", PadProfile.ButtonLabel(key))
+                                        : UiLocale.Format("{0} bound to {1}. Applies on next launch.", PadProfile.ButtonLabel(key), PadProfile.SourceLabel(value)), false);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { SetStatus("controllers.ini could not be written: " + e.Message, true); }
     }
@@ -139,7 +139,7 @@ internal sealed class RemapState
         if (Selected == null) return;
         string text = IniText();
         foreach (string k in PadProfile.Buttons.Concat(PadProfile.Switches)) text = PadProfile.Set(text, PadProfile.SectionFor(Selected.Guid), k, null);
-        try { Save(text); SetStatus("This controller's own buttons are gone: it plays as every other.", false); }
+        try { Save(text); SetStatus("Reset to default bindings.", false); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { SetStatus("controllers.ini could not be written: " + e.Message, true); }
     }
 
@@ -246,7 +246,7 @@ public sealed partial class ClassicSurface
         Btn("remap:stick_taunts", "STICK TAUNTS: " + Switch("stick_taunts"), x + cw * .25f, by, cw * .24f, bh, false, ready);
         Btn("remap:reset", "RESET THIS PAD", x + cw * .52f, by, cw * .22f, bh, false, ready);
         Btn("settings:pads", "OPEN CONTROLLERS.INI", x + cw * .76f, by, cw * .24f, bh, false, Project != null);
-        string status = r?.Status is { Length: > 0 } text ? text : "Changes are saved at once in config/controllers.ini and used when the game starts.";
+        string status = r?.Status is { Length: > 0 } text ? text : "Changes are saved to config/controllers.ini and apply on next launch.";
         ArtworkTheme.DrawWrapped(g, status, FB(13 * s), A(r?.StatusBad == true ? ArtworkTheme.Bad : ArtworkTheme.Muted), x, by + bh + 14 * s, cw, 40 * s);
         PopFade(g, st);
     }

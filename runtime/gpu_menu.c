@@ -604,7 +604,7 @@ static const char *const PROTOCOL_HELP = "3: the online lobby's room browser and
 static void add_protocol_row(void)
 {
     Row *r = add(R_NET_PROTOCOL, K_CHOICE, W_RESTART, "Netplay version", PROTOCOL_HELP);
-    snprintf(r->value, sizeof r->value, "%s", net.protocol == NET_PROTOCOL_V3 ? "3 (being tried out)" : "2");
+    snprintf(r->value, sizeof r->value, "%s", net.protocol == NET_PROTOCOL_V3 ? "3 (beta)" : "2");
     if (net_on_lan())
         snprintf(r->note, sizeof r->note, "this network: 2");
     else if (net_configured() && !net_relay_address())
@@ -729,8 +729,7 @@ static void mods_rows(int fresh)
     char msg[200];
     int st = mods_switch_state(msg, sizeof msg);
     Row *r = add(R_MODS_STATE, K_INFO, W_NONE, "Mods",
-                 "Every mod's switch: the same as the launcher's and the Mods app's (mods/mods.json). A change counts when the game "
-                 "starts again (Restart now), which applies the mods first. Online, players meet when they run the same mods.");
+                 "Toggle mods (takes effect after restart). Online play requires matching mods.");
     if (st == MODS_SWITCH_WORKING || st == MODS_SWITCH_FAILED)
         snprintf(r->value, sizeof r->value, "%s", msg);
     else
@@ -743,9 +742,9 @@ static void mods_rows(int fresh)
     if (rt_code_patches_on() != code)
         snprintf(r->note, sizeof r->note, "now %s", rt_code_patches_on() ? "on" : "off");
     if (on)
-        add(R_MODS_OFF, K_ACTION, W_RESTART, "Turn every mod off", "Every mod off, for the game as it is (online: the vanilla game's players).");
+        add(R_MODS_OFF, K_ACTION, W_RESTART, "Disable all mods", "Disable all mods (vanilla).");
     if (restart_pending)
-        add(R_RESTART, K_ACTION, W_NONE, "Restart now", "Starts the game again, with the changes. A match in progress is lost.");
+        add(R_RESTART, K_ACTION, W_NONE, "Restart now", "Restart to apply changes (ends any active match).");
     for (int i = 0; i < nmenu_mods; i++)
     {
         const ModSwitch *m = &menu_mods[i];
@@ -756,9 +755,9 @@ static void mods_rows(int fresh)
                  mod_switch_name_ok(m->name) ? "" : "\nIts folder's name can't be passed on from here: use the launcher.");
     }
     if (nmenu_mods == MENU_MODS)
-        add(R_NONE, K_INFO, W_NONE, "More mods", "The first ones only: the launcher lists them all.");
+        add(R_NONE, K_INFO, W_NONE, "More mods", "Additional mods can be managed from the launcher.");
     else if (!nmenu_mods)
-        add(R_NONE, K_INFO, W_NONE, "No mod installed", "Mods are installed with the launcher (OpenSmash.exe) or the Mods app.");
+        add(R_NONE, K_INFO, W_NONE, "No mods installed", "Install mods from the launcher.");
 }
 
 /* A mod's (or the code patches') switch turned (dir: either way: it flips). */
@@ -805,9 +804,9 @@ static void room_rows(void)
     Row *r = add(R_ROOMS, K_ACTION, W_NONE, "Rooms", "Every room of your lobby code, of any game version or mods. A: list them again. "
                                                      "The ones you can join are in Local Wireless > Rooms List too.");
     if (rooms_state == NET_ROOMS_ASKING)
-        snprintf(r->value, sizeof r->value, "asking the lobby...");
+        snprintf(r->value, sizeof r->value, "fetching rooms...");
     else if (rooms_state == NET_ROOMS_NO_ANSWER)
-        snprintf(r->value, sizeof r->value, ui_text("no answer from the lobby (A: ask again)"));
+        snprintf(r->value, sizeof r->value, ui_text("lobby unreachable (A: retry)"));
     else if (!nlobby_rooms)
         snprintf(r->value, sizeof r->value, "none");
     else
@@ -817,7 +816,7 @@ static void room_rows(void)
     int end = room_view + ROOM_PAGE < nlobby_rooms ? room_view + ROOM_PAGE : nlobby_rooms;
     if (room_view > 0)
     {
-        r = add(R_ROOMS_PREV, K_ACTION, W_NONE, "Earlier rooms", "A: the rooms before these.");
+        r = add(R_ROOMS_PREV, K_ACTION, W_NONE, "Previous page", "Show previous page of rooms.");
         snprintf(r->value, sizeof r->value, "%d-%d", room_view - ROOM_PAGE + 1 > 1 ? room_view - ROOM_PAGE + 1 : 1, room_view);
     }
     u32 picked = net_rooms_picked();
@@ -852,7 +851,7 @@ static void room_rows(void)
     }
     if (end < nlobby_rooms)
     {
-        r = add(R_ROOMS_NEXT, K_ACTION, W_NONE, "More rooms", "A: the rooms after these.");
+        r = add(R_ROOMS_NEXT, K_ACTION, W_NONE, "Next page", "Show next page of rooms.");
         snprintf(r->value, sizeof r->value, "%d-%d of %d", end + 1, end + ROOM_PAGE < nlobby_rooms ? end + ROOM_PAGE : nlobby_rooms, nlobby_rooms);
     }
     int others = can - (picked != 0); /* (the game's Rooms List: the picked room, then a page of GAME_LIST of the others) */
@@ -860,8 +859,7 @@ static void room_rows(void)
     {
         int pages = others > 0 ? (others + GAME_LIST - 1) / GAME_LIST : 1, pg = net_rooms_page_get() < pages ? net_rooms_page_get() : 0;
         game_pages = pages;
-        r = add(R_ROOMS_GAME_PAGE, K_ACTION, W_NONE, "Game's Rooms List shows", "The game's own Rooms List (Local Wireless) holds 24 rooms: "
-                                                                                "A shows the next 24 of the ones you can join there (the room you picked always comes first).");
+        r = add(R_ROOMS_GAME_PAGE, K_ACTION, W_NONE, "Local Wireless room page", "Local Wireless > Rooms List displays 24 rooms at a time. Press A for the next page.");
         snprintf(r->value, sizeof r->value, ui_text("rooms %d-%d of %d (A: next)"), pg * GAME_LIST + 1, pg * GAME_LIST + GAME_LIST < others ? pg * GAME_LIST + GAME_LIST : others, others);
     }
 }
@@ -916,9 +914,7 @@ static void build_lobby(int fresh)
     case LB_NEEDS_V3:
         snprintf(r->label, sizeof r->label, "Room browser");
         snprintf(r->value, sizeof r->value, "off: set Netplay version to 3 below");
-        r->help = "The lobby's room browser and matchmaking are off, because they need Netplay version 3 (being tried out). To turn "
-                  "them on, set Netplay version to 3 (the row below, or on the Online page) and restart the game, or start it with "
-                  "SSBU_NET_PROTOCOL=3.";
+        r->help = "Room browser and matchmaking require Netplay version 3 (beta). Set Netplay version to 3 below (or on the Online page) and restart, or launch with SSBU_NET_PROTOCOL=3.";
         break;
     case LB_CONNECTING:
         snprintf(r->value, sizeof r->value, "%s", net_unreachable() ? "no answer from the lobby" : "connecting...");
@@ -1151,8 +1147,7 @@ static void build(void)
 #endif
 #ifndef __APPLE__
         r = add(R_RENDERER, K_CHOICE, W_RESTART, "Renderer",
-                "auto: Vulkan on an AMD, NVIDIA or Intel card (no first-use stutter there), Direct3D 11 on any other. direct3d11 or vulkan: that one on any card."
-                " If Vulkan cannot start, or stopped the game in its first seconds twice in a row, or lost the graphics device with this driver, Direct3D 11 draws and the log says why.");
+                "Auto uses Vulkan on AMD, NVIDIA, and Intel GPUs with Direct3D 11 fallback.");
         snprintf(r->value, sizeof r->value, "%s", renderer_name(ds.renderer));
         /* (auto says which one it picked: a player on an NVIDIA card read "auto" as Vulkan, 2026-11-10. Only while the
          * setting is the one this start began with: display_renderer() is what the renderer was chosen from.) */

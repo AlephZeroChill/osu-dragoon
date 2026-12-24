@@ -103,13 +103,13 @@ public sealed partial class ClassicSurface
             if (id == "play:hdr") { PaintHdrCard(g, cx, cy, cw, ch, i, selected); continue; }
             var (badge, title, desc) = id switch
             {
-                "play:vanilla" => ("VANILLA", "PLAY VANILLA", "The game as it is: your mods stay off."),
-                "play:mods" => ("MODS", "PLAY MODDED", "The game with your enabled mods."),
+                "play:vanilla" => ("VANILLA", "PLAY VANILLA", "Launch without mods."),
+                "play:mods" => ("MODS", "PLAY MODDED", "Launch with enabled mods."),
                 "play:arena" => ("SSBU ARENA", "COMPETITIVE",
-                    !ArenaSupported ? "Ranked and tournament play. Not available on this system yet."
+                    !ArenaSupported ? "Ranked and tournament play. Not available on this platform."
                     : Community.ArenaExe != null ? "Ranked and tournament play. Opens SSBU Arena."
-                    : "Ranked and tournament play. Opens its download page."),
-                _ => ("FRIENDS", "HOST / JOIN", "A private room by code, with your mods."),
+                    : "Ranked and tournament play. Opens the download page."),
+                _ => ("FRIENDS", "HOST / JOIN", "Private room via room code."),
             };
             bool live = id == "play:arena" ? ArenaSupported : !Busy;
             PaintCard(g, live ? id : "", cx, cy, cw, ch, i, selected,

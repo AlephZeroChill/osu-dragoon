@@ -40,7 +40,7 @@ public sealed partial class MainWindow
                 if (component == "skyline")
                 {
                     // The native runtime already supplies Skyline's loader APIs.
-                    await MarketplaceStatus(id, "done", "Skyline is provided by the native game runtime.", 100);
+                    await MarketplaceStatus(id, "done", "Skyline is built into the game runtime.", 100);
                     await PushMarketplaceState(); return;
                 }
                 if (type == "install_plugin")
@@ -48,7 +48,7 @@ public sealed partial class MainWindow
                     if (!Uri.TryCreate(Get("url"), UriKind.Absolute, out var uri) || uri.Scheme != "https" || !uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase)) return;
                     string repo = string.Join('/', uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries).Take(2)).ToLowerInvariant();
                     plugin = repo switch { "hdr-development/smashline" => "libsmashline_plugin.nro", "ultimate-research/nro-hook-plugin" => "libnro_hook.nro", "raytwo/arcropolis" => "libarcropolis.nro", "csharpm7/lib_paramconfig" => "native", _ => "" };
-                    if (plugin == "native") { await MarketplaceStatus(id, "done", "ParamConfig is provided by the native game runtime.", 100); return; }
+                    if (plugin == "native") { await MarketplaceStatus(id, "done", "ParamConfig is built into the game runtime.", 100); return; }
                 }
                 if (plugin.Length == 0) { await MarketplaceStatus(id, "error", "This plugin is not in the project's pinned release list.", 0); return; }
                 script = "std_plugins.py";

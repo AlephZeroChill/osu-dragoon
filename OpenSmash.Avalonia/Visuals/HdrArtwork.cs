@@ -58,12 +58,12 @@ public sealed partial class ClassicSurface
         string size = hdr.Bytes > 0 ? $"{hdr.Bytes / (double)(1 << 30):0.0} GB" : "", now = hdr.Version ?? "";
         var (title, desc) = hdr.Phase switch
         {
-            HdrPhase.Ready => ("PLAY HDR", $"{now}. Other mods off."),
-            HdrPhase.UpdateAvailable => ("UPDATE & PLAY HDR", $"HDR {hdr.Pinned} is out ({size})."),
-            HdrPhase.Installing => ("INSTALLING HDR", $"{_hdrPercent} %"),
-            HdrPhase.Incomplete => ("REPAIR HDR", "HDR is incomplete. Repair puts it right."),
-            HdrPhase.Error => ("RETRY HDR", "HDR did not install: " + HdrError),
-            _ => ("INSTALL HDR", $"It changes every fighter. {size} to download."),
+            HdrPhase.Ready => ("PLAY HDR", $"{now} (other mods disabled)."),
+            HdrPhase.UpdateAvailable => ("UPDATE & PLAY HDR", $"HDR {hdr.Pinned} available ({size})."),
+            HdrPhase.Installing => ("INSTALLING HDR", $"{_hdrPercent}%"),
+            HdrPhase.Incomplete => ("REPAIR HDR", "Incomplete install — click to repair."),
+            HdrPhase.Error => ("RETRY HDR", "Install failed: " + HdrError),
+            _ => ("INSTALL HDR", $"Total conversion mod ({size} download)."),
         };
         string id = live ? "play:hdr" : "";
         PaintCard(g, id, x, y, w, h, reveal, selected, "HEWDRAW REMIX", Color.Empty, ArtworkTheme.Text, title, "");

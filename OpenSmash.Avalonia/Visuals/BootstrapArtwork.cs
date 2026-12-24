@@ -79,10 +79,10 @@ public sealed partial class ClassicSurface
             if (_bootstrapError.Length > 0)
             {
                 ArtworkTheme.Card(g, x, 352 * s, width, 126 * s, 10 * s, s);
-                ArtworkTheme.Label(g, "WHAT STOPPED IT", FD(19 * s), ArtworkTheme.Bad, x + 24 * s, 369 * s, 28 * s, .2f * s);
+                ArtworkTheme.Label(g, "ERROR", FD(19 * s), ArtworkTheme.Bad, x + 24 * s, 369 * s, 28 * s, .2f * s);
                 ArtworkTheme.DrawWrapped(g, _bootstrapError, FB(14 * s), ArtworkTheme.Text, x + 24 * s, 408 * s, width - 48 * s, 56 * s);
             }
-            else ArtworkTheme.DrawWrapped(g, "The next screen installs the tools and builds the game from your own game files. You do not need to download the source or build the launcher yourself.",
+            else ArtworkTheme.DrawWrapped(g, "Next, select your game files to finish setup.",
                 FB(16 * s), ArtworkTheme.Muted, x, 364 * s, Math.Min(width, 880 * s), 80 * s);
             float next = ActionButton(g, "bootstrap:download", _bootstrapError.Length > 0 ? "RETRY" : "DOWNLOAD & CONTINUE", x, 574 * s, true);
             ArtworkTheme.Button(g, "USE EXISTING COPY", next, 579 * s, 210 * s, 36 * s, s, false, _hover == "project:choose", true, 13 * s);

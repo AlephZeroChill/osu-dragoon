@@ -98,18 +98,18 @@ void InitializeSettings() {
                 new Setting { Key = "theme_text", Label = "Text color", Text = true },
                 new Setting { Key = "theme_reset", Label = "Default colors", Action = "theme:reset" },
                 new Setting { Key = "ui_language", Label = "Interface language", Values = UiLocale.Codes, Labels = UiLocale.Names },
-                new Setting { Key = "window", Label = "Window", Values = SettingDefaults.Choices["window"], Labels = new[] { "A window", "Borderless (whole monitor)", "Full screen" } },
+                new Setting { Key = "window", Label = "Window", Values = SettingDefaults.Choices["window"], Labels = new[] { "Windowed", "Borderless", "Fullscreen" } },
                 new Setting { Key = "window_size", Label = "Window size", Values = SettingDefaults.Choices["window_size"] },
-                new Setting { Key = "pacing", Label = "Frame pacing", Values = SettingDefaults.Choices["pacing"], Labels = new[] { "Steady 60 (any monitor)", "G-Sync / FreeSync monitor", "Follow the monitor's refresh" } },
+                new Setting { Key = "pacing", Label = "Frame pacing", Values = SettingDefaults.Choices["pacing"], Labels = new[] { "60 FPS (Clock)", "VRR (G-Sync / FreeSync)", "VSync (Display)" } },
                 new Setting { Key = "preload_shaders", Label = "Preload all shaders", Action = "settings:shaders" },
-                new Setting { Key = "game_files", Label = "Add DLC or change game files", Action = "settings:game" },
-                new Setting { Key = "render_scale", Label = "Render scale", Values = SettingDefaults.Choices["render_scale"], Labels = new[] { "1: 1920x1080 (the game's own)", "Auto: as big as the window", "1.5: 2880x1620", "2: 3840x2160 (4K)", "3: 5760x3240" } },
-                new Setting { Key = "gpu", Label = "Graphics card", Values = new[] { "auto", "warp" }, Labels = new[] { "The fastest (auto)", "WARP (Windows itself, no card: slow)" } },
-                new Setting { Key = "renderer", Label = "Renderer", Values = SettingDefaults.Choices["renderer"], Labels = new[] { "Auto: Vulkan on AMD, NVIDIA and Intel", "Direct3D 11", "Vulkan" } },
-                new Setting { Key = "hide_cursor", Label = "Hide the mouse pointer", Values = new[] { "1", "0" }, Labels = new[] { "When it stops moving", "Keep it shown" } },
-                new Setting { Key = "overlay", Label = "Frame rate", Values = new[] { "1", "0" }, Labels = new[] { "Show it in the corner", "Hidden" } },
+                new Setting { Key = "game_files", Label = "Game files & DLC", Action = "settings:game" },
+                new Setting { Key = "render_scale", Label = "Render scale", Values = SettingDefaults.Choices["render_scale"], Labels = new[] { "1x (1080p)", "Auto (Match window)", "1.5x (1620p)", "2x (4K)", "3x (3240p)" } },
+                new Setting { Key = "gpu", Label = "Graphics card", Values = OperatingSystem.IsWindows() ? new[] { "auto", "warp" } : new[] { "auto" }, Labels = OperatingSystem.IsWindows() ? new[] { "Auto", "WARP (Software)" } : new[] { "Auto" } },
+                new Setting { Key = "renderer", Label = "Renderer", Values = SettingDefaults.Choices["renderer"], Labels = new[] { "Auto (Vulkan)", OperatingSystem.IsLinux() ? "Direct3D 11 (DXVK)" : "Direct3D 11", "Vulkan" } },
+                new Setting { Key = "hide_cursor", Label = "Hide cursor", Values = new[] { "1", "0" }, Labels = new[] { "Auto-hide", "Always visible" } },
+                new Setting { Key = "overlay", Label = "FPS overlay", Values = new[] { "1", "0" }, Labels = new[] { "Shown", "Hidden" } },
                 new Setting { Key = "volume", Label = "Volume", Slider = true },
-                new Setting { Key = "name", Label = "Your name", Text = true },
+                new Setting { Key = "name", Label = "Display name", Text = true },
                 new Setting { Key = "lobby", Label = "Lobby", Values = LobbyValues(false), Labels = LobbyLabels(false) },   // (one label a value of SettingDefaults.Choices["lobby"]; as OpenSmash.Launcher/LauncherForm.cs)
                 new Setting { Key = "code", Label = "Lobby code", Text = true },
                 new Setting { Key = "server", Label = "Server", Text = true },
@@ -117,11 +117,11 @@ void InitializeSettings() {
                 // (v0.5.0: the official lobbies, one a region - OpenSmash.Core.ServerRegion; config/server_region.txt, the game's menu writes it too)
                 new Setting { Key = "region", Label = "Server region", Values = SettingDefaults.Choices["region"], Labels = SettingDefaults.RegionLabels },
                 // (display.ini net_ping, SSBU_NET_PING: each other player's ping and the input delay in an online rollback fight; as OpenSmash.Launcher/LauncherForm.cs)
-                new Setting { Key = "net_ping", Label = "Ping in online fights", Values = new[] { "1", "0" }, Labels = new[] { "Shown, with the input delay", "Hidden" } },
-                new Setting { Key = "keyboard_player", Label = "Keyboard plays as", Values = new[] { "1", "2", "3", "4", "5", "6", "7", "8", "0" }, Labels = new[] { "Player 1", "Player 2", "Player 3", "Player 4", "Player 5", "Player 6", "Player 7", "Player 8", "Nobody (no keyboard)" } },
-                new Setting { Key = "background", Label = "Controllers in the background", Values = new[] { "1", "0" }, Labels = new[] { "Work while another window is in front", "Only while the game is in front" } },
+                new Setting { Key = "net_ping", Label = "Ping in online fights", Values = new[] { "1", "0" }, Labels = new[] { "Shown", "Hidden" } },
+                new Setting { Key = "keyboard_player", Label = "Keyboard plays as", Values = new[] { "1", "2", "3", "4", "5", "6", "7", "8", "0" }, Labels = new[] { "Player 1", "Player 2", "Player 3", "Player 4", "Player 5", "Player 6", "Player 7", "Player 8", "Disabled" } },
+                new Setting { Key = "background", Label = "Background input", Values = new[] { "1", "0" }, Labels = new[] { "Enabled", "Focused window only" } },
                 new Setting { Key = "remap", Label = "Remap a controller", Action = "settings:remap" },
-                new Setting { Key = "pads", Label = "controllers.ini", Values = new[] { "open" }, Labels = new[] { "Open the file" } },
+                new Setting { Key = "pads", Label = "controllers.ini", Values = new[] { "open" }, Labels = new[] { "Open config" } },
             };
 }
         public Func<bool> ShadersPending {get;set;}=()=>false;
@@ -153,7 +153,7 @@ void InitializeSettings() {
             if (s.Key == "preload_shaders") return _shaderUi ? "Cancel compilation" : "Compile shaders";
             if (s.Key == "game_files") return "Open setup";
             if (s.Key == "theme_reset") return "Reset colors";
-            if (s.Key == "remap") return "Press a button for each of the game's";
+            if (s.Key == "remap") return "Remap buttons";
             string v = _iniValues.GetValueOrDefault(s.Key, s.Text || s.Slider || s.Values.Length == 0 ? "" : s.Values[0]);
             if (s.Key == "region" && Project != null && SettingDefaults.RegionShown(Project.Root, v) is { } region) return region;   // (an install's own official server)
             if (s.Slider) return v;
@@ -190,7 +190,7 @@ void InitializeSettings() {
 
         static string[] LobbyLabels(bool hosting)
         {
-            var all = new[] { "Official lobby (relay only, EU / NA East / SA)", "Private lobby (a code)", "Your own server", "Host a room (set in the game's menu)", "This network (LAN)", "Offline" };
+            var all = new[] { "Official lobby", "Private lobby", "Custom server", "Host room", "LAN", "Offline" };
             return all.Where((_, i) => hosting || SettingDefaults.Choices["lobby"][i] != "host").ToArray();
         }
 

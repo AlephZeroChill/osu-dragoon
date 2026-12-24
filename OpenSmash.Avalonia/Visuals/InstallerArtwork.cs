@@ -77,21 +77,21 @@ public sealed partial class ClassicSurface
             float rx = left + leftW + gap;
 
             if (Finished)
-                PaintHeader(g, W, Installed ? "GAME FILES" : "FIRST-TIME SETUP", Installed ? "READ YOUR FILES AGAIN" : "CHOOSE YOUR FILES",
-                    Installed ? "New DLC: put its .nsp files in the game folder (or a dlc folder in it), or install it in your emulator. Then Set up."
-                        : "Put the game, its 13.0.5 update and your DLC in one folder. Folders found on this PC are filled in.");
+                PaintHeader(g, W, Installed ? "GAME FILES" : "FIRST-TIME SETUP", Installed ? "UPDATE GAME FILES" : "CHOOSE YOUR FILES",
+                    Installed ? "Add new DLC (.nsp) to your game folder, then click Set up."
+                        : "Select the folder containing your game, 13.0.5 update, and DLC. Detected folders are pre-filled.");
             else if (Installed)
-                PaintHeader(g, W, "GAME FILES", "REBUILD THE GAME",
-                    "New DLC: put its .nsp files in the game folder (or a dlc folder in it), or install it in your emulator. Then Rebuild.");
+                PaintHeader(g, W, "GAME FILES", "REBUILD GAME",
+                    "Add new DLC (.nsp) to your game folder, then click Rebuild.");
             else
-                PaintHeader(g, W, "FIRST-TIME SETUP", "BUILD THE GAME",
-                    "Folders found on this PC are filled in. Change any of them with Browse.");
+                PaintHeader(g, W, "FIRST-TIME SETUP", "BUILD GAME",
+                    "Detected folders are pre-filled. Use Browse to change any path.");
 
             SectionLabel(g, "YOUR FILES", left, 138 * s);
             float y = 158 * s;
-            y = PaintPathRow(g, "game", "GAME FILES", "yuzu's or Ryujinx's game folder, or yours: the game (.xci / .nsp / .nca), its 13.0.5 update, DLC", _gamePath, _gameStatus, _gameOk, left, y, leftW);
-            y = PaintPathRow(g, "keys", "KEYS", "The folder with prod.keys and title.keys", _keysPath, _keysStatus, _keysOk, left, y, leftW);
-            y = PaintPathRow(g, "firmware", "FIRMWARE", "Optional: its .nca files give the console's own fonts (with Chinese, Japanese and Korean text)", _fwPath, _fwStatus, _fwOk, left, y, leftW);
+            y = PaintPathRow(g, "game", "GAME FILES", "Folder containing base game (.xci / .nsp), 13.0.5 update, and DLC", _gamePath, _gameStatus, _gameOk, left, y, leftW);
+            y = PaintPathRow(g, "keys", "KEYS", "Folder containing prod.keys and title.keys", _keysPath, _keysStatus, _keysOk, left, y, leftW);
+            y = PaintPathRow(g, "firmware", "FIRMWARE", "Optional — Switch firmware (.nca) for system and CJK fonts", _fwPath, _fwStatus, _fwOk, left, y, leftW);
 
             float nameY = y + 8 * s;
             using (var f = ArtworkTheme.Body(16 * s, true))
@@ -128,9 +128,9 @@ public sealed partial class ClassicSurface
                     ArtworkTheme.DrawWrapped(g, text, f, ArtworkTheme.Muted, rx + 16 * s, y + 24 * s, tw, h * s);
                 y += (h + 40) * s;
             }
-            Part("ABOUT A MINUTE", "OpenSmash reads your game files and applies the update. Nothing else is installed.", 54);
-            Part("LEAVE YOUR GAME FILES WHERE THEY ARE", "The game is read from them while you play, so it takes about 5 GB here instead of a second copy. If you move them, run this setup again.", 72);
-            Part("THE FIRST MATCHES", "Some effects can stutter the first time they appear. The launcher prepares them in the background while it is open.", 54);
+            Part("FAST SETUP", "Reads your game files and indexes the 13.0.5 update in place. Takes under a minute.", 54);
+            Part("KEEP GAME FILES IN PLACE", "Game data is read directly from your existing folder (~1 GB used here). If you move it later, re-run setup.", 72);
+            Part("SHADERS", "New effects compile asynchronously on first use. The launcher can pre-compile the rest in the background.", 54);
             string shortcutLabel = Project?.Platform == OpenSmash.Core.DesktopPlatform.Linux ? "Add OpenSmash to your applications menu" : "Make a desktop shortcut";
             string shortcutTip = Project?.Platform == OpenSmash.Core.DesktopPlatform.Linux ? "Adds OpenSmash Launcher to your applications menu." : "A desktop shortcut that starts OpenSmash.";
             PaintOption(g, "opt:shortcuts", shortcutLabel, _optShortcuts, rx, y, rightW, 36 * s, shortcutTip);
@@ -240,12 +240,12 @@ public sealed partial class ClassicSurface
                     ? (_jobKind == "install" && !_jobDry ? "READY TO PLAY" : what + " FINISHED")
                     : what + " STOPPED";
             string sub = _running
-                ? (_jobKind == "bootstrap" ? "Setting up a private Python for the installer (one time, about 100 MB). Nothing is installed system-wide."
-                   : _jobKind == "update" ? "Getting the latest version of OpenSmash."
-                   : Finished ? "This takes about a minute."
-                   : "This takes from 30 minutes to a few hours. You can close the window: the next start goes on from where it stopped.")
+                ? (_jobKind == "bootstrap" ? "Setting up private Python environment (~100 MB, one-time)."
+                   : _jobKind == "update" ? "Downloading the latest release."
+                   : Finished ? "Reading game files and indexing update…"
+                   : "Building game modules. Progress is saved if you close this window.")
                 : _succeeded ? _status
-                : "Nothing that finished is lost. Fix the problem below, then resume.";
+                : "Completed steps are saved. Fix the error below and click Resume.";
             PaintHeader(g, W, "FIRST-TIME SETUP", title, sub);
 
             // Steps
@@ -346,7 +346,7 @@ public sealed partial class ClassicSurface
                     g.DrawPath(pen, p);
                 using (var b = new SolidBrush(ArtworkTheme.Bad)) g.FillRectangle(b, rx + 1, ey + 1, 3 * s, eh - 2);
                 using (var f = ArtworkTheme.Display(17 * s))
-                    ArtworkTheme.DrawText(g, "WHAT STOPPED IT", f, ArtworkTheme.Bad, rx + 20 * s, ey + 10 * s, rw - 40 * s, 22 * s);
+                    ArtworkTheme.DrawText(g, "SETUP FAILED", f, ArtworkTheme.Bad, rx + 20 * s, ey + 10 * s, rw - 40 * s, 22 * s);
                 using (var f = ArtworkTheme.Body(13 * s, true))
                     ArtworkTheme.DrawWrapped(g, _errMsg, f, ArtworkTheme.Text, rx + 20 * s, ey + 36 * s, rw - 40 * s, 34 * s);
                 using (var f = ArtworkTheme.Body(12.5f * s))
@@ -416,7 +416,7 @@ public sealed partial class ClassicSurface
             using (var f = ArtworkTheme.Body(13.5f * s))
                 ArtworkTheme.DrawText(g, Installed ? "Game files" : "First-time setup", f, ArtworkTheme.Muted, W - left - 260 * s, bottom - 14 * s, 260 * s, 22 * s, StringAlignment.Far);
             using (var f = ArtworkTheme.Body(12 * s))
-                ArtworkTheme.DrawText(g, "OpenSmash-Ultimate \u2014 native PC port", f, ArtworkTheme.Dim, W - left - 320 * s, bottom + 8 * s, 320 * s, 20 * s, StringAlignment.Far);
+                ArtworkTheme.DrawText(g, "OpenSmash-Ultimate \u2014 Dragoon", f, ArtworkTheme.Dim, W - left - 320 * s, bottom + 8 * s, 320 * s, 20 * s, StringAlignment.Far);
         }
 
         void PaintModal(Graphics g, int W, int H)

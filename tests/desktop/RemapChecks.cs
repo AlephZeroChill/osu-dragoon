@@ -103,7 +103,7 @@ static class RemapChecks
         Check(text.Contains("A = leftshoulder\nB = east\nZR = rightshoulder\n"), "remap: a capture per console button, in the same section");
         page.BeginCapture("X");
         now = now.AddSeconds(9); page.Poll();
-        Check(page.Capturing == null && page.Status.StartsWith("Nothing was pressed"), "remap: a capture gives up after 8 s");
+        Check(page.Capturing == null && page.Status.StartsWith("Timed out"), "remap: a capture gives up after 8 s");
         page.BeginCapture("X");
         Check(page.CancelCapture() && page.Capturing == null, "remap: Esc cancels a capture");
         page.Toggle("dpad_moves");

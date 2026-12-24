@@ -225,7 +225,7 @@ int rt_window_init(void) {
             height = (int)(height * fit);
         }
     }
-    window = SDL_CreateWindow("Super Smash Bros. Ultimate (native)", width, height,
+    window = SDL_CreateWindow("Super Smash Bros. Ultimate", width, height,
                               SDL_WINDOW_METAL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN);
     if (!window) {
         fprintf(stderr, "[gfx] cannot create the window: %s\n", SDL_GetError());

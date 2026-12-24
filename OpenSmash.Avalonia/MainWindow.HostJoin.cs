@@ -38,7 +38,7 @@ public sealed partial class MainWindow
             {
                 try { Directory.CreateDirectory(Path.GetDirectoryName(codeFile)!); File.WriteAllText(codeFile, code + "\n"); } catch (IOException) { }
                 if (await OpenSmash.Core.PrivatePlay.HostAnswersAsync(code)) break;
-                if ((await Warn("The host does not answer. Check the room code, and that the host's game is running.", "Join anyway", false)).go) break;
+                if ((await Warn("Could not reach host. Verify the room code and make sure the host is in-game.", "Join anyway", false)).go) break;
                 continue;
             }
             if (File.Exists(quietFile) || await Task.Run(OpenSmash.Core.PrivatePlay.RouterOpensPorts)) break;
@@ -84,7 +84,7 @@ public sealed partial class MainWindow
         {
             string typed = OpenSmash.Core.PrivatePlay.CleanCode(code.Text);
             if (OpenSmash.Core.OnlineSettings.IsRoomCode(typed)) window.Close(((bool, string)?)(false, typed));
-            else wrong.Text = UiLocale.Text("That is not a room code: it has 10 letters and digits, like XXXXX-XXXXX.");
+            else wrong.Text = UiLocale.Text("Invalid room code (expected 10 characters, e.g. XXXXX-XXXXX).");
         }
         join.Click += (_, _) => Join();
         code.KeyDown += (_, e) => { if (e.Key == Key.Enter) Join(); };
@@ -114,11 +114,11 @@ public sealed partial class MainWindow
         window.Opened += (_, _) => { if (lastCode != "") { code.Focus(); code.SelectAll(); } };
         foreach (Control c in new Control[]
         {
-            Words("Both start the game with your enabled mods: the host and the joiner need the same ones. Your mod list and settings stay as they are."),
-            Words("In the game: Local Wireless > Create a Room. The game copies your room code to give to friends."),
-            Words("The code contains your internet address: share it only with people you trust."),
+            Words("Both players must use the same enabled mods."),
+            Words("In-game: Local Wireless > Create a Room. Your room code is copied automatically."),
+            Words("The code contains your IP address — share it only with people you trust."),
             host,
-            Words("Type or paste the host's room code. In the game: Local Wireless > Rooms List, then the host's room."),
+            Words("Enter the host's room code, then go to Local Wireless > Rooms List in-game."),
             entry, wrong, join
         }) rows.Children.Add(c);
         return await window.ShowDialog<(bool, string)?>(this);

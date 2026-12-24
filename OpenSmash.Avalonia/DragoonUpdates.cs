@@ -172,7 +172,7 @@ public sealed partial class MainWindow
                     _dragoonRelease = new DragoonRelease(tag, commit, asset.Value.Name, asset.Value.Url, asset.Value.Sha256, asset.Value.Sha256Url);
                     _updateStatus = "available";
                     behind = 1;
-                    message = $"Binary release {tag} is available ({asset.Value.Name}). Your save, mods and settings stay.";
+                    message = $"Release {tag} is available ({asset.Value.Name}). Your saves, mods, and settings are preserved.";
                 }
             }
         }

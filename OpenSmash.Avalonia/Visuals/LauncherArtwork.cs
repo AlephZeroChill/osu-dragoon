@@ -13,7 +13,7 @@ public sealed partial class ClassicSurface
                 var vs = g.Save();
                 g.TranslateTransform(40 * s, H / 2f);
                 g.RotateTransform(-90);
-                ArtworkTheme.Label(g, "NATIVE / PC / OPEN SOURCE", FM(12 * s), A(ArtworkTheme.Dim), -300 * s, -8 * s, 16 * s, 6 * s, StringAlignment.Center, 600 * s);
+                ArtworkTheme.Label(g, "DRAGOON / PC / OPEN SOURCE", FM(12 * s), A(ArtworkTheme.Dim), -300 * s, -8 * s, 16 * s, 6 * s, StringAlignment.Center, 600 * s);
                 g.Restore(vs);
                 PopFade(g, st);
             }
@@ -25,7 +25,7 @@ public sealed partial class ClassicSurface
                 bool lit = Now % 1.6 < 0.8;
                 using (var b = new SolidBrush(A(Color.FromArgb(lit ? 255 : 51, ArtworkTheme.Accent))))
                     g.FillPolygon(b, new[] { new PointF(left + 3 * s, ky + 4 * s), new PointF(left + 11 * s, ky + 4 * s), new PointF(left + 8 * s, ky + 12 * s), new PointF(left, ky + 12 * s) });
-                string kicker = $"{(Project?.IsDragoon == true ? "DRAGOON RUNTIME" : "NATIVE RUNTIME")}  \u00B7  GAME {(_version != "" ? _version : "?")}  \u00B7  {PlatformCaption}";
+                string kicker = $"{(Project?.IsDragoon == true ? "DRAGOON RUNTIME" : "PC RUNTIME")}  \u00B7  GAME {(_version != "" ? _version : "?")}  \u00B7  {PlatformCaption}";
                 ArtworkTheme.Label(g, kicker, FM(13 * s), A(ArtworkTheme.Muted), left + 21 * s, ky, kh, 13 * s * 0.14f);
                 PopFade(g, st);
             }
@@ -41,8 +41,8 @@ public sealed partial class ClassicSurface
                 var st = PushFade(g, Up(t, 0.9f), 24 * s);
                 DrawRich(g, new[]
                 {
-                    (Project?.IsDragoon == true ? "Compiled as it runs, not emulated. " : "Built natively, not emulated. ", FB(19 * s, true), ArtworkTheme.Text),
-                    ($"Super Smash Bros. Ultimate as a real {PlatformName} program, {(Project?.IsDragoon == true ? "run" : "built on this PC")} from your own copy.", FB(19 * s), ArtworkTheme.Muted),
+                    ("Dragoon JIT. ", FB(19 * s, true), ArtworkTheme.Text),
+                    ("What if OpenSmash-Ultimate wasn't a recomp?", FB(19 * s), ArtworkTheme.Muted),
                 }, left, 420 * s, 600 * s, 30 * s);
                 PopFade(g, st);
             }
