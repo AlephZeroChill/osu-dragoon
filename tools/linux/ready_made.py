@@ -191,6 +191,9 @@ def build_program(tree, work, env, commit=None, tag=None, repo=None):
     os.makedirs(os.path.join(out, "lib"))
     for name in ("ssbu", "ssbu.syms", "isa.txt", "lib/libdxvk_d3d11.so.0", "lib/libdxvk_dxgi.so.0"):
         shutil.copy2(os.path.join(made, name), os.path.join(out, name))
+    glslang_so = os.path.join(made, "libssbu_glslang.so")
+    if os.path.isfile(glslang_so):
+        shutil.copy2(glslang_so, os.path.join(out, "libssbu_glslang.so"))
     run([sys.executable, "-c", "import sys, shader_aot; shader_aot.build_tool(sys.argv[1])", os.path.join(out, "shaderaot")], cwd=tool, **env)
     with open(os.path.join(out, dragoon.NOTE), "w") as f:   # (its folder here has no git to ask)
         f.write(f"Dragoon {git(dragoon.folder(), 'rev-parse', '--short', 'HEAD')}\n")
@@ -208,6 +211,7 @@ def build_launcher(tree, work, env):
 
 def build(tree, work, commit=None, tag=None, repo=None):
     env = {"SSBU_LINUX_TOOLCHAIN": T.TOOLCHAIN, "SSBU_DRAGOON_DIR": os.path.join(tree, DRAGOON), "SSBU_ISA": "avx2",
+           "SSBU_GLSLANG_DIR": os.path.join(T.TOOLCHAIN, "glslang"),
            "GIT_CEILING_DIRECTORIES": work, "PYTHONDONTWRITEBYTECODE": "1"}
     with ThreadPoolExecutor() as pool:
         jobs = [pool.submit(build_program, tree, work, env, commit, tag, repo),

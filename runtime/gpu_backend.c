@@ -51,11 +51,7 @@ static BOOL CALLBACK choose(PINIT_ONCE o, PVOID p, PVOID *c) {
     (void)o; (void)p; (void)c;
     const GfxBackend *b = &D3D11;
     int asked = display_renderer();
-#ifdef _WIN32
     int automatic = asked == RENDERER_DEFAULT;   /* (auto: Vulkan on an AMD, NVIDIA or Intel card) */
-#else
-    int automatic = 0;
-#endif
     char why[600];
 #ifdef _WIN32
     if (automatic) {   /* (the card Direct3D 11 would take, through DXGI: on another vendor's, Vulkan is not even loaded) */
@@ -82,7 +78,6 @@ static BOOL CALLBACK choose(PINIT_ONCE o, PVOID p, PVOID *c) {
         if (v) { b = v; gfx_renderer_chosen(RENDERER_VULKAN, NULL); }
         else gfx_renderer_chosen(RENDERER_DEFAULT, why);
     }
-#ifdef _WIN32
     /* (#665) SSBU_VK_WARM_ONLY=1 is tools/shader_aot.py's windowless start that fills the driver's Vulkan pipeline cache
      * (gpu_vk.c vk_warm_only_run). Drawing with Direct3D 11 it has nothing to make, and it ran on as a headless game for
      * up to an hour, holding a GameCube adapter, the shader preparation waiting on it: it ends here, code 0 with no
@@ -95,7 +90,6 @@ static BOOL CALLBACK choose(PINIT_ONCE o, PVOID p, PVOID *c) {
             ExitProcess(0);
         }
     }
-#endif
     /* (pointer by pointer: each is one aligned store, so a thread reading the table meanwhile sees
      * a starter, which waits for the choice, or the chosen back end's function) */
     void *const *from = (void *const *)b;

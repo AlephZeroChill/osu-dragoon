@@ -29,27 +29,36 @@ import zipfile
 TOOLS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, TOOLS)
 ROOT = os.path.dirname(TOOLS)
+LINUX = sys.platform.startswith("linux")
 DIR = os.environ.get("SSBU_GLSLANG_DIR") or os.path.join(ROOT, "deps", "glslang")
 VERSION = "16.6.0"
-ASSET = f"glslang-{VERSION}-windows-x86_64-release.zip"
+ASSET_WIN = f"glslang-{VERSION}-windows-x86_64-release.zip"
+ASSET_LINUX = f"glslang-{VERSION}-linux-x86_64-release.zip"
+ASSET = ASSET_LINUX if LINUX else ASSET_WIN
 URL = f"https://github.com/KhronosGroup/glslang/releases/download/{VERSION}/{ASSET}"
-SHA256 = "82bf434e69b9bb4829de7e2b4bc2c5e7a7861e53d66cf75e5cc70f5f694a8d9b"
+SHA256_WIN = "82bf434e69b9bb4829de7e2b4bc2c5e7a7861e53d66cf75e5cc70f5f694a8d9b"
+SHA256_LINUX = "a3fc4f083b1793eb53e55fa3577ac9649ffbe0340715e30d116290fb5382393f"
+SHA256 = SHA256_LINUX if LINUX else SHA256_WIN
 INCLUDE = os.path.join(DIR, "include")
 LIBDIR = os.path.join(DIR, "lib")
-LIBS = ("glslang.lib", "glslang-default-resource-limits.lib", "SPIRV-Tools-opt.lib", "SPIRV-Tools.lib")
+LIBS_WIN = ("glslang.lib", "glslang-default-resource-limits.lib", "SPIRV-Tools-opt.lib", "SPIRV-Tools.lib")
+LIBS_LINUX = ("libglslang.a", "libglslang-default-resource-limits.a", "libSPIRV-Tools-opt.a", "libSPIRV-Tools.a")
+LIBS = LIBS_LINUX if LINUX else LIBS_WIN
 SHIM = os.path.join(TOOLS, "glslang_shim.c")
 STL_FALLBACK = os.path.join(TOOLS, "glslang_stl_fallback.c")
 STL_MISSING = "__std_find_first_of_trivial_pos_"
 HEADERS = [os.path.join(ROOT, "runtime", "gpu_spirv.h")]
 DLL_NAME = "ssbu_glslang.dll"
+SO_NAME = "libssbu_glslang.so"
+LIB_NAME = SO_NAME if LINUX else DLL_NAME
 # what the DLL links of the C runtime besides the static libraries the program uses (deps\msvc keeps
 # them since tools/msvc_deps.py's VC_LIBS names them; Visual Studio always has them)
 DLL_CRT = ("msvcrt.lib", "msvcprt.lib", "vcruntime.lib", "ucrt.lib")
 
 
 def have():
-    """glslang's release is unpacked (what the DLL is built from)."""
-    return os.path.isfile(os.path.join(LIBDIR, "glslang.lib")) and \
+    """glslang's release is unpacked (what the shared library is built from)."""
+    return os.path.isfile(os.path.join(LIBDIR, LIBS[0])) and \
         os.path.isfile(os.path.join(INCLUDE, "glslang", "Include", "glslang_c_interface.h"))
 
 
@@ -104,13 +113,45 @@ def dll_current(dll):
     if not os.path.isfile(dll):
         return False
     t = os.path.getmtime(dll)
-    return all(os.path.getmtime(p) < t for p in [SHIM, STL_FALLBACK, *HEADERS, *(os.path.join(LIBDIR, n) for n in LIBS)])
+    inputs = [SHIM, *HEADERS, *(os.path.join(LIBDIR, n) for n in LIBS)]
+    if not LINUX:
+        inputs.append(STL_FALLBACK)
+    return all(os.path.getmtime(p) < t for p in inputs)
+
+
+def _build_linux(so, log=print):
+    """libssbu_glslang.so at `so`, exporting only the three shim functions (all glslang/SPIRV-Tools symbols hidden)."""
+    linux_dir = os.path.join(TOOLS, "linux")
+    if linux_dir not in sys.path:
+        sys.path.insert(0, linux_dir)
+    import toolchain as T
+    os.makedirs(os.path.dirname(os.path.abspath(so)), exist_ok=True)
+    new = so + ".new"
+    cmd = [T.CLANG, *T.TARGET, "-O2", "-fPIC", "-shared", "-fvisibility=hidden", "-w",
+           "-I", INCLUDE, SHIM,
+           *(os.path.join(LIBDIR, n) for n in LIBS_LINUX),
+           "-fuse-ld=lld", "-Wl,--exclude-libs,ALL", "-Wl,-z,noexecstack",
+           "-lstdc++", "-lm", "-lpthread", "-o", new]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if not r.returncode and os.path.isfile(new):
+        os.replace(new, so)
+        log(f"  {SO_NAME}: {os.path.relpath(so, ROOT) if so.startswith(ROOT) else so}")
+        return True
+    try:
+        if os.path.isfile(new):
+            os.remove(new)
+    except OSError:
+        pass
+    log(f"  {SO_NAME} could not be built:\n{(r.stdout + r.stderr)[-2000:]}")
+    return False
 
 
 def build(dll, log=print):
-    """ssbu_glslang.dll at `dll` (made again when the shim, the binding map or glslang changed)."""
+    """ssbu_glslang.dll (Windows) or libssbu_glslang.so (Linux) at `dll`."""
     if dll_current(dll):
         return True
+    if LINUX and dll.endswith(".so"):
+        return _build_linux(dll, log=log)
     import cc
     os.makedirs(os.path.dirname(os.path.abspath(dll)), exist_ok=True)
     obj_dir = os.path.join(os.path.dirname(os.path.abspath(dll)), "glslang_obj")
@@ -215,26 +256,27 @@ def fetch_prebuilt(dll, get=None, log=print):
 
 
 def ensure(dll, zip_path=None, log=print, get=None):
-    """For tools/build_game.py: the prebuilt DLL of this source (no compiler needed), else fetch() and build();
+    """For tools/build_game.py and Linux builds: the prebuilt DLL on Windows, else fetch() and build();
     False (said) when both fail."""
-    try:
-        if fetch_prebuilt(dll, get=get, log=log):
-            return True
-    except Exception as e:   # (offline, or no release for this source yet: built here instead)
-        log(f"  (no prebuilt {DLL_NAME}: {e}; building it here)")
+    if not (LINUX and dll.endswith(".so")):
+        try:
+            if fetch_prebuilt(dll, get=get, log=log):
+                return True
+        except Exception as e:   # (offline, or no release for this source yet: built here instead)
+            log(f"  (no prebuilt {DLL_NAME}: {e}; building it here)")
     try:
         fetch(zip_path, log)
         return build(dll, log)
-    except (SystemExit, Exception) as e:   # (never fatal to the game's build: Direct3D 11 draws without it)
-        log(f"  glslang could not be set up ({e}): Vulkan will have no shader translator, so Direct3D 11 draws. "
-            "Run python tools\\glslang_lib.py to see why.")
+    except (SystemExit, Exception) as e:   # (never fatal to the game's build: fallback draws without it)
+        log(f"  glslang could not be set up ({e}): Vulkan will use vkd3d-shader or fall back to Direct3D 11.")
         return False
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     ap.add_argument("--zip", help="a copy of " + ASSET + " already on this PC")
-    ap.add_argument("--out", default=os.path.join(ROOT, "build", DLL_NAME), help="the DLL to make")
+    default_out = os.path.join(ROOT, "build-linux" if LINUX else "build", LIB_NAME)
+    ap.add_argument("--out", default=default_out, help="the shared library to make")
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--key", action="store_true", help="the prebuilt release's tag for this source")
     a = ap.parse_args()

@@ -1624,6 +1624,15 @@ static void on_fault(int sig, siginfo_t *si, void *ucv) {
     out("\n");
     if (rt_romfs_warning[0]) out("%s\n", rt_romfs_warning);   /* (hle_fs.c: wrong game data can be the cause) */
     out("host pc %#llx (thread %d %s):\n", pc, (int)me, rt_thread_description(me));
+#ifndef __APPLE__
+    if (rt_crash_module_hook) {
+        Dl_info di;
+        if (dladdr((void *)(uintptr_t)pc, &di) && di.dli_fname) {
+            const char *s = strrchr(di.dli_fname, '/');
+            rt_crash_module_hook(s ? s + 1 : di.dli_fname);
+        }
+    }
+#endif
     host_frame("  ", (void *)pc);
     for (int i = from + 1; i < n && i < from + 24; i++) host_frame("  host frame ", frames[i]);
     gfx_report_compiles(out_line);   /* (a fault in the shader compiler names the program) */

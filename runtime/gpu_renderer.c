@@ -34,12 +34,10 @@ void gfx_renderer_chosen(int renderer, const char *why) {
 }
 
 int gfx_renderer_start(void *window) {
-#ifdef _WIN32
     if (display_renderer() == RENDERER_DEFAULT && tried) {   /* (auto: gpu_backend.c's choice tried Vulkan) */
         fprintf(stderr, "[gfx] renderer = auto: %s. " DEFAULT_WORDS " draws\n", failed);
         return drawing = RENDERER_DEFAULT;
     }
-#endif
     if (display_renderer() != RENDERER_VULKAN) return drawing = RENDERER_DEFAULT;
     if (tried) {   /* (the Vulkan back end could not start: Direct3D 11 is starting instead) */
         fprintf(stderr, "[gfx] renderer = vulkan: the Vulkan back end cannot start here: %s. " DEFAULT_WORDS " draws\n", failed);

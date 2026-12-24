@@ -17,10 +17,8 @@ typedef enum { RENDERER_DEFAULT = 0, RENDERER_VULKAN = 1, RENDERER_D3D11 = 2 } R
 
 #if defined(__APPLE__)
 #define RENDERER_DEFAULT_NAME "metal"
-#elif defined(_WIN32)
-#define RENDERER_DEFAULT_NAME "auto"
 #else
-#define RENDERER_DEFAULT_NAME "dxvk"
+#define RENDERER_DEFAULT_NAME "auto"
 #endif
 
 static inline int renderer_lower_eq(const char *a, const char *b) {
@@ -41,10 +39,10 @@ static inline int renderer_parse(const char *v) {
     for (unsigned i = 0; i < sizeof DEFAULTS / sizeof *DEFAULTS; i++)
         if (renderer_lower_eq(v, DEFAULTS[i])) return RENDERER_DEFAULT;
     for (unsigned i = 0; i < sizeof D3D11 / sizeof *D3D11; i++)
-#ifdef _WIN32
+#ifndef __APPLE__
         if (renderer_lower_eq(v, D3D11[i])) return RENDERER_D3D11;
 #else
-        if (renderer_lower_eq(v, D3D11[i])) return RENDERER_DEFAULT;   /* (Linux: DXVK's Direct3D 11 is the default) */
+        if (renderer_lower_eq(v, D3D11[i])) return RENDERER_DEFAULT;
 #endif
     if (renderer_lower_eq(v, "vulkan") || renderer_lower_eq(v, "vk")) return RENDERER_VULKAN;
     return -1;

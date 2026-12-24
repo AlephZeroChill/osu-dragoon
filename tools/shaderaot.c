@@ -64,7 +64,7 @@ static unsigned long long clock_ms(void) {
 #endif
 
 #include "../runtime/gpu_shader_cache.h"
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
 #include "../runtime/gpu_spirv.h"
 #endif
 
@@ -184,7 +184,7 @@ static int spirv_only; /* --spirv-only: no DXBC is compiled (serve mode) */
 static inline unsigned spv_version(void) { return SHADER_CACHE_SPV_VERSION + (shader_exact_f16() ? SHADER_CACHE_SPV_EXACT_F16 : 0); }
 enum { SPV_OFF, SPV_EXISTING, SPV_MADE, SPV_TABLES, SPV_FAILED };
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
 /* A key's SPIR-V, if its file is not there yet: the program in the glslang dialect (gpu_vk.c's
  * find_shader), through glslang, written dated as not yet used. file_hash: the cache's (an
  * alpha-tested variant's salted one). */
@@ -212,7 +212,7 @@ static int spirv_to(Program *p, int stage, u32 vs_outputs, int alpha, u64 file_h
     snprintf(tmp, sizeof tmp, "%s.%lu.tmp", path, process_id());
     FILE *f = fopen(tmp, "wb");
     size_t wrote = f ? fwrite(spv.code, 1, spv.size, f) : 0;
-    if (f && (fclose(f) || wrote != spv.size)) { DeleteFileA(tmp); f = NULL; }
+    if (f && (fclose(f) || wrote != spv.size)) { remove(tmp); f = NULL; }
     spirv_free(&spv);
     if (!f) {
         count.spirv_failed++;
@@ -226,7 +226,7 @@ static int spirv_to(Program *p, int stage, u32 vs_outputs, int alpha, u64 file_h
 #else
 static int spirv_to(Program *p, int stage, u32 vs_outputs, int alpha, u64 file_hash, const char *name, const char *dir) {
     (void)p; (void)stage; (void)vs_outputs; (void)alpha; (void)file_hash; (void)name; (void)dir;
-    return SPV_OFF;   /* (glslang's library is made for Windows only) */
+    return SPV_OFF;
 }
 #endif
 
@@ -345,7 +345,7 @@ static int serve_keys(Program *prog, u32 total, const char *dir) {
 }
 
 int main(int argc, char **argv) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     if (argc == 2 && !strcmp(argv[1], "--spirv-version")) {
         char why[300];
         if (!spirv_have_glslang(why, sizeof why)) { fprintf(stderr, "%s\n", why); return 3; }
@@ -383,14 +383,14 @@ int main(int argc, char **argv) {
         else { fprintf(stderr, "unknown argument %s\n", argv[a]); return 2; }
     }
     if (!parts || part >= parts) { fprintf(stderr, "bad part %u of %u\n", part, parts); return 2; }
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     if (spirv && !dry) {
         char why[300];
         spirv_on = spirv_have_glslang(why, sizeof why);
         if (!spirv_on) fprintf(stderr, "--spirv: %s: no SPIR-V is made\n", why);
     }
 #else
-    if (spirv) fprintf(stderr, "--spirv: glslang's library is made for Windows only: no SPIR-V is made\n");
+    if (spirv) fprintf(stderr, "--spirv: glslang's library is not built for this system: no SPIR-V is made\n");
 #endif
     FILE *f = fopen(argv[1], "rb");
     if (!f) { fprintf(stderr, "cannot open %s\n", argv[1]); return 1; }

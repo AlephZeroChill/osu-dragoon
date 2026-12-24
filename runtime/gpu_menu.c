@@ -1151,22 +1151,13 @@ static void build(void)
 #endif
 #ifndef __APPLE__
         r = add(R_RENDERER, K_CHOICE, W_RESTART, "Renderer",
-#ifdef _WIN32
                 "auto: Vulkan on an AMD, NVIDIA or Intel card (no first-use stutter there), Direct3D 11 on any other. direct3d11 or vulkan: that one on any card."
-                " If Vulkan cannot start (its shaders come from ssbu_glslang.dll beside the game, which needs the Visual C++ runtime), or"
-                " stopped the game in its first seconds twice in a row, or lost the graphics device with this driver, Direct3D 11 draws and the log says why."
-#else
-                "DXVK: Direct3D 11 on Vulkan, the renderer the game is played and tested with. Vulkan: in development; until it can draw the game, "
-                "the game checks Vulkan at its start, says what it found in its log, and draws as before."
-#endif
-                );
+                " If Vulkan cannot start, or stopped the game in its first seconds twice in a row, or lost the graphics device with this driver, Direct3D 11 draws and the log says why.");
         snprintf(r->value, sizeof r->value, "%s", renderer_name(ds.renderer));
-#ifdef _WIN32
         /* (auto says which one it picked: a player on an NVIDIA card read "auto" as Vulkan, 2026-11-10. Only while the
          * setting is the one this start began with: display_renderer() is what the renderer was chosen from.) */
         if (ds.renderer == RENDERER_DEFAULT && display_renderer() == RENDERER_DEFAULT)
             snprintf(r->value, sizeof r->value, "auto (%s)", gfx_renderer() == RENDERER_VULKAN ? "Vulkan" : "Direct3D 11");
-#endif
         note_env(r, "SSBU_RENDERER");
 #endif
         break;
@@ -1950,14 +1941,10 @@ static void change(const Row *row, int dir)
         break;
     }
     case R_RENDERER:
-    { /* the system's own (Windows: auto), then vulkan; on Windows direct3d11 too */
-#ifdef _WIN32
+    { /* auto, direct3d11, vulkan (macOS has no Renderer row) */
         static const int ORDER[] = {RENDERER_DEFAULT, RENDERER_D3D11, RENDERER_VULKAN};
         int at = ds.renderer == RENDERER_D3D11 ? 1 : ds.renderer == RENDERER_VULKAN ? 2 : 0;
         int next = ORDER[cycle(at, 3, dir)];
-#else
-        int next = cycle(ds.renderer == RENDERER_VULKAN, 2, dir) ? RENDERER_VULKAN : RENDERER_DEFAULT;
-#endif
         set_display("renderer", renderer_name(next));
         set_display("renderer_menu", renderer_name(next)); /* (#429: kept over an older launcher's renderer = d3d11: gpu_display.c) */
         display_set_renderer(next); /* (shown now; the renderer is chosen at the next start) */

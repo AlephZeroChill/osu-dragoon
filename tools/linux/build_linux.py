@@ -60,7 +60,8 @@ GEN = os.path.join(OUT, "gen")
 
 RUNTIME_INCLUDES = ["-I", os.path.join(RUNTIME, "linux", "include"), "-I", os.path.join(DXVK_INCLUDE, "windows"),
                     "-I", os.path.join(DXVK_INCLUDE, "directx"), "-I", os.path.join(SYSROOT, "usr", "include", "SDL2"),
-                    "-I", os.path.join(VKD3D_SRC, "include"), "-I", GEN]
+                    "-I", os.path.join(VKD3D_SRC, "include"), "-I", os.path.join(REPO, "third_party", "vulkan-headers", "include"),
+                    "-I", GEN]
 # Newer compilers (clang 21+, GCC 14+) make some long-standing warnings errors: a 0.6.0 source that passed
 # CI's clang 18 stopped Steam Deck and CachyOS players' builds (0.6.1: hle_rb_state.c, long long * for
 # Linux's LONG64 *, which is long *). Kept warnings here (toolchain.py's -w hides them), so that a compiler
@@ -69,7 +70,8 @@ RUNTIME_INCLUDES = ["-I", os.path.join(RUNTIME, "linux", "include"), "-I", os.pa
 RUNTIME_LENIENT = ["-Wno-error=incompatible-pointer-types", "-Wno-error=int-conversion",
                    "-Wno-error=implicit-function-declaration", "-Wno-error=incompatible-function-pointer-types",
                    "-Wno-error=implicit-int", "-Wno-unknown-warning-option"]
-RUNTIME_DEFINES = ["-D_GNU_SOURCE", "-D_REENTRANT", "-DSSBU_HAVE_OPUS", "-DSSBU_HAVE_VPX", "-DSSBU_HAVE_SDL2"] + RUNTIME_LENIENT
+RUNTIME_DEFINES = ["-D_GNU_SOURCE", "-D_REENTRANT", "-DSSBU_HAVE_OPUS", "-DSSBU_HAVE_VPX", "-DSSBU_HAVE_SDL2",
+                   "-DSSBU_HAVE_VULKAN", "-DSSBU_HAVE_VKD3D"] + RUNTIME_LENIENT
 # --game-dll (tools/game_dll.py): the game's modules in LIBRARY, which the program's runtime, compiled to
 # (game_dll.DEFINE), loads; the library's objects of its own in LIBRARY_OBJ. A shared library's code is
 # position-independent (-fPIC, after toolchain.py's -fno-pic: the last one counts), and the game's
@@ -505,6 +507,8 @@ def link():
     if HOST_LINUX:   # (the commit it is built from, for its log and reports, as tools/recomp.py's link does)
         import build_commit
         build_commit.record(exe)
+        import glslang_lib
+        glslang_lib.ensure(os.path.join(OUT, glslang_lib.SO_NAME))
     if DRAGOON:
         dragoon.write_note(DRAGOON_NOTE)
     print(f"linked {len(objs)} objects into {exe} ({os.path.getsize(exe) / 1048576:,.0f} MB) in {time.time() - t0:,.0f}s")

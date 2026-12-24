@@ -14,7 +14,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
 #include <windows.h>
+#define SHIM_EXPORT __declspec(dllexport)
+#else
+#include <pthread.h>
+#define SHIM_EXPORT __attribute__((visibility("default")))
+#endif
 
 #include <glslang/Include/glslang_c_interface.h>
 #include <glslang/build_info.h>
@@ -22,30 +28,38 @@
 
 #include "../runtime/gpu_spirv.h"
 
+#ifdef _WIN32
 static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
 static BOOL CALLBACK start(PINIT_ONCE o, PVOID arg, PVOID *ctx) {
     (void)o; (void)arg; (void)ctx;
     return glslang_initialize_process() != 0;
 }
+static int shim_init(void) { return InitOnceExecuteOnce(&once, start, NULL, NULL) != 0; }
+#else
+static pthread_once_t once = PTHREAD_ONCE_INIT;
+static int once_ok;
+static void start(void) { once_ok = glslang_initialize_process() != 0; }
+static int shim_init(void) { pthread_once(&once, start); return once_ok; }
+#endif
 
-__declspec(dllexport) void ssbu_spirv_free(uint32_t *words) { free(words); }
+SHIM_EXPORT void ssbu_spirv_free(uint32_t *words) { free(words); }
 
 /* What made the SPIR-V: this file's revision (bump SHIM_REVISION when what it asks of glslang or
  * rewrites in its SPIR-V changes) and glslang's version, as revision << 24 | major << 16 |
  * minor << 8 | patch. The cache's file names carry it (gpu_shader_cache.h's
  * shader_cache_file_spv), so another DLL never reads this one's files. Never 0. */
 #define SHIM_REVISION 1
-__declspec(dllexport) unsigned ssbu_glslang_version(void) {
+SHIM_EXPORT unsigned ssbu_glslang_version(void) {
     return (unsigned)SHIM_REVISION << 24 | (GLSLANG_VERSION_MAJOR & 0xFF) << 16 | (GLSLANG_VERSION_MINOR & 0xFF) << 8 | (GLSLANG_VERSION_PATCH & 0xFF);
 }
 
 /* stage: 0 vertex, 1 pixel, 2 compute (gpu_shader.h's SHADER_*). 1 and a malloc'd SPIR-V (free it with
  * ssbu_spirv_free; count in 32-bit words), or 0 with glslang's messages in log. */
-__declspec(dllexport) int ssbu_hlsl_to_spirv(int stage, const char *hlsl, uint32_t **words, size_t *count, char *log, size_t log_size) {
+SHIM_EXPORT int ssbu_hlsl_to_spirv(int stage, const char *hlsl, uint32_t **words, size_t *count, char *log, size_t log_size) {
     *words = NULL;
     *count = 0;
     if (log_size) log[0] = 0;
-    if (!InitOnceExecuteOnce(&once, start, NULL, NULL)) {
+    if (!shim_init()) {
         if (log_size) snprintf(log, log_size, "glslang could not start");
         return 0;
     }

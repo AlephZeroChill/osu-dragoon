@@ -18,6 +18,7 @@
 
 #include "display.h"
 #include "gpu_vulkan.h"
+#include "gpu_window.h"
 
 #ifndef SSBU_HAVE_VULKAN
 
@@ -193,12 +194,21 @@ int vk_probe(void *window, char *what, size_t size) {
     VkExtensionProperties *iext = calloc(next ? next : 1, sizeof *iext);
     if (!iext) { snprintf(what, size, "out of memory"); return 0; }
     vk.EnumerateInstanceExtensionProperties(NULL, &next, iext);
-    const char *want_ext[2];
+    const char *want_ext[16];
     uint32_t nwant = 0;
     int surfaces = 0;
 #ifdef _WIN32
     surfaces = has_extension(iext, next, VK_KHR_SURFACE_EXTENSION_NAME) && has_extension(iext, next, VK_KHR_WIN32_SURFACE_EXTENSION_NAME);
     if (surfaces) { want_ext[nwant++] = VK_KHR_SURFACE_EXTENSION_NAME; want_ext[nwant++] = VK_KHR_WIN32_SURFACE_EXTENSION_NAME; }
+#elif defined(__linux__)
+    if (window) {
+        unsigned n = 0;
+        if (rt_vk_instance_extensions(&n, want_ext, 16) && n > 0) {
+            surfaces = 1;
+            for (unsigned i = 0; i < n; i++) surfaces &= has_extension(iext, next, want_ext[i]);
+            if (surfaces) nwant = n;
+        }
+    }
 #endif
     free(iext);
     VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "OpenSmash", 1, "OpenSmash runtime", 1, VK_API_VERSION_1_1};
@@ -245,11 +255,20 @@ int vk_probe(void *window, char *what, size_t size) {
             goto done;
         }
     }
+#elif defined(__linux__)
+    if (window && surfaces && vk.GetPhysicalDeviceSurfaceSupportKHR && vk.DestroySurfaceKHR) {
+        if (!rt_vk_create_surface(inst, &surface)) {
+            snprintf(what, size, "SDL_Vulkan_CreateSurface on the game's window failed");
+            goto done;
+        }
+    }
 #endif
     if (window && surface == VK_NULL_HANDLE) {
         snprintf(what, size, "this Vulkan driver cannot draw into a window (no %s)",
 #ifdef _WIN32
                  VK_KHR_WIN32_SURFACE_EXTENSION_NAME
+#elif defined(__linux__)
+                 "SDL Vulkan surface extension"
 #else
                  "window surface support in this build"
 #endif

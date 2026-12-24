@@ -198,18 +198,11 @@ static const char DEFAULT_INI[] =
 #endif
 #ifndef __APPLE__
     "\n"
-#ifdef _WIN32
     "; renderer = auto | direct3d11 | vulkan\n"
     ";   auto:       Vulkan on an AMD, NVIDIA or Intel graphics card, Direct3D 11 on any other (and whenever Vulkan cannot\n"
     ";               start, or stopped the game in its first seconds twice in a row).\n"
-    ";   direct3d11: Direct3D 11 on any card.\n"
+    ";   direct3d11: Direct3D 11 on any card (through DXVK on Linux).\n"
     ";   vulkan:     Vulkan on any card (Direct3D 11 if it cannot start; the log says why).\n"
-#else
-    "; renderer = dxvk | vulkan\n"
-    ";   dxvk:   Direct3D 11 through DXVK, the renderer the game is played and tested with.\n"
-    ";   vulkan: the Vulkan renderer, in development. Until it can draw the game, the game checks Vulkan\n"
-    ";           on this PC at its start, says what it found in its log, and draws as before.\n"
-#endif
     "renderer = " RENDERER_DEFAULT_NAME "\n"
 #endif
     ;
@@ -271,10 +264,10 @@ static void parse_timer(const char *v, const char *where) {
     else fprintf(stderr, "[display] %s: timer is right, center, left or hidden, not '%s': right it is\n", where, v);
 }
 
-/* renderer = d3d11 | dxvk | metal (the system's own: renderer.h) | vulkan */
+/* renderer = auto | direct3d11 | vulkan (metal on macOS: renderer.h) */
 static void parse_renderer(const char *v, const char *where) {
     int r = renderer_parse(v);
-#ifdef _WIN32
+#ifndef __APPLE__
     if (r < 0) fprintf(stderr, "[display] %s: renderer is auto, direct3d11 or vulkan, not '%s': auto it is\n", where, v);
 #else
     if (r < 0) fprintf(stderr, "[display] %s: renderer is %s or vulkan, not '%s': %s it is\n", where, RENDERER_DEFAULT_NAME, v, RENDERER_DEFAULT_NAME);
@@ -766,6 +759,8 @@ void display_show_window(void) {
     if (InterlockedCompareExchange(&shown, 1, 0) != 0) return;
     PostMessageW(game_window, WM_DISPLAY_SHOW, 0, 0);
 }
+#else
+void display_show_window(void) {}
 #endif
 
 int display_take_size(unsigned *w, unsigned *h) {

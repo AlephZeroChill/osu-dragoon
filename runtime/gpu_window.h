@@ -13,6 +13,11 @@ void gfx_hotkey(int n);
 /* (Linux: linux/window.c) Starts SDL's video system without making a window, for --warm-shaders
  * (DXVK's native build presents through SDL). 1: started. */
 int rt_video_init(void);
+/* (Linux: linux/window.c) Vulkan instance extensions, surface creation, and drawable pixel size
+ * for the SDL window (supports both X11 and Wayland). */
+int rt_vk_instance_extensions(unsigned *count, const char **names, unsigned max_names);
+int rt_vk_create_surface(void *instance, void *surface_out);
+void rt_vk_drawable_size(unsigned *w, unsigned *h);
 /* Whether the game's window has the keyboard. */
 int gfx_window_focused(void);
 /* (rollback netplay, hle_rb_core.c) what a match's set-up waits for, after the window's title. */

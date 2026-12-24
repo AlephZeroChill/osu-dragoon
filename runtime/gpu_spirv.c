@@ -111,10 +111,17 @@ int spirv_from_dxbc(const void *dxbc, size_t size, int stage, SpirvCode *out, ch
 }
 #endif
 
-/* ---- glslang (ssbu_glslang.dll) ---------------------------------------------------------- */
+/* ---- glslang (ssbu_glslang.dll / libssbu_glslang.so) -------------------------------------- */
+#if defined(_WIN32) || defined(__linux__)
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#else
+#include <dlfcn.h>
+#include <limits.h>
+#include <pthread.h>
+#include <unistd.h>
+#endif
 
 typedef int (*HlslToSpirv)(int stage, const char *hlsl, unsigned **words, size_t *count, char *log, size_t log_size);
 typedef void (*SpirvWordsFree)(unsigned *words);
@@ -122,6 +129,8 @@ static HlslToSpirv glslang_compile;
 static SpirvWordsFree glslang_free;
 static unsigned glslang_version;
 static char glslang_why[300];
+
+#ifdef _WIN32
 static INIT_ONCE glslang_once = INIT_ONCE_STATIC_INIT;
 
 /* The DLL beside the program (not one found elsewhere on the search path). */
@@ -152,8 +161,48 @@ static BOOL CALLBACK glslang_load(PINIT_ONCE once, PVOID arg, PVOID *ctx) {
     return TRUE;
 }
 
+static void glslang_ensure(void) { InitOnceExecuteOnce(&glslang_once, glslang_load, NULL, NULL); }
+#else
+static pthread_once_t glslang_once = PTHREAD_ONCE_INIT;
+
+/* libssbu_glslang.so beside the program (or in lib/ beside it). */
+static void glslang_load(void) {
+    char exe[PATH_MAX], path[PATH_MAX + 64];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (n <= 0) { snprintf(glslang_why, sizeof glslang_why, "the program's folder is unknown"); return; }
+    exe[n] = 0;
+    char *slash = strrchr(exe, '/');
+    if (slash) *slash = 0;
+    else { exe[0] = '.'; exe[1] = 0; }
+    snprintf(path, sizeof path, "%s/libssbu_glslang.so", exe);
+    void *m = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!m) {
+        char libpath[PATH_MAX + 64];
+        snprintf(libpath, sizeof libpath, "%s/lib/libssbu_glslang.so", exe);
+        m = dlopen(libpath, RTLD_NOW | RTLD_LOCAL);
+    }
+    if (!m) {
+        const char *e = dlerror();
+        snprintf(glslang_why, sizeof glslang_why, "no libssbu_glslang.so beside the program (tools/glslang_lib.py makes it%s%s)",
+                 e ? ": " : "", e ? e : "");
+        return;
+    }
+    glslang_compile = (HlslToSpirv)dlsym(m, "ssbu_hlsl_to_spirv");
+    glslang_free = (SpirvWordsFree)dlsym(m, "ssbu_spirv_free");
+    if (!glslang_compile || !glslang_free) {
+        glslang_compile = NULL;
+        snprintf(glslang_why, sizeof glslang_why, "libssbu_glslang.so is not this program's (its functions are missing)");
+        return;
+    }
+    unsigned (*version)(void) = (unsigned (*)(void))dlsym(m, "ssbu_glslang_version");
+    if (version) glslang_version = version();
+}
+
+static void glslang_ensure(void) { pthread_once(&glslang_once, glslang_load); }
+#endif
+
 int spirv_have_glslang(char *err, size_t err_size) {
-    InitOnceExecuteOnce(&glslang_once, glslang_load, NULL, NULL);
+    glslang_ensure();
     if (!glslang_compile && err_size) snprintf(err, err_size, "%s", glslang_why);
     return glslang_compile != NULL;
 }
@@ -171,7 +220,7 @@ int spirv_from_hlsl(const char *hlsl, int stage, SpirvCode *out, char *err, size
         if (err_size && !*err) snprintf(err, err_size, "glslang made no SPIR-V");
         return 0;
     }
-    /* (copied: the DLL has a C runtime of its own, so its memory is given back to it) */
+    /* (copied: the library may have a C runtime of its own, so its memory is given back to it) */
     if (!(out->code = malloc(count * 4))) {
         glslang_free(words);
         if (err_size) snprintf(err, err_size, "out of memory");
@@ -184,7 +233,7 @@ int spirv_from_hlsl(const char *hlsl, int stage, SpirvCode *out, char *err, size
 }
 #else
 int spirv_have_glslang(char *err, size_t err_size) {
-    if (err_size) snprintf(err, err_size, "glslang's library is made for Windows only");
+    if (err_size) snprintf(err, err_size, "glslang's library is not built for this system");
     return 0;
 }
 

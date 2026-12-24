@@ -176,6 +176,8 @@ static int unseen(void) {
 }
 
 int rt_window_init(void) {
+    const char *warm_only = getenv("SSBU_VK_WARM_ONLY");
+    if (warm_only && !strcmp(warm_only, "1")) return 1;
     video_hints();
     SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0");   /* positional, as hle_pad.c expects */
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");   /* (controllers.ini's background = ... decides) */
@@ -285,4 +287,32 @@ void rt_window_loop(int every, void (*status)(void)) {
 void gfx_set_status(const char *text) {
     if (!window) return;
     SDL_SetWindowTitle(window, text && *text ? text : "Super Smash Bros. Ultimate (native)");
+}
+
+/* Vulkan surface helpers for runtime/gpu_vk.c and runtime/gpu_vulkan.c (supports X11 and Wayland). */
+int rt_vk_instance_extensions(unsigned *count, const char **names, unsigned max_names) {
+    if (!window || !count || !names) return 0;
+    unsigned n = 0;
+    if (!SDL_Vulkan_GetInstanceExtensions(window, &n, NULL) || !n || n > max_names) return 0;
+    if (!SDL_Vulkan_GetInstanceExtensions(window, &n, names)) return 0;
+    *count = n;
+    return 1;
+}
+
+int rt_vk_create_surface(void *instance, void *surface_out) {
+    if (!window || !instance || !surface_out) return 0;
+    VkSurfaceKHR s = 0;
+    if (!SDL_Vulkan_CreateSurface(window, (VkInstance)instance, &s)) {
+        fprintf(stderr, "[vulkan] SDL_Vulkan_CreateSurface failed: %s\n", SDL_GetError());
+        return 0;
+    }
+    *(VkSurfaceKHR *)surface_out = s;
+    return 1;
+}
+
+void rt_vk_drawable_size(unsigned *w, unsigned *h) {
+    int iw = 0, ih = 0;
+    if (window) SDL_Vulkan_GetDrawableSize(window, &iw, &ih);
+    if (w) *w = iw > 0 ? (unsigned)iw : 0;
+    if (h) *h = ih > 0 ? (unsigned)ih : 0;
 }

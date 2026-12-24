@@ -329,13 +329,11 @@ def build_tool(exe):
     import dragoon
     if os.path.exists(exe) and dragoon.shipped(ROOT):   # (it came with the program)
         return
-    sources = [os.path.join(ROOT, "tools", "shaderaot.c"), os.path.join(ROOT, "runtime", "gpu_shader.c")]
-    headers = [os.path.join(ROOT, "runtime", n) for n in ("host.h", "gpu_shader.h", "gpu_shader_cache.h")]
+    sources = [os.path.join(ROOT, "tools", "shaderaot.c"), os.path.join(ROOT, "runtime", "gpu_shader.c"),
+               os.path.join(ROOT, "runtime", "gpu_spirv.c")]
+    headers = [os.path.join(ROOT, "runtime", n) for n in ("host.h", "gpu_shader.h", "gpu_shader_cache.h", "gpu_spirv.h")]
     if LINUX:
         sources.append(os.path.join(ROOT, "runtime", "linux", "d3dcompile_vkd3d.c"))
-    else:   # (--spirv: the Vulkan back end's translator, through ssbu_glslang.dll beside the tool)
-        sources.append(os.path.join(ROOT, "runtime", "gpu_spirv.c"))
-        headers.append(os.path.join(ROOT, "runtime", "gpu_spirv.h"))
     if os.path.exists(exe) and os.path.getmtime(exe) > max(os.path.getmtime(p) for p in sources + headers):
         return
     os.makedirs(os.path.dirname(exe), exist_ok=True)
@@ -355,15 +353,14 @@ SPIRV = None   # (main: the start of the SPIR-V files' names, "g<version>.<libra
 
 
 def spirv_names(exe, log=print):
-    """Whether the tool can make the Vulkan back end's SPIR-V too (Windows: ssbu_glslang.dll beside it, which
-    the game's build puts in build\\ and tools/glslang_lib.py makes when deps/glslang is there): the start of
-    its files' names (shaderaot --spirv-version, "g<version>.<library>"), else None."""
-    if LINUX or os.environ.get("SSBU_AOT_SPIRV") == "0":
+    """Whether the tool can make the Vulkan back end's SPIR-V too (ssbu_glslang.dll / libssbu_glslang.so beside it):
+    the start of its files' names (shaderaot --spirv-version, "g<version>.<library>"), else None."""
+    if os.environ.get("SSBU_AOT_SPIRV") == "0":
         return None
     try:
         import glslang_lib
         if glslang_lib.have():
-            glslang_lib.build(os.path.join(os.path.dirname(exe), glslang_lib.DLL_NAME), log=lambda *_: None)
+            glslang_lib.build(os.path.join(os.path.dirname(exe), glslang_lib.LIB_NAME), log=lambda *_: None)
         r = subprocess.run([exe, "--spirv-version"], capture_output=True, text=True, timeout=60)
     except (OSError, SystemExit, subprocess.SubprocessError, ImportError):
         return None
@@ -791,13 +788,10 @@ def run_parts(exe, pack, cache, jobs):
 
 
 def spirv_first():
-    """SSBU_SHADER_SPIRV_FIRST (on unless 0; Windows, when the SPIR-V is made at all): Prepare Shaders in two passes.
-    First every key's SPIR-V alone (shaderaot --spirv-only: no fxc), which is all the Vulkan renderer reads - the
-    renderer of AMD, NVIDIA and Intel cards - then the graphics driver's own pipelines (pipeline_warm), then the DXBC
-    of every key, as before, for Direct3D 11. One pass made both files of a key together, the DXBC first: fxc is
-    nearly all of the time (71 min here, its two longest compiles 29 and 20 min), so a Vulkan player waited for
-    files the game never read."""
-    return bool(SPIRV) and not LINUX and os.environ.get("SSBU_SHADER_SPIRV_FIRST", "1").strip() != "0"
+    """SSBU_SHADER_SPIRV_FIRST (on unless 0; when the SPIR-V is made at all): Prepare Shaders in two passes.
+    First every key's SPIR-V alone (shaderaot --spirv-only: no fxc/vkd3d DXBC), which is all the Vulkan renderer reads -
+    then the graphics driver's own pipelines (pipeline_warm), then the DXBC of every key for Direct3D 11."""
+    return bool(SPIRV) and os.environ.get("SSBU_SHADER_SPIRV_FIRST", "1").strip() != "0"
 
 
 def spirv_keys(cache, spirv):
@@ -920,10 +914,10 @@ def pipeline_warm(cache, game=None, limit=3600.0):
     and after `limit` seconds whatever happens (a PC whose game does not draw with Vulkan ends at once). Done once
     for an exe path (PIPELINE_DONE). SSBU_SHADER_WARM=0: not at all; a game set to Direct3D 11: not either (#665,
     warm_strict). True when it finished."""
-    if LINUX or os.environ.get("SSBU_SHADER_WARM") == "0":
+    if os.environ.get("SSBU_SHADER_WARM") == "0":
         return False
     if os.environ.get("SSBU_AOT_BY_GAME"):
-        # (the game that waits for this tool holds the "game running" mutex: the windowless start would end at once
+        # (the game that waits for this tool holds the "game running" lock: the windowless start would end at once
         # with code 3 and be started again for the whole `limit`, the game waiting. Its own warm start makes them.)
         print("the graphics driver's pipelines: left to the game's own start (this run was started by the game)", flush=True)
         return False
@@ -931,7 +925,8 @@ def pipeline_warm(cache, game=None, limit=3600.0):
         print("the graphics driver's pipelines: left out, the game is set to draw with Direct3D 11 (display.ini's renderer)",
               flush=True)
         return False
-    game = os.path.abspath(game or os.path.join(ROOT, "build", "ssbu.exe"))
+    default_game = os.path.join(ROOT, "build-linux", "ssbu") if LINUX else os.path.join(ROOT, "build", "ssbu.exe")
+    game = os.path.abspath(game or default_game)
     marker = os.path.join(cache, PIPELINE_DONE)
     if not os.path.exists(game):
         return False
@@ -946,17 +941,18 @@ def pipeline_warm(cache, game=None, limit=3600.0):
     os.makedirs(data, exist_ok=True)
     env = dict(os.environ, SSBU_VK_WARM_ONLY="1", SSBU_HEADLESS="1", SSBU_ERROR_DIALOG="0", SDL_AUDIO_DRIVER="dummy",
                SSBU_VOLUME="0", SSBU_SKIP_MOVIES="1", SSBU_DATA_ROOT=data, SSBU_CWD=ROOT)
-    flags = getattr(subprocess, "IDLE_PRIORITY_CLASS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    popen_kw = ({"creationflags": getattr(subprocess, "IDLE_PRIORITY_CLASS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+                if os.name == "nt" else {"preexec_fn": lambda: os.nice(19)})
     print("the graphics driver's pipelines: made now, in the background, so the first matches do not wait for them "
           "(some minutes; it stops while the game runs)", flush=True)
     t0 = time.time()
     said = -1
     while time.time() - t0 < limit:
-        while game_running():
+        while game_running(cache):
             time.sleep(2.0)
         try:
             p = subprocess.Popen([game, os.path.join("dump", "modules")], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace", creationflags=flags)
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace", **popen_kw)
         except OSError as e:
             print(f"the graphics driver's pipelines: not made ({e})", flush=True)
             return False
@@ -1156,7 +1152,26 @@ def held(path):
 
 def game_waits(cache):
     """A game is waiting for the Vulkan renderer's shaders (it holds game_waits.lock: gpu_vk.c prep_main)."""
-    return os.name == "nt" and share_on() and held(os.path.join(cache, GAME_WAITS))
+    if not share_on():
+        return False
+    path = os.path.join(cache, GAME_WAITS)
+    if os.name == "nt":
+        return held(path)
+    if not os.path.exists(path):
+        return False
+    try:
+        import fcntl
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
 
 
 class PrepareLock:
@@ -1819,13 +1834,21 @@ EXACT_F16 = re.compile(r"#define SHADER_CACHE_SPV_EXACT_F16 (\d+)")
 
 def spirv_expected(root=ROOT, exact=None):
     """The start of the SPIR-V files' names the built game reads, "g<version>.<library>" (runtime/gpu_shader_cache.h's
-    shader_cache_file_spv), or None: no build\\ssbu_glslang.dll (no SPIR-V), or a header or DLL this can't read. The
-    library is asked of the DLL as the game asks it (gpu_spirv.c: ssbu_glslang_version, 0 for a DLL without it)."""
+    shader_cache_file_spv), or None: no glslang shared library, or a header or library this can't read. The
+    library is asked as the game asks it (gpu_spirv.c: ssbu_glslang_version, 0 for a library without it)."""
     import ctypes
-    dll = os.path.join(root, "build", "ssbu_glslang.dll")
+    if os.name == "nt":
+        candidates = [os.path.join(root, "build", "ssbu_glslang.dll")]
+    elif sys.platform.startswith("linux"):
+        candidates = [os.path.join(root, "build-linux", "libssbu_glslang.so"),
+                      os.path.join(root, "build-linux", "lib", "libssbu_glslang.so"),
+                      os.path.join(root, "build-linux-dragoon", "libssbu_glslang.so")]
+    else:
+        candidates = []
+    dll = next((p for p in candidates if os.path.exists(p)), None)
     try:
         text = open(os.path.join(root, "runtime", "gpu_shader_cache.h"), encoding="utf-8").read()
-        lib = ctypes.CDLL(dll) if os.name == "nt" and os.path.exists(dll) else None
+        lib = ctypes.CDLL(dll) if dll else None
     except OSError:
         return None
     spv, version = SPV_VERSION.search(text), re.search(r"#define SHADER_CACHE_VERSION (\d+)", text)

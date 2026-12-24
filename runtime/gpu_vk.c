@@ -26,9 +26,22 @@
 
 #include "gpu_vk.h"
 
-#if defined(SSBU_HAVE_VULKAN) && defined(_WIN32)
+#if defined(SSBU_HAVE_VULKAN) && (defined(_WIN32) || defined(__linux__))
 #define COBJMACROS
 #include <dxgi.h>
+#ifndef _WIN32
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/file.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include "display.h"
 #include "gpu_aspect.h"
@@ -48,16 +61,23 @@
 #include "pad.h"
 
 #define VK_NO_PROTOTYPES
+#ifdef _WIN32
 #define VK_USE_PLATFORM_WIN32_KHR
+#endif
 #include <vulkan/vulkan.h>
 
 extern u64 gfx_stat_clears, gfx_stat_presented, gfx_stat_blits;   /* (gpu_d3d11.c's counters, printed by host.c: either back end counts) */
 
 /* ---- the Vulkan functions used ------------------------------------------------------------ */
+#ifdef _WIN32
+#define VK_INSTANCE_FUNCS_PLATFORM(X) X(CreateWin32SurfaceKHR)
+#else
+#define VK_INSTANCE_FUNCS_PLATFORM(X)
+#endif
 #define VK_INSTANCE_FUNCS(X) X(DestroyInstance) X(EnumeratePhysicalDevices) X(GetPhysicalDeviceProperties) \
     X(GetPhysicalDeviceFeatures) X(GetPhysicalDeviceQueueFamilyProperties) X(GetPhysicalDeviceMemoryProperties) \
     X(GetPhysicalDeviceFormatProperties) X(EnumerateDeviceExtensionProperties) X(CreateDevice) X(GetDeviceProcAddr) \
-    X(CreateWin32SurfaceKHR) X(DestroySurfaceKHR) X(GetPhysicalDeviceSurfaceSupportKHR) \
+    VK_INSTANCE_FUNCS_PLATFORM(X) X(DestroySurfaceKHR) X(GetPhysicalDeviceSurfaceSupportKHR) \
     X(GetPhysicalDeviceSurfaceCapabilitiesKHR) X(GetPhysicalDeviceSurfaceFormatsKHR) X(GetPhysicalDeviceSurfacePresentModesKHR) \
     X(GetPhysicalDeviceFeatures2)
 #define VK_DEVICE_FUNCS(X) X(GetDeviceQueue) X(DeviceWaitIdle) X(QueueSubmit) X(QueueWaitIdle) \
@@ -297,18 +317,27 @@ static char lost_path[1100];
 static int lost_auto;              /* (renderer = auto started Vulkan: a loss is written down) */
 static uint32_t lost_driver;       /* (the driver's version, VkPhysicalDeviceProperties.driverVersion) */
 static volatile LONG lost_noted, lost_written;
-/* Win32 file calls only: also called from the crash handler's thread (warm_crash_note). A file cut short (the process
+/* Crash-safe file writes only: also called from the crash handler's thread (warm_crash_note). A file cut short (the process
  * ended while it was written) reads as no driver, which start_backend takes as another one: Vulkan is tried again. */
 static void lost_note(const char *what) {
     if (!lost_auto || !lost_path[0] || InterlockedExchange(&lost_noted, 1)) return;
     char text[400];
     int n = snprintf(text, sizeof text, "driver %u\n%s.\nrenderer = auto draws with Direct3D 11 on this card until its driver changes. "
                      "Delete this file, or set Renderer = vulkan (Esc > Settings > Display), to try Vulkan again.\n", lost_driver, what);
+    size_t len = (size_t)(n > 0 ? (n < (int)sizeof text ? n : (int)sizeof text - 1) : 0);
+#ifdef _WIN32
     HANDLE f = CreateFileA(lost_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (f == INVALID_HANDLE_VALUE) return;
-    DWORD put = 0, len = (DWORD)(n > 0 ? (n < (int)sizeof text ? n : (int)sizeof text - 1) : 0);
-    if (WriteFile(f, text, len, &put, NULL) && put == len) InterlockedExchange(&lost_written, 1);
+    DWORD put = 0;
+    if (WriteFile(f, text, (DWORD)len, &put, NULL) && put == (DWORD)len) InterlockedExchange(&lost_written, 1);
     CloseHandle(f);
+#else
+    int fd = open(lost_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return;
+    ssize_t put = write(fd, text, len);
+    if (put == (ssize_t)len) InterlockedExchange(&lost_written, 1);
+    close(fd);
+#endif
 }
 
 static void check(VkResult r, const char *doing) {
@@ -1224,10 +1253,14 @@ static int make_swapchain(void) {
     if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, vk_surface, &caps) != VK_SUCCESS) return 0;
     VkExtent2D ext = caps.currentExtent;
     if (ext.width == 0xFFFFFFFFu) {
+#ifdef _WIN32
         RECT r;
         GetClientRect(window, &r);
         ext.width = (uint32_t)(r.right - r.left);
         ext.height = (uint32_t)(r.bottom - r.top);
+#else
+        rt_vk_drawable_size(&ext.width, &ext.height);
+#endif
     }
     if (!ext.width || !ext.height) return 0;
     uint32_t count = caps.minImageCount + 1;
@@ -1606,18 +1639,9 @@ static inline u64 gpu_va_contig(u64 va, u64 size) {
  * guarded: a page that is gone reads as zeros, as an unmapped one does. A page found gone is remembered for
  * the rest of the submission (each thread its own list), so a binding drawn again and again faults once a
  * submission, not at every draw. */
-extern __declspec(thread) int rt_probing;   /* (host.c: the crash handler leaves a fault to us) */
-static __declspec(noinline) void guest_copy_raw(void *dst, const void *src, size_t n) { memcpy(dst, src, n); }
-static __declspec(noinline) int guest_cmp_raw(const void *a, const void *b, size_t n) { return memcmp(a, b, n); }
 static u64 vk_stat_gone_reads;   /* (reads that found guest memory gone: the status lines) */
 static _Thread_local struct { u64 batch, fault; u32 n; uintptr_t page[32]; } gone;   /* (host pages found gone in submission `batch`) */
 
-static int gone_filter(EXCEPTION_POINTERS *e) {
-    EXCEPTION_RECORD *r = e->ExceptionRecord;
-    if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
-    gone.fault = r->NumberParameters >= 2 ? (u64)r->ExceptionInformation[1] : 0;
-    return EXCEPTION_EXECUTE_HANDLER;
-}
 static void gone_fresh(void) {
     if (gone.batch != gpu_stat_batches) { gone.batch = gpu_stat_batches; gone.n = 0; }
 }
@@ -1635,6 +1659,17 @@ static int gone_in(const void *p, size_t n) {
     for (u32 i = 0; i < gone.n; i++)
         if (gone.page[i] >= lo && gone.page[i] <= hi) return 1;
     return 0;
+}
+#ifdef _WIN32
+extern __declspec(thread) int rt_probing;   /* (host.c: the crash handler leaves a fault to us) */
+static __declspec(noinline) void guest_copy_raw(void *dst, const void *src, size_t n) { memcpy(dst, src, n); }
+static __declspec(noinline) int guest_cmp_raw(const void *a, const void *b, size_t n) { return memcmp(a, b, n); }
+
+static int gone_filter(EXCEPTION_POINTERS *e) {
+    EXCEPTION_RECORD *r = e->ExceptionRecord;
+    if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    gone.fault = r->NumberParameters >= 2 ? (u64)r->ExceptionInformation[1] : 0;
+    return EXCEPTION_EXECUTE_HANDLER;
 }
 /* n bytes of guest memory at host address src into dst: 0 (dst partly written) if any of it is gone. */
 static int guest_read(void *dst, const void *src, size_t n) {
@@ -1665,6 +1700,33 @@ static int guest_same(const void *a, const void *src, size_t n) {
     if (!ok) { gone_note(); return 0; }
     return same;
 }
+#else   /* (Linux: process_vm_readv fails with EFAULT where a read would fault, as gpu_d3d11.c's read_guarded) */
+static int guest_read(void *dst, const void *src, size_t n) {
+    if (!n) return 1;
+    struct iovec to = {dst, n}, from = {(void *)src, n};
+    ssize_t got = process_vm_readv(getpid(), &to, 1, &from, 1, 0);
+    if (got == (ssize_t)n) return 1;
+    if (got >= 0 || errno == EFAULT) {
+        gone.fault = (u64)(uintptr_t)src + (got > 0 ? (u64)got : 0);
+        gone_note();
+        return 0;
+    }
+    memcpy(dst, src, n);   /* (sandbox where process_vm_readv is not allowed: plain read) */
+    return 1;
+}
+static int guest_same(const void *a, const void *src, size_t n) {
+    if (gone_in(src, n)) return 0;
+    u8 buf[4096];
+    for (size_t off = 0; off < n;) {
+        size_t step = n - off;
+        if (step > sizeof buf) step = sizeof buf;
+        if (!guest_read(buf, (const u8 *)src + off, step)) return 0;
+        if (memcmp((const u8 *)a + off, buf, step)) return 0;
+        off += step;
+    }
+    return 1;
+}
+#endif
 
 /* Copy guest GPU memory [va, va + size) into dst (zeros where unmapped or gone), as gpu_d3d11.c's read_gpu. */
 static void read_gpu(u64 va, u32 size, void *dst) {
@@ -2476,7 +2538,11 @@ static int use_glslang(void) {
         char why[300] = "";
         int glslang = spirv_have_glslang(why, sizeof why), vkd3d = spirv_have_vkd3d();
         v = glslang && (!vkd3d || !want || _stricmp(want, "vkd3d") != 0);
+#ifdef _WIN32
         fprintf(stderr, "[vulkan] shaders: %s%s%s\n", v ? "glslang (HLSL to SPIR-V, ssbu_glslang.dll)" : "vkd3d-shader (DXBC to SPIR-V)",
+#else
+        fprintf(stderr, "[vulkan] shaders: %s%s%s\n", v ? "glslang (HLSL to SPIR-V, libssbu_glslang.so)" : "vkd3d-shader (DXBC to SPIR-V)",
+#endif
                 !glslang ? "; no glslang: " : "", !glslang ? why : "");
     }
     return v;
@@ -3825,13 +3891,15 @@ static void warm_list_open(void) {
      * is read every start and joined to this card's list: a card's list that was started again or cut short (a start
      * closed during the shader loading, tests) left most pipelines to their first draw - the owner's play.log 2026-11-11:
      * 643 listed, every other pipeline made during play. Records both lists have are warmed once (warm_see). */
-    char shipped[MAX_PATH + 64] = "";
+    char shipped[1200] = "";
+    char *slash = NULL;
 #ifdef _WIN32
     DWORD k = GetModuleFileNameA(NULL, shipped, MAX_PATH);
+    slash = k && k < MAX_PATH ? strrchr(shipped, '\\') : NULL;
 #else
-    DWORD k = 0;
+    ssize_t k = readlink("/proc/self/exe", shipped, sizeof shipped - 64);
+    if (k > 0) { shipped[k] = 0; slash = strrchr(shipped, '/'); }
 #endif
-    char *slash = k && k < MAX_PATH ? strrchr(shipped, '\\') : NULL;
     size_t ship_size = 0;
     u8 *ship = NULL;
     if (slash) { strcpy(slash + 1, "vulkan_pipelines.warm"); ship = read_file(shipped, &ship_size); }
@@ -3987,13 +4055,20 @@ static void warm_groups_open(void) {
     warm_ngroups = 2;
     warm_groups[WG_BOOT].kind = WG_BOOT;
     warm_groups[WG_COMMON].kind = WG_COMMON;
-    char path[MAX_PATH + 64] = "";
+    char path[1200] = "";
     size_t size = 0;
     char *text = NULL;
 #ifdef _WIN32
     DWORD k = GetModuleFileNameA(NULL, path, MAX_PATH);
     char *slash = k && k < MAX_PATH ? strrchr(path, '\\') : NULL;
     if (slash) { strcpy(slash + 1, "vulkan_pipelines.groups"); text = (char *)read_file(path, &size); }
+#else
+    ssize_t k = readlink("/proc/self/exe", path, sizeof path - 64);
+    if (k > 0) {
+        path[k] = 0;
+        char *slash = strrchr(path, '/');
+        if (slash) { strcpy(slash + 1, "vulkan_pipelines.groups"); text = (char *)read_file(path, &size); }
+    }
 #endif
     if (!text) { snprintf(path, sizeof path, "media/vulkan_pipelines.groups"); text = (char *)read_file(path, &size); }
     const char *off = getenv("SSBU_VK_WARM_GROUPS");
@@ -4114,11 +4189,22 @@ static u64 warm_budget, warm_bytes0, warm_t0;
 int game_fight_on(void);   /* hle_fight_test.c: a fight is on (its ready-go flag) */
 
 static u64 private_bytes(void) {   /* (as gpu_d3d11.c's) */
+#ifdef _WIN32
     typedef struct { DWORD cb, faults; SIZE_T peak_ws, ws, a, b, c, d, pagefile, peak_pagefile, private_usage; } Counters;
     static BOOL (WINAPI *get)(HANDLE, Counters *, DWORD);
     if (!get) get = (BOOL (WINAPI *)(HANDLE, Counters *, DWORD))(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "K32GetProcessMemoryInfo");
     Counters c = {sizeof c};
     return get && get(GetCurrentProcess(), &c, sizeof c) ? c.private_usage : 0;
+#else
+    FILE *f = fopen("/proc/self/status", "r");
+    if (!f) return 0;
+    char line[256];
+    u64 kb = 0;
+    while (fgets(line, sizeof line, f))
+        if (!strncmp(line, "RssAnon:", 8)) { kb = strtoull(line + 8, NULL, 10); break; }
+    fclose(f);
+    return kb * 1024;
+#endif
 }
 
 /* ---- preparing the shader cache at a start: the SPIR-V this back end draws from ----------------------- */
@@ -4175,6 +4261,7 @@ static int prep_other(char *rec, size_t size) {
     char path[1200];
     snprintf(path, sizeof path, "%s/prepare.lock", cache_dir());
     rec[0] = 0;
+#ifdef _WIN32
     HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
     if (h == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_SHARING_VIOLATION;
     DWORD got = 0;
@@ -4182,26 +4269,69 @@ static int prep_other(char *rec, size_t size) {
     rec[got] = 0;
     CloseHandle(h);
     return !DeleteFileA(path);
+#else
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    char buf[128];
+    ssize_t got = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (got <= 0) { unlink(path); return 0; }
+    buf[got] = 0;
+    char *nl = strchr(buf, '\n');
+    long pid = nl ? strtol(nl + 1, NULL, 10) : 0;
+    if (pid <= 0 || (kill((pid_t)pid, 0) != 0 && errno == ESRCH)) {
+        unlink(path);
+        return 0;
+    }
+    if (nl) *nl = 0;
+    snprintf(rec, size, "%s", buf);
+    return 1;
+#endif
 }
 
 /* game_waits.lock, held while this start waits for the shaders (it goes with the handle, or with the process). */
-static HANDLE prep_waits_open(void) {
+#ifdef _WIN32
+typedef HANDLE PrepWaits;
+#define PREP_WAITS_NONE INVALID_HANDLE_VALUE
+static PrepWaits prep_waits_open(void) {
     char path[1200];
     snprintf(path, sizeof path, "%s/game_waits.lock", cache_dir());
     return CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, NULL);
 }
+static void prep_waits_close(PrepWaits w) { if (w != PREP_WAITS_NONE) CloseHandle(w); }
+#else
+typedef int PrepWaits;
+#define PREP_WAITS_NONE (-1)
+static PrepWaits prep_waits_open(void) {
+    char path[1200], pid[32];
+    snprintf(path, sizeof path, "%s/game_waits.lock", cache_dir());
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return -1;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) { close(fd); return -1; }
+    int n = snprintf(pid, sizeof pid, "%ld\n", (long)getpid());
+    if (n > 0) (void)write(fd, pid, (size_t)n);
+    return fd;
+}
+static void prep_waits_close(PrepWaits w) {
+    if (w < 0) return;
+    char path[1200];
+    snprintf(path, sizeof path, "%s/game_waits.lock", cache_dir());
+    unlink(path);
+    close(w);
+}
+#endif
 
 static void prep_share(int pct);
 /* Waits for the run that holds prepare.lock while it makes the SPIR-V, with its progress on the loading screen.
  * 1: the cache is prepared; 0: no run holds the lock (this start runs the tool itself); -1: a run holds it and makes
  * no SPIR-V (or has failed to): not waited for, and no second run beside it. */
-static int prep_follow(HANDLE *waits) {
+static int prep_follow(PrepWaits *waits) {
     char rec[80];
     int said = 0, pct;
     for (;;) {
         if (shader_cache_prepared()) return 1;
         if (!prep_other(rec, sizeof rec)) return shader_cache_prepared() ? 1 : 0;
-        if (*waits == INVALID_HANDLE_VALUE) *waits = prep_waits_open();   /* (another waiting game may hold it: asked again) */
+        if (*waits == PREP_WAITS_NONE) *waits = prep_waits_open();   /* (another waiting game may hold it: asked again) */
         if (!said) {
             said = 1;
             fprintf(stderr, "[vulkan] preparing shaders: a preparation is already running (the launcher's): waiting for its "
@@ -4214,23 +4344,33 @@ static int prep_follow(HANDLE *waits) {
     }
 }
 
-/* "<root>\tools\shader_aot.py" for the folder the game runs in (the repository: the launcher and Play SSBU.bat
+/* "<root>/tools/shader_aot.py" for the folder the game runs in (the repository: the launcher and Play SSBU.bat
  * both start it there), else beside the program's folder. Returns 1 and that folder when the tool is there. */
 static int prep_tool(char *root, size_t root_size) {
     char path[1200];
     snprintf(root, root_size, ".");
-    snprintf(path, sizeof path, "tools\\shader_aot.py");
+    snprintf(path, sizeof path, "tools/shader_aot.py");
     if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) return 1;
-    char exe[MAX_PATH] = "";
+    char exe[1200] = "";
+#ifdef _WIN32
     DWORD n = GetModuleFileNameA(NULL, exe, MAX_PATH);
     if (!n || n >= MAX_PATH) return 0;
     char *slash = strrchr(exe, '\\');
     if (!slash) return 0;
     *slash = 0;                                   /* ("...\OpenSmash-Ultimate-main\build") */
     slash = strrchr(exe, '\\');
-    if (slash) *slash = 0;                        /* ("...\OpenSmash-Ultimate-main") */
+#else
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (n <= 0) return 0;
+    exe[n] = 0;
+    char *slash = strrchr(exe, '/');
+    if (!slash) return 0;
+    *slash = 0;                                   /* (".../build-linux") */
+    slash = strrchr(exe, '/');
+#endif
+    if (slash) *slash = 0;
     snprintf(root, root_size, "%s", exe);
-    snprintf(path, sizeof path, "%s\\tools\\shader_aot.py", root);
+    snprintf(path, sizeof path, "%s/tools/shader_aot.py", root);
     return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
 }
 
@@ -4289,6 +4429,7 @@ static void prep_note_from(const char *line) {
 /* Runs the tool with its output read line by line (the progress above), until it ends. 1 when the cache is
  * complete afterwards. */
 static int prep_run(const char *root) {
+#ifdef _WIN32
     char py[1200], cmd[2600], cwd[MAX_PATH * 2];
     /* SSBU_VK_PREP_VENV (1 = default, 0 = as before): the installer's own Python first, deps\venv\Scripts\python.exe, which
      * has the packages the tool imports (zstandard for arc.py). Before, only deps\python\python.exe was looked for, which a
@@ -4396,6 +4537,61 @@ static int prep_run(const char *root) {
     fprintf(stderr, "[vulkan] preparing shaders: the tool ended with code %lu: %s\n", (unsigned long)code,
             ready ? "the cache is ready" : "the cache is still incomplete (the next start goes on, what is done stays done)");
     return ready;
+#else
+    char py[1200], script[1300];
+    int have_py = 0;
+    snprintf(py, sizeof py, "%s/deps/venv/bin/python", root);
+    have_py = access(py, X_OK) == 0;
+    if (!have_py) {
+        snprintf(py, sizeof py, "%s/deps/venv/bin/python3", root);
+        have_py = access(py, X_OK) == 0;
+    }
+    const char *prog = have_py ? py : "python3";
+    snprintf(script, sizeof script, "%s/tools/shader_aot.py", root);
+    fprintf(stderr, "[vulkan] preparing shaders: %s %s --priority low --no-warm --by-game (in %s)\n", prog, script, root);
+    int pfd[2];
+    if (pipe(pfd) != 0) return 0;
+    pid_t pid = fork();
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); return 0; }
+    if (pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (chdir(root) != 0) _exit(127);
+        dup2(pfd[1], STDOUT_FILENO);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[0]);
+        close(pfd[1]);
+        char *argv[] = {(char *)prog, script, "--priority", "low", "--no-warm", "--by-game", NULL};
+        execvp(prog, argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    char chunk[4096], line[600];
+    size_t used = 0;
+    for (;;) {
+        ssize_t got = read(pfd[0], chunk, sizeof chunk);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) break;
+        for (ssize_t i = 0; i < got; i++) {
+            char ch = chunk[i];
+            if (ch == '\n' || used + 1 >= sizeof line) {
+                line[used] = 0;
+                if (used && line[used - 1] == '\r') line[used - 1] = 0;
+                if (used) prep_note_from(line);
+                used = 0;
+            }
+            if (ch != '\n') line[used++] = ch;
+        }
+    }
+    if (used) { line[used] = 0; prep_note_from(line); }
+    close(pfd[0]);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    int code = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+    int ready = shader_cache_prepared();
+    fprintf(stderr, "[vulkan] preparing shaders: the tool ended with code %d: %s\n", code,
+            ready ? "the cache is ready" : "the cache is still incomplete (the next start goes on, what is done stays done)");
+    return ready;
+#endif
 }
 
 /* The preparation, on a thread of its own: the loading animation keeps drawing (the vsync thread) while the warm
@@ -4405,17 +4601,17 @@ static DWORD WINAPI prep_main(void *arg) {
     char root[1200];
     (void)arg;
     watchdog_pause(1);
-    HANDLE waits = INVALID_HANDLE_VALUE;
+    PrepWaits waits = PREP_WAITS_NONE;
     int other = prep_shared() ? prep_follow(&waits) : 0;
     if (other > 0) fprintf(stderr, "[vulkan] preparing shaders: the cache is ready (prepared by the run that was going on)\n");
     else if (other < 0) fprintf(stderr, "[vulkan] preparing shaders: the preparation that is running makes no Vulkan shaders; "
                                         "the game translates each program at its first use\n");
     else if (prep_tool(root, sizeof root)) {
-        if (prep_shared() && waits == INVALID_HANDLE_VALUE) waits = prep_waits_open();
+        if (prep_shared() && waits == PREP_WAITS_NONE) waits = prep_waits_open();
         prep_tries(1);
         if (prep_run(root)) prep_tries(-1);
-    } else fprintf(stderr, "[vulkan] preparing shaders: tools\\shader_aot.py is not here, so the game translates each program at its first use\n");
-    if (waits != INVALID_HANDLE_VALUE) CloseHandle(waits);
+    } else fprintf(stderr, "[vulkan] preparing shaders: tools/shader_aot.py is not here, so the game translates each program at its first use\n");
+    prep_waits_close(waits);
     display_loading_note(NULL);
     InterlockedExchange(&prep_state, 2);
     watchdog_pause(0);
@@ -4464,7 +4660,13 @@ static void prepare_begin(void) {
         return;
     }
     if (!spirv_available()) {   /* (no translator: nothing could be prepared, and the tool would fail at each start) */
-        fprintf(stderr, "[vulkan] preparing shaders: not done, this build has no shader translator (ssbu_glslang.dll / vkd3d-shader)\n");
+        fprintf(stderr, "[vulkan] preparing shaders: not done, this build has no shader translator (%s / vkd3d-shader)\n",
+#ifdef _WIN32
+                "ssbu_glslang.dll"
+#else
+                "libssbu_glslang.so"
+#endif
+        );
         InterlockedExchange(&prep_state, 2);
         return;
     }
@@ -4537,11 +4739,19 @@ static void auto_skip_note(void) {
     if (busy != 1 || !v) return;
     char text[40];
     int len = snprintf(text, sizeof text, "%llx\n", (unsigned long long)v);
+    if (len <= 0) return;
+#ifdef _WIN32
     HANDLE f = CreateFileA(auto_skip_path, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (f == INVALID_HANDLE_VALUE) return;
     DWORD put;
-    WriteFile(f, text, (DWORD)(len > 0 ? len : 0), &put, NULL);
+    WriteFile(f, text, (DWORD)len, &put, NULL);
     CloseHandle(f);
+#else
+    int fd = open(auto_skip_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+    (void)write(fd, text, (size_t)len);
+    close(fd);
+#endif
 }
 
 static char warm_marker[1200];
@@ -4556,12 +4766,16 @@ static int vk_warm_only(void);   /* (SSBU_VK_WARM_ONLY: below, with the shader l
  * the warm start is written into the marker ("<n> driver <dll>"), so the next start does not warm the same list into
  * the same crash (warm_start). The same driver crash with no warm start running is written down as a lost device
  * (lost_note: renderer = auto takes Direct3D 11 on this card next time). Anything else - a mod's or the game's own
- * crash - leaves both as they are. Only Win32 file calls: the faulting thread may hold the C runtime's locks. */
+ * crash - leaves both as they are. Only crash-safe file calls: the faulting thread may hold the C runtime's locks. */
 static void warm_crash_note(const char *module) {
-    static const char *const compilers[] = {"nvgpucomp64.dll", "nvoglv64.dll", "amdvlk64.dll", "amdxc64.dll", "igvk64.dll", "igc64.dll"};
+    static const char *const compilers[] = {
+        "nvgpucomp64.dll", "nvoglv64.dll", "amdvlk64.dll", "amdxc64.dll", "igvk64.dll", "igc64.dll",
+        "libnvidia-gpucomp.so", "libGLX_nvidia.so", "libvulkan_radeon.so", "libvulkan_intel.so", "amdvlk64.so",
+    };
     if (!module) return;
     int match = 0;
-    for (u32 i = 0; i < sizeof compilers / sizeof *compilers && !match; i++) match = !_stricmp(module, compilers[i]);
+    for (u32 i = 0; i < sizeof compilers / sizeof *compilers && !match; i++)
+        match = !_stricmp(module, compilers[i]) || strstr(module, compilers[i]) != NULL;
     if (!match) return;
     auto_skip_note();   /* (the pipeline it crashed on, if one alone was being made: left out from the next start) */
     if (!warm_running || !warm_marker[0]) {   /* (outside the warm start: renderer = auto takes Direct3D 11 next time, lost_note) */
@@ -4572,11 +4786,19 @@ static void warm_crash_note(const char *module) {
     }
     char text[160];
     int n = snprintf(text, sizeof text, "%d driver %.60s", warm_tries + 1, module);
+    if (n <= 0) return;
+#ifdef _WIN32
     HANDLE f = CreateFileA(warm_marker, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (f == INVALID_HANDLE_VALUE) return;
     DWORD put;
-    WriteFile(f, text, (DWORD)(n > 0 ? n : 0), &put, NULL);
+    WriteFile(f, text, (DWORD)n, &put, NULL);
     CloseHandle(f);
+#else
+    int fd = open(warm_marker, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return;
+    (void)write(fd, text, (size_t)n);
+    close(fd);
+#endif
 }
 
 static VkFormat warm_z24 = VK_FORMAT_D24_UNORM_S8_UINT;   /* (Z24S8 on this card: set by warm_start before its threads) */
@@ -4796,13 +5018,28 @@ static int vk_warm_only(void) {
     if (v < 0) { const char *e = getenv("SSBU_VK_WARM_ONLY"); v = e && *e == '1'; }
     return v;
 }
+static int vk_game_is_running(void) {
+#ifdef _WIN32
+    HANDLE g = OpenMutexA(SYNCHRONIZE, FALSE, GAME_RUNNING);
+    if (g) { CloseHandle(g); return 1; }
+    return 0;
+#else
+    char path[1200];
+    snprintf(path, sizeof path, "%s/game.lock", cache_dir());
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    int busy = flock(fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK;
+    if (!busy) flock(fd, LOCK_UN);
+    close(fd);
+    return busy;
+#endif
+}
 static void vk_warm_only_run(void) {
     u64 t0 = GetTickCount64();
     int stopped = 0;
     watchdog_pause(1);
     while (warm_running && !stopped) {
-        HANDLE g = OpenMutexA(SYNCHRONIZE, FALSE, GAME_RUNNING);
-        if (g) { CloseHandle(g); stopped = 1; break; }
+        if (vk_game_is_running()) { stopped = 1; break; }
         static u64 said;
         if (GetTickCount64() - said >= 2000) {   /* (tools/shader_aot.py's bar reads these) */
             said = GetTickCount64();
@@ -4945,7 +5182,7 @@ static void warm_pair_want(WarmGroup *g, u64 key, LONG seq, LONG mine) {
 
 /* A fighter (its ui_chara hash40) or the stage (its ui_stage hash40) of the match being set up: its group made before
  * the others'. first: the match's first one (the earlier match's groups are no longer its). Any thread. */
-void vk_match_want(u64 key, int first) {
+void vk_match_want(unsigned long long key, int first) {
     if (!warm_ngroups || !warm_nrecords) return;
     LONG seq = InterlockedIncrement(&warm_want_seq);
     if (first) InterlockedExchange(&warm_match_seq, seq);
@@ -4966,7 +5203,7 @@ void vk_match_want(u64 key, int first) {
 /* (gfx_warm_hint) pick 1: a human player's fighter or the stage of the match being set up, counted in warm_picks.txt as the
  * match is waited for. pick 0: the stage the stage screen has chosen - its group, and its pairs with the fighters played
  * before, made right after common, before the match is set up. Any thread. */
-void vk_warm_hint(u64 key, int pick) {
+void vk_warm_hint(unsigned long long key, int pick) {
     if (!key) return;
     if (pick) {
         AcquireSRWLockExclusive(&warm_picks_lock);
@@ -5093,16 +5330,18 @@ static void warm_start(void) {
     if (!warm_ngroups) { warm_shader_slots = 0; return; }
     warm_z24 = depth_format(0x14);
     if (warm_z24 != VK_FORMAT_D24_UNORM_S8_UINT) fprintf(stderr, "[vulkan] warm start: the list's D24S8 depth made as this card's D32S8\n");
-    MEMORYSTATUSEX m = {sizeof m};
-    /* A start warms from the list until the process has grown by this much: the pipelines hold driver memory that only
-     * goes away with the process. A third of the PC's memory (1 GB at least); WARM_CAPPED_MB on a card whose driver's
-     * compiler crashed during a warm start before ("<list>.capped", above): on a 16 GB RTX 5070 laptop one start made
-     * 1,000-1,250 pipelines before nvgpucomp64.dll crashed the process (0xc0000005, from a driver thread; one pipeline
-     * at a time did not help, and 239, 443, 600 and 621 pipelines were fine, #430), while an RX 9070 XT made 13,433 and
-     * an RTX 5000 Ada 6,682 in one start. The rest are made at their first use. SSBU_SHADER_PREWARM_MB sets it. */
     int capped = GetFileAttributesA(warm_capped) != INVALID_FILE_ATTRIBUTES;
     warm_budget = 1024ull << 20;
+#ifdef _WIN32
+    MEMORYSTATUSEX m = {sizeof m};
     if (GlobalMemoryStatusEx(&m) && m.ullTotalPhys / 3 > warm_budget) warm_budget = m.ullTotalPhys / 3;
+#else
+    long pages = sysconf(_SC_PHYS_PAGES), page_size = sysconf(_SC_PAGE_SIZE);
+    if (pages > 0 && page_size > 0) {
+        u64 total = (u64)pages * (u64)page_size;
+        if (total / 3 > warm_budget) warm_budget = total / 3;
+    }
+#endif
     if (capped) warm_budget = (u64)WARM_CAPPED_MB << 20;
     if (getenv("SSBU_SHADER_PREWARM_MB")) warm_budget = strtoull(getenv("SSBU_SHADER_PREWARM_MB"), NULL, 10) << 20;
     if (capped) fprintf(stderr, "[vulkan] warm start: this card's driver crashed in a warm start before (%s): at most %llu MB of pipelines\n",
@@ -6595,6 +6834,7 @@ static void vk_report_compiles(void (*line)(const char *text)) {
 }
 
 static void vk_status_lines(void) {
+#ifdef _WIN32
     /* the drawing thread's own run time (preemption left out: a steadier measure than the times above on a busy
      * computer) per draw since the last status */
     static HANDLE dh;
@@ -6606,6 +6846,7 @@ static void vk_status_lines(void) {
                 (cycles - last_cycles) / 1e9, vk_stat_draws - last_draws);
     last_cycles = cycles;
     last_draws = vk_stat_draws;
+#endif
     if (memo_on() == 2)
         fprintf(stderr, "[status] vulkan SSBU_VK_MEMO=check: %llu answers taken again checked, %llu differed (constant buffers %llu, shaders %llu, textures %llu)\n",
                 vk_stat_memo_checked, vk_stat_memo_wrong[0] + vk_stat_memo_wrong[1] + vk_stat_memo_wrong[2], vk_stat_memo_wrong[0], vk_stat_memo_wrong[1], vk_stat_memo_wrong[2]);
@@ -6654,6 +6895,7 @@ static void vk_status_lines(void) {
 /* The output (monitor) the window is on, referenced, for display pacing (gpu_display.c waits for its
  * refreshes): DXGI's, which needs no Direct3D device; NULL if none matches. */
 static void *vk_display_output(void) {
+#ifdef _WIN32
     if (!window) return NULL;
     HMONITOR mon = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
     IDXGIFactory1 *factory;
@@ -6671,6 +6913,9 @@ static void *vk_display_output(void) {
     }
     IDXGIFactory1_Release(factory);
     return found;
+#else
+    return NULL;
+#endif
 }
 
 /* The pipeline cache to its file (written aside, then put in place): by a maker at most once a minute while
@@ -7073,29 +7318,58 @@ static const GfxBackend *start_backend(char *why, size_t size, int automatic) {
     if (!gipa) return NULL;
     InitializeCriticalSection(&lock);
     window = (HWND)gfx_window_open();
-    if (!window) { snprintf(why, size, "the game's window could not be made"); return NULL; }
-#ifdef _WIN32
+    if (!window && !vk_warm_only()) { snprintf(why, size, "the game's window could not be made"); return NULL; }
     /* (as Direct3D's start does, gpu_d3d11.c WARM_GAME: Prepare Shaders (tools/shader_aot.py) pauses its compile while a
-     * game holds this. The Vulkan start never made it, so with Vulkan drawing - the default - the compile went on at
-     * full pace on every core through the player's matches. Kept for the process's life. SSBU_VK_GAME_MUTEX=0: as before.
+     * game holds this. Kept for the process's life. SSBU_VK_GAME_MUTEX=0: as before.
      * Not the warm-only pass: it is no game, and ends when one starts.) */
-    { const char *off = getenv("SSBU_VK_GAME_MUTEX"); if (!(off && *off == '0') && !vk_warm_only()) CreateMutexA(NULL, FALSE, GAME_RUNNING); }
+    {   const char *off = getenv("SSBU_VK_GAME_MUTEX");
+        if (!(off && *off == '0') && !vk_warm_only()) {
+#ifdef _WIN32
+            CreateMutexA(NULL, FALSE, GAME_RUNNING);
+#else
+            char lp[1200];
+            snprintf(lp, sizeof lp, "%s/game.lock", cache_dir());
+            int fd = open(lp, O_RDWR | O_CREAT, 0644);
+            if (fd >= 0) flock(fd, LOCK_SH | LOCK_NB);   /* (kept open for process lifetime) */
 #endif
+        }
+    }
     vkCreateInstance_ = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
     if (!vkCreateInstance_) { snprintf(why, size, "the Vulkan loader lacks vkCreateInstance"); return NULL; }
-    const char *iext[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
+    const char *iext[16];
+    uint32_t niext = 0;
+#ifdef _WIN32
+    iext[niext++] = VK_KHR_SURFACE_EXTENSION_NAME;
+    iext[niext++] = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
+#else
+    if (window) {
+        unsigned n = 0;
+        if (!rt_vk_instance_extensions(&n, iext, 16) || !n) {
+            snprintf(why, size, "SDL could not list Vulkan surface extensions for the game's window");
+            return NULL;
+        }
+        niext = n;
+    }
+#endif
     VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "OpenSmash", 1, "OpenSmash runtime", 1, VK_API_VERSION_1_1};
-    VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &app, 0, NULL, 2, iext};
+    VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &app, 0, NULL, niext, niext ? iext : NULL};
     VkResult r = vkCreateInstance_(&ici, NULL, &instance);
     if (r != VK_SUCCESS) { snprintf(why, size, "vkCreateInstance failed (%d)", (int)r); return NULL; }
 #define LOAD_I(name) vk##name = (PFN_vk##name)gipa(instance, "vk" #name);
     VK_INSTANCE_FUNCS(LOAD_I)
 #undef LOAD_I
+#ifdef _WIN32
     VkWin32SurfaceCreateInfoKHR wci = {VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR, NULL, 0, GetModuleHandleW(NULL), window};
     if (!vkCreateWin32SurfaceKHR || vkCreateWin32SurfaceKHR(instance, &wci, NULL, &vk_surface) != VK_SUCCESS) {
         snprintf(why, size, "no Vulkan surface on the game's window");
         return start_undo();
     }
+#else
+    if (window && !rt_vk_create_surface(instance, &vk_surface)) {
+        snprintf(why, size, "no Vulkan surface on the game's window (SDL)");
+        return start_undo();
+    }
+#endif
 
     /* the card: display.ini's gpu, else the fastest kind */
     VkPhysicalDevice devs[16];
@@ -7150,9 +7424,9 @@ static const GfxBackend *start_backend(char *why, size_t size, int automatic) {
     vkGetPhysicalDeviceQueueFamilyProperties(physical, &nfam, fams);
     int family = -1;
     for (uint32_t i = 0; i < nfam && family < 0; i++) {
-        VkBool32 shows = VK_FALSE;
+        VkBool32 shows = VK_TRUE;
         if ((fams[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && (fams[i].queueFlags & VK_QUEUE_COMPUTE_BIT) &&
-            vkGetPhysicalDeviceSurfaceSupportKHR(physical, i, vk_surface, &shows) == VK_SUCCESS && shows)
+            (!vk_surface || (vkGetPhysicalDeviceSurfaceSupportKHR(physical, i, vk_surface, &shows) == VK_SUCCESS && shows)))
             family = (int)i;
     }
     if (family < 0) { snprintf(why, size, "%s: no queue that draws and shows pictures in the game's window", card); return start_undo(); }
@@ -7251,7 +7525,9 @@ static const GfxBackend *start_backend(char *why, size_t size, int automatic) {
     shader_set_exact_f16(limits_vendor == 0x1002);
     if (shader_exact_f16() && use_glslang()) {
 #ifdef _WIN32
-        SetEnvironmentVariableA("SSBU_EXACT_F16", "1");   /* (Windows alone prepares SPIR-V ahead: shader_aot.py spirv_names) */
+        SetEnvironmentVariableA("SSBU_EXACT_F16", "1");
+#else
+        setenv("SSBU_EXACT_F16", "1", 1);
 #endif
         fprintf(stderr, "[vulkan] f32tof16 written out exactly in the shaders (#353), their SPIR-V under g%u names\n", spv_version());
     }
@@ -7302,20 +7578,22 @@ static const GfxBackend *start_backend(char *why, size_t size, int automatic) {
     if (!draw_objects()) { snprintf(why, size, "%s: cannot make the drawing's descriptor layouts or stand-in resources", card); return start_undo(); }
 
     /* present modes: immediate is what vrr needs (tearing) */
-    VkPresentModeKHR modes[16];
-    uint32_t nmodes = 16;
-    vkGetPhysicalDeviceSurfacePresentModesKHR(physical, vk_surface, &nmodes, modes);
-    for (uint32_t i = 0; i < nmodes; i++) {
-        have_immediate |= modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR;
-        have_mailbox |= modes[i] == VK_PRESENT_MODE_MAILBOX_KHR;
+    if (vk_surface) {
+        VkPresentModeKHR modes[16];
+        uint32_t nmodes = 16;
+        vkGetPhysicalDeviceSurfacePresentModesKHR(physical, vk_surface, &nmodes, modes);
+        for (uint32_t i = 0; i < nmodes; i++) {
+            have_immediate |= modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR;
+            have_mailbox |= modes[i] == VK_PRESENT_MODE_MAILBOX_KHR;
+        }
+        display_set_tearing(have_immediate);
+        VkSurfaceFormatKHR sf[64];
+        uint32_t nsf = 64;
+        vkGetPhysicalDeviceSurfaceFormatsKHR(physical, vk_surface, &nsf, sf);
+        int bgra = 0;
+        for (uint32_t i = 0; i < nsf; i++) bgra |= sf[i].format == VK_FORMAT_B8G8R8A8_UNORM;
+        swap_format = bgra || !nsf ? VK_FORMAT_B8G8R8A8_UNORM : sf[0].format;
     }
-    display_set_tearing(have_immediate);
-    VkSurfaceFormatKHR sf[64];
-    uint32_t nsf = 64;
-    vkGetPhysicalDeviceSurfaceFormatsKHR(physical, vk_surface, &nsf, sf);
-    int bgra = 0;
-    for (uint32_t i = 0; i < nsf; i++) bgra |= sf[i].format == VK_FORMAT_B8G8R8A8_UNORM;
-    swap_format = bgra || !nsf ? VK_FORMAT_B8G8R8A8_UNORM : sf[0].format;
     render_scale = scale_wanted();
     char driver[48];   /* (NVIDIA's own numbering, 10 bits then 8: 610.88; the others' as Vulkan's) */
     if (props.vendorID == 0x10de) snprintf(driver, sizeof driver, "%u.%02u", props.driverVersion >> 22, (props.driverVersion >> 14) & 0xff);
