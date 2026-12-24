@@ -26,6 +26,8 @@ public sealed class ModChanges(Project project)
             }
             else known.UnionWith(present); // Existing projects without an index establish a baseline.
         }
+        if(File.Exists(project.PathIn("dump","hdr","motion.json"))&&present.Contains("hdr-motion"))
+            known.Add("hdr-motion");
         known.IntersectWith(present);
         Save(known);
         return present.Except(known,StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray();
