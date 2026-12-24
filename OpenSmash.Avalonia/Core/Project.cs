@@ -44,7 +44,11 @@ public sealed class Project
             : PathIn("build-mac", "WindowSmash.app", "Contents", "MacOS", "ssbu"),   // (built before the rename, until the next build)
         _ => PathIn("build-linux", "ssbu")
     };
-    public bool IsBuilt => File.Exists(GameExecutable);
+    public bool IsBuilt => File.Exists(GameExecutable)
+        && (!IsFinished || File.Exists(PathIn("dump", "modules", "modules.txt")) && File.Exists(PathIn("dump", "modules", "romfs.cfg")));
+    /// <summary>The program came finished in a package (tools/dragoon.py shipped): setup only reads the player's game
+    /// files, and until it has, the game is not ready although its program is there.</summary>
+    public bool IsFinished => IsDragoon && File.Exists(Path.Combine(Path.GetDirectoryName(GameExecutable)!, "shipped.txt"));
     public bool IsDragoon => File.Exists(Path.Combine(Path.GetDirectoryName(GameExecutable)!, "dragoon.txt"));
 
     // Mirrors runtime/config_folder.h, including the lobby file's migration exception.

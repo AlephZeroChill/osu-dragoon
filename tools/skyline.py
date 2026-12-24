@@ -1088,6 +1088,7 @@ _BAR = re.compile(r"^\[[#-]+\]\s+(\d+)%\s+(.*?)\s*(?:\(\s*(.*?)\s*\))?\s*$")
 # A plugin build relinking the game (main's hooks, the plugins, the link), before its own bar has a time left.
 # (one guess for every PC: 3-4 min on a fast one; the build's own bar replaces it as soon as it has a time left)
 RELINK = 180.0
+RELINK_DRAGOON = 15.0   # (Dragoon: the modules' files and at most the runtime)
 # A test boot (probe): runtime/hle_skyline.c's probe_timer ends it a fixed 60 s after the plugins have loaded (the
 # real ARCropolis), and getting there took about 5 s (i5-12600K). The game says nothing meanwhile: the bar goes by this.
 PROBE = 65.0
@@ -1301,6 +1302,9 @@ def unbuilt_mod_plugin(tree):
     return None
 
 
+NEW_VERSION = "the game's code has to be read again for this version"   # (a newer finished program came)
+
+
 def game_link_reason(tree, mods=True):
     """Why the program itself must be linked again, or None. On Windows a mod plugin's own file is not
     a reason: the game loads that at start. On macOS and Linux it is compiled into the program.
@@ -1310,7 +1314,9 @@ def game_link_reason(tree, mods=True):
     if not exe:
         return "the game isn't built"
     built = os.path.getmtime(exe)
-    for top in ("runtime", "tools"):
+    if dragoon().shipped(tree) and dragoon().for_another_program(tree):
+        return NEW_VERSION
+    for top in () if dragoon().shipped(tree) else ("runtime", "tools"):   # (a finished program is not made here)
         for dp, dirs, files in os.walk(os.path.join(tree, top)):
             dirs[:] = [d for d in dirs if not d.startswith((".", "__pycache__"))]
             for n in files:
@@ -1358,7 +1364,10 @@ def build(tree, jobs, log=print, again=True):
     global _CHAIN
     if again:   # (a bar of its own: the Mods app runs every build in one process, and would start at the last one's end)
         _CHAIN = progress.Chain()
-    chain().later = (RELINK if game_link_reason(tree) else 0.0) + PROBE   # (the bar: a relink, then a test boot)
+    # (the bar: a relink, then a test boot)
+    reason = game_link_reason(tree)
+    test = PROBE if reason != NEW_VERSION or plugin_refresh_reason(tree) else 0.0   # (the same plugins: they were tested)
+    chain().later = ((RELINK_DRAGOON if dragoon().built_with_it(tree) else RELINK) if reason else 0.0) + test
     sync(tree, log, jobs)
     cache_mod_plugins(tree, jobs, log)
     reason = game_link_reason(tree)
@@ -1375,12 +1384,13 @@ def build(tree, jobs, log=print, again=True):
         log(f"{'preparing the game' if dragoon().built_with_it(tree) else 'linking the game once'} ({reason})")
         for cmd in link_commands(tree, jobs):
             log(" ".join(cmd))
-            rc = run_logged(cmd, log, later=PROBE)
+            rc = run_logged(cmd, log, later=test)
             if rc:
                 return rc
     else:
         log("the mod plugins are translated; the game itself was left as it is")
-    probe_and_apply(tree, log)
+    if test:
+        probe_and_apply(tree, log)
     if again and (stale_hooks(tree) or game_link_reason(tree)):
         log("the plugins asked for more hook points: building once more")
         return build(tree, jobs, log, again=False)
@@ -1423,6 +1433,7 @@ def plugin_refresh_reason(tree):
     import mods
     t = mods.Tree(tree)
     state = t.load()
+    is_dragoon = dragoon().built_with_it(tree)
     for n in state["order"]:
         if state["mods"][n].get("enabled"):
             for s in plugin_state(tree, n, mods.plugins(os.path.join(t.mods, n))):
@@ -1433,7 +1444,6 @@ def plugin_refresh_reason(tree):
                     return f"{n}'s plugin isn't {'prepared' if is_dragoon else 'recompiled'} yet"
     return None
 
-    is_dragoon = dragoon().built_with_it(tree)
 
 def needs_build(tree):
     """Why the game's program needs building again, or None: it's missing, a file that goes into it
@@ -1446,7 +1456,7 @@ def needs_build(tree):
     # (SSBU_BUILD_COMMIT_CHECK, on unless 0) the commit the program says it was built from, against the sources':
     # an update whose build was skipped or failed left a program its dates call current (tools/build_commit.py)
     import build_commit
-    why = build_commit.reason(tree, exe)
+    why = None if dragoon().shipped(tree) else build_commit.reason(tree, exe)
     if why:
         return why
     # (0.6.2, BFDDE6B5) a module dump/nro/bases.txt lists whose file is gone: the build takes it out again
@@ -1455,7 +1465,7 @@ def needs_build(tree):
     gone = nro_repair.missing(os.path.join(tree, "dump", "nro"))
     if gone:
         return f"dump/nro/{gone[0]}.nro is missing" + (f" (and {len(gone) - 1} more)" if len(gone) > 1 else "")
-    for top in ("runtime", "tools"):
+    for top in () if dragoon().shipped(tree) else ("runtime", "tools"):
         for dp, dirs, files in os.walk(os.path.join(tree, top)):
             dirs[:] = [d for d in dirs if not d.startswith((".", "__pycache__"))]
             for n in files:

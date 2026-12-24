@@ -137,6 +137,34 @@ class BuildStepsTests(unittest.TestCase):
         self.assertEqual(call[call.index('--app') + 1], '01006A800016E000')
         self.assertTrue(any('arc.py' in ' '.join(c) for c in self.calls))   # and on to the fighters
 
+    def test_a_finished_program_needs_only_the_game_files(self):
+        """The program came in a package: no tools, nothing compiled, and the game's data read from its own file."""
+        import dragoon
+        import isa
+        def never(*_a, **_k):
+            raise AssertionError("not for a finished program")
+        self.args.prepare_only = False
+        self.ns.update(check_tools=never, install_packages=never, build_linux_program=never, build_is_current=never,
+                       missing_packages=lambda path: [], online_files=lambda log: None, in_use=never)
+        for connected in True, False:
+            with self.subTest(connected=connected), mock.patch.dict(os.environ), \
+                    mock.patch.object(dragoon, 'shipped', lambda tree: True), \
+                    mock.patch.object(isa, 'target', lambda out: ('avx2', '')):
+                os.environ.pop('SSBU_DATA_IN_PLACE', None)
+                self.calls.clear(), self.logged.clear()
+                self.ns['plugins_first'] = lambda jobs, connected=connected: self.calls.append(['plugins']) or connected
+                self.ns['build'](self.args)
+                self.assertTrue(self.ns['data_in_place']())
+                steps = [m.strip() for m in self.logged if m.strip().startswith('[')]
+                self.assertEqual([m[:6].strip() for m in steps], [f'[{n}/8]' for n in range(1, 9)])
+                self.assertFalse([m for m in steps if 'compil' in m.lower() or 'build' in m.lower()])
+                self.assertEqual(self.calls[-2], ['plugins'])   # (before the game's code, which takes them in)
+                self.assertTrue(self.calls[-1][1].endswith('dragoon.py'), self.calls[-1])
+        with mock.patch.object(dragoon, 'shipped', lambda tree: True), mock.patch.object(isa, 'target', lambda out: ('x86-64-v2', '')):
+            with self.assertRaises(self.ns['Failed']) as e:
+                self.ns['build'](self.args)
+            self.assertIn('AVX2', str(e.exception))
+
     def test_compiler_downloaded_while_the_game_files_are_prepared(self):
         # no compiler: step 1 hands back the download, started once the packages are in (step 2),
         # running through the game-file steps, waited for at step 9 (also with --prepare-only)

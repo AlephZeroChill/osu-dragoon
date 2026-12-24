@@ -25,7 +25,7 @@ public sealed partial class ClassicSurface
                 done += step.Est * fraction;
             }
             // Unix shader preparation runs separately after the backend finishes.
-            if (_optShaders && Project?.Platform != OpenSmash.Core.DesktopPlatform.Windows
+            if (_optShaders && !Finished && Project?.Platform != OpenSmash.Core.DesktopPlatform.Windows
                 && !_steps.Any(step => step.Id == "shaders")) total += 600;
             if (total > 0) _overallProgress = Math.Max(_overallProgress, Math.Min(.99, done / total));
         }
@@ -114,6 +114,13 @@ public sealed partial class ClassicSurface
             return p > 8 ? title[..p] : title;
         }
 
+        // (a finished program's setup, measured in seconds on a fast PC: only their proportions matter)
+        static double EstForFinished(string title)
+        {
+            string t = title.ToLowerInvariant();
+            return t.Contains("update") ? 12 : t.Contains("plugins") ? 7 : t.Contains("code") ? 6 : t.Contains("fighter") ? 2 : 0.5;
+        }
+
         static double EstFor(string title)
         {
             string t = title.ToLowerInvariant();
@@ -143,13 +150,13 @@ public sealed partial class ClassicSurface
             if (_steps.Count == 0 || _fallbackN != n)
             {
                 _steps.Clear(); _fallbackN = n;
-                for (int k = 1; k <= n; k++) AddStep("s" + k, "step " + k, 30);
+                for (int k = 1; k <= n; k++) AddStep("s" + k, "step " + k, Finished ? 4 : 30);
             }
             for (int k = 0; k < i - 1; k++)
                 if (_steps[k].State is "wait" or "run") SetStepState(_steps[k], "done", null, "");
             var s = _steps[i - 1];
             s.Title = ShortTitle(title);
-            s.Est = EstFor(title);
+            s.Est = Finished ? EstForFinished(title) : EstFor(title);
             s.Done = 0; s.Total = 0;
             _genModules.Clear();
             _genTotal = 0;
@@ -209,6 +216,12 @@ public sealed partial class ClassicSurface
             if (blocks.Success && TryCount(blocks.Groups[1].Value, out double d) && TryCount(blocks.Groups[2].Value, out double t) && t > 0)
             {
                 run.Done = d; run.Total = t; run.Msg = "verified";
+                return;
+            }
+            var ready = Regex.Match(line, @"^([\d,]+)\s+of\s+([\d,]+)\s+modules$");
+            if (ready.Success && TryCount(ready.Groups[1].Value, out double md) && TryCount(ready.Groups[2].Value, out double mt) && mt > 0)
+            {
+                run.Done = md; run.Total = mt; run.Msg = "read";
                 return;
             }
             var bar = Regex.Match(line, @"\[[#\-]+\]\s+(\d+)\s*%");

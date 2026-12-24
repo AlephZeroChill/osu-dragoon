@@ -302,6 +302,9 @@ def write_pack(programs, path):
 
 
 def build_tool(exe):
+    import dragoon
+    if os.path.exists(exe) and dragoon.shipped(ROOT):   # (it came with the program)
+        return
     sources = [os.path.join(ROOT, "tools", "shaderaot.c"), os.path.join(ROOT, "runtime", "gpu_shader.c")]
     headers = [os.path.join(ROOT, "runtime", n) for n in ("host.h", "gpu_shader.h", "gpu_shader_cache.h")]
     if LINUX:

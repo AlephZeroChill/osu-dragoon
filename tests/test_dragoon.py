@@ -465,6 +465,54 @@ class Tools(unittest.TestCase):
             self.assertIn("patches.txt", skyline.game_link_reason(self.tree))
             self.assertIn("patches.txt", skyline.needs_build(self.tree))
 
+    @unittest.skipUnless(LINUX, "Linux only")
+    def test_a_finished_program_is_never_built(self):
+        """One that came in a package: its files' dates and commit say nothing, only its modules may have to be made."""
+        import build_commit
+        import shader_aot
+        import skyline
+        import std_plugins
+        os.makedirs(os.path.join(self.tree, "runtime"))
+        self.put("build-linux/ssbu", when=2000)
+        self.put(f"build-linux/{dragoon.NOTE}", when=2000)
+        self.put("runtime/host.c", when=3000)   # (unpacked after the program)
+        with mock.patch.object(std_plugins, "PLUGINS", {}), mock.patch.object(skyline, "plugin_refresh_reason", lambda t: None), \
+                mock.patch.object(build_commit, "reason", lambda *_a, **_k: "another commit"), \
+                mock.patch.object(dragoon, "runtime_id", lambda runtime: 0x1234):
+            self.assertFalse(dragoon.shipped(self.tree))
+            self.assertIn("host.c", skyline.game_link_reason(self.tree))
+            self.assertEqual(skyline.needs_build(self.tree), "another commit")
+            dragoon.write_shipped(os.path.join(self.tree, "build-linux"), "runtime")
+            self.assertTrue(dragoon.shipped(self.tree))
+            self.assertEqual([c[1] for c in dragoon.commands(self.tree, 4)], [os.path.join(dragoon.TOOLS, "dragoon.py")])
+            # its modules: none yet, those of the program before it, its own
+            for runtime, wrong in (None, True), (0x1233, True), (0x1234, False):
+                if runtime is not None:
+                    with open(os.path.join(self.tree, "dump", "modules", "main.module.bin"), "wb") as f:
+                        f.write(struct.pack("<8sQ", dragoon.MAGIC, runtime) + b"more")
+                for reason in skyline.game_link_reason, skyline.needs_build:
+                    with self.subTest(runtime=runtime, asked=reason.__name__):
+                        self.assertEqual(reason(self.tree), "the game's code has to be read again for this version" if wrong else None)
+            # a newer program with the plugins of before starts no test, one with another plugin does
+            for refresh, reason, tests in ((None, skyline.NEW_VERSION, 0), ("hdr", skyline.NEW_VERSION, 1), (None, None, 1)):
+                reasons = iter([reason, reason, None])
+                with self.subTest(refresh=refresh, reason=reason), mock.patch.object(skyline, "sync"), \
+                        mock.patch.object(skyline, "cache_mod_plugins"), mock.patch.object(skyline, "stale_hooks", lambda t: []), \
+                        mock.patch.object(skyline, "plugin_refresh_reason", lambda t, r=refresh: r), \
+                        mock.patch.object(skyline, "game_link_reason", lambda t: next(reasons, None)), \
+                        mock.patch.object(skyline, "run_logged", return_value=0) as ran, \
+                        mock.patch.object(skyline, "probe_and_apply") as probe:
+                    self.assertEqual(skyline.build(self.tree, 1, log=lambda text: None), 0)
+                    self.assertEqual((ran.call_count, probe.call_count), (1 if reason else 0, tests))
+            # and the tool that prepares the shaders came with it
+            tool = os.path.join(self.tree, "build-linux", "shaderaot")
+            self.put("build-linux/shaderaot", when=1)
+            with mock.patch.object(shader_aot, "ROOT", self.tree), mock.patch.object(shader_aot, "build_tool_linux") as built:
+                shader_aot.build_tool(tool)
+                built.assert_not_called()
+        dragoon.write_note(os.path.join(self.tree, "build-linux", dragoon.NOTE))   # (a program built here in its place)
+        self.assertFalse(dragoon.shipped(self.tree))
+
 
 if __name__ == "__main__":
     unittest.main()

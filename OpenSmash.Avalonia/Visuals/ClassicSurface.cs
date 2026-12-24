@@ -127,6 +127,7 @@ public sealed partial class ClassicSurface : Control
     string _status="Looking for your game files…";
     Color _statusColor=Color.FromArgb(180,180,176);
     bool Installed => Project?.IsBuilt==true;
+    bool Finished => Project?.IsFinished==true;   // (the program came in a package: setup compiles nothing)
     sealed class Prompt
     {
         public string Title="",Body="",Yes="OK",Mid="",No="";
@@ -254,7 +255,8 @@ public sealed partial class ClassicSurface : Control
         _gameStatus=_gameOk==true?"Game folder selected — Check files verifies the dump":"Choose the folder containing your own dumped game";
         _keysStatus=_keysOk==true?"prod.keys found":"prod.keys was not found in this folder";
         _fwStatus=_fwPath==""?"Optional: open-source fonts will be used":_fwOk==true?"Firmware folder selected":"Folder not found";
-        _status=Installed?"Check the folders, then Rebuild. Steps already done are skipped.":"Choose your files, type a username, then Set up and build.";
+        _status=Finished?"Choose your files, type a username, then Set up."
+            :Installed?"Check the folders, then Rebuild. Steps already done are skipped.":"Choose your files, type a username, then Set up and build.";
         InvalidateVisual();return _gameOk==true&&_keysOk==true&&_fwOk==true;
     }
     void UpdateNativeControls()
@@ -430,7 +432,7 @@ public sealed partial class ClassicSurface : Control
     public void Confirm(string title,string message,Action yes) { _modal=new Prompt{Title=title,Body=message,Yes="YES",No="CANCEL",OnYes=yes};UpdateNativeControls();InvalidateVisual(); }
     public void BeginInstall()
     {
-        ResetSteps();_running=true;_succeeded=false;_jobStart=DateTime.Now;_view="build";IsInstaller=true;_log.Clear();_status="Working… this can take from 30 minutes to a few hours.";UpdateNativeControls();InvalidateVisual();
+        ResetSteps();_running=true;_succeeded=false;_jobStart=DateTime.Now;_view="build";IsInstaller=true;_log.Clear();_status=Finished?"Reading your game files…":"Working… this can take from 30 minutes to a few hours.";UpdateNativeControls();InvalidateVisual();
     }
     public void ReceiveInstallLine(string line)
     {
@@ -445,7 +447,7 @@ public sealed partial class ClassicSurface : Control
         _modal=null;_running=false;_jobEnd=DateTime.Now;_succeeded=exit==0&&_doneOk!=false&&Installed;_failedBefore=!_succeeded;
         foreach(var step in _steps.Where(s=>s.State=="run"))SetStepState(step,_succeeded?"done":"fail",null,"");
         if(!_succeeded&&_errMsg=="")_errMsg=$"Setup stopped (exit {exit}). See the log, fix the problem, then resume.";
-        _status=_succeeded?"The game is built. Press Continue to open the launcher.":_errMsg;InvalidateVisual();
+        _status=_succeeded?(Finished?"The game is ready. Press Continue to open the launcher.":"The game is built. Press Continue to open the launcher."):_errMsg;InvalidateVisual();
     }
     public void BeginShaderStep()
     {

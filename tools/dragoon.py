@@ -40,6 +40,7 @@ SLOT = 0x1000000   # (runtime/host.c SLOT_SHIFT)
 SETJMP = "rt_guest_setjmp"
 REGIONS = "regions.bin"   # (what the last run compiled, for the next one: runtime/dragoon.cpp writes it)
 NOTE = "dragoon.txt"   # (beside a program with Dragoon: its build writes it, another kind of build removes it)
+SHIPPED = "shipped.txt"   # (beside a program that came finished in a package: tools/linux/ready_made.py writes it)
 SOURCES = ("dragoon.cpp", "dragoon_modules.c")   # (of runtime/: only in a program with Dragoon)
 RUNTIME = "dragoon_runtime.c"   # (generated: runtime_text)
 WINDOWS = "x86_64-pc-windows-msvc"
@@ -84,13 +85,45 @@ def write_note(path):
 def windows_program(out):
     """<out>/ssbu.exe with Dragoon."""
     os.makedirs(out, exist_ok=True)
+    mark = os.path.join(os.path.dirname(path), SHIPPED)
+    if os.path.exists(mark):   # (built here now)
+        os.remove(mark)
     return recomp.link([], os.path.join(out, "ssbu.exe"), jit=library(os.path.join(out, "dragoon"), WINDOWS))
 
 
 def built_with_it(tree):
     """Whether a tree's program is one with Dragoon."""
+    note = beside_program(tree, NOTE)
+    return note is not None and os.path.isfile(note)
+
+
+def shipped(tree):
+    """Whether a tree's program came finished: nothing is compiled there, whatever its files' dates are."""
+    return built_with_it(tree) and os.path.isfile(beside_program(tree, SHIPPED))
+
+
+def write_shipped(out, runtime):
+    """SHIPPED in the folder of a program: the number that its modules' files must have (runtime_id)."""
+    with open(os.path.join(out, SHIPPED), "w", newline="\n") as f:
+        f.write(f"runtime {runtime_id(runtime):#x}\n")
+
+
+def for_another_program(tree):
+    """Whether a tree's modules are those of a finished program that was here before this one."""
+    try:
+        with open(beside_program(tree, SHIPPED), encoding="utf-8") as f:
+            wanted = int(f.read().split()[1], 16)
+        with open(os.path.join(tree, "dump", "modules", "main.module.bin"), "rb") as f:
+            head = f.read(16)
+    except (OSError, ValueError, IndexError):
+        return True
+    return head != struct.pack("<8sQ", MAGIC, wanted)
+
+def beside_program(tree, name):
+    """A file beside a tree's program, or None on a system that Dragoon isn't for."""
     built = "build" if sys.platform == "win32" else "build-linux" if sys.platform.startswith("linux") else None
-    return built is not None and os.path.isfile(os.path.join(tree, built, NOTE))
+    return built and os.path.join(tree, built, name)
+
 
 
 def ready(tree, name):
@@ -105,13 +138,14 @@ def ready(tree, name):
 
 
 def commands(tree, jobs):
-    """The commands that make a tree's modules and program, in order."""
+    """The commands that make a tree's modules and program, in order. The modules' alone where the program is SHIPPED."""
     this = [sys.executable, os.path.join(TOOLS, "dragoon.py")]
     program = ([*this, "--windows", "--out", os.path.join(tree, "build")] if sys.platform == "win32" else
                [sys.executable, os.path.join(TOOLS, "linux", "build_linux.py"), "--dragoon", "--port", tree,
                 "--out", os.path.join(tree, "build-linux"), "--jobs", str(jobs)])
-    return [[*this, os.path.join(tree, "dump", "exefs"), "--out", os.path.join(tree, "dump", "modules"),
-             "--nro", os.path.join(tree, "dump", "nro")], program]
+    modules = [*this, os.path.join(tree, "dump", "exefs"), "--out", os.path.join(tree, "dump", "modules"),
+               "--nro", os.path.join(tree, "dump", "nro")]
+    return [modules] if shipped(tree) else [modules, program]
 
 
 def runtime_id(runtime):

@@ -342,6 +342,7 @@ try
     Check(unbuilt.Surface.CurrentView=="installer:setup","placing the launcher beside an unbuilt project shows the installer");unbuilt.Close();
     ChangeChecks.Controller(root);
     HdrChecks.Run(root,screenshot==null?null:Path.GetDirectoryName(screenshot));
+    FinishedSetupChecks.Run(root,screenshot==null?null:Path.GetDirectoryName(screenshot));
     UpstreamChecks.Run(root);
     ThemeChecks.Run(root);
     ThemePresetChecks.Run(root);

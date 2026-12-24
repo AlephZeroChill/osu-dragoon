@@ -19,6 +19,8 @@ public sealed partial class MainWindow
     async Task CheckUpdates(bool atBoot=false)
     {
         if(_closed||_updateBusy)return;
+        // (a package with the finished program: GitHub's releases are the recompiled game's sources, and would replace this one's)
+        if(_project?.IsFinished==true){_updateStatus="uptodate";Surface.SetUpdateResult("uptodate","To update, start a newer OpenSmash AppImage. Your save, mods and settings stay.");return;}
         _updateBusy=true;_updateStatus="checking";Surface.SetUpdateResult("checking","");
         string local="",head="",message="";int behind=0;
         _releaseCommit=null;

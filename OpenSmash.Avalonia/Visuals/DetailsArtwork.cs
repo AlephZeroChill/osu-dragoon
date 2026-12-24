@@ -428,7 +428,7 @@ public sealed partial class ClassicSurface
             float xCheck = showApply ? xApply - 12 * s - wCheck : xBuild + wBuild + 12 * s;
             bool canCheck = !_updateChecking && !_updateApplying;
             // Rebuild action (main's update:build, tools/rebuild-all.ps1): MainWindow.RebuildAll.
-            bool canBuild = !Busy && canCheck;
+            bool canBuild = !Busy && canCheck && Project?.IsFinished != true;   // (nothing is built where the program came finished)
             ArtworkTheme.ButtonAnimated(g, "BUILD GAME + LAUNCHER", xBuild, by, wBuild, bh, s, true, Hov("update:build", canBuild && _hover == "update:build"), canBuild, 11 * s, _alpha, press: Press("update:build"));
             if (canBuild) AddHit("update:build", xBuild, by, wBuild, bh);
             ArtworkTheme.ButtonAnimated(g, _updateState == "checking" ? "CHECKING\u2026" : "CHECK FOR UPDATE", xCheck, by, wCheck, bh, s, false, Hov("update:check", canCheck && _hover == "update:check"), canCheck, 12 * s, _alpha, press: Press("update:check"));

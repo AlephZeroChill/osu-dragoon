@@ -380,6 +380,40 @@ class SystemTests(unittest.TestCase):
         self.assertTrue(text.startswith('[Desktop Entry]\nType=Application\n'))
 
 
+class FinishedTests(unittest.TestCase):
+    """Setup where the program came in a package (set_up_finished): what of the installer's steps it runs."""
+
+    def set_up(self, vulkan=True, update_only=False, files=None):
+        ran, out = [], io.StringIO()
+        steps = {n: (lambda *_a, n=n, **_k: ran.append(n)) for n in ('step_check_pc', 'step_python', 'step_launchers', 'step_packages',
+                                                                    'step_parts', 'step_update', 'step_opensmash_launcher')}
+        def failing_files(_a):
+            ran.append('step_files')
+            if files:
+                raise il.Stop(files)
+        with unittest.mock.patch.multiple(il, **steps, step_files=failing_files, vulkan_ready=lambda: vulkan, venv_python=lambda: sys.executable,
+                                          step_build=lambda _a, _f: ran.append('step_build') or True), contextlib.redirect_stdout(out):
+            code = il.set_up_finished(types.SimpleNamespace(update_only=update_only))
+        return code, ran, out.getvalue()
+
+    def test_only_the_players_files_are_read(self):
+        code, ran, _said = self.set_up()
+        self.assertEqual((code, ran), (0, ['step_check_pc', 'step_files', 'step_launchers', 'step_build']))
+
+    def test_what_stops_it_is_said(self):
+        code, ran, said = self.set_up(vulkan=False)
+        self.assertEqual((code, ran), (1, ['step_check_pc']))
+        self.assertIn('ERROR: No Vulkan driver', said)
+        code, ran, said = self.set_up(files='no keys there')
+        self.assertEqual((code, ran[-1]), (1, 'step_files'))
+        self.assertIn('ERROR: no keys there', said)
+
+    def test_an_update_is_a_new_appimage(self):
+        code, ran, said = self.set_up(update_only=True)
+        self.assertEqual((code, ran), (0, []))
+        self.assertIn('AppImage', said)
+
+
 class PartsTests(unittest.TestCase):
     def test_parts_match_the_toolchain(self):
         """Where the parts go is where tools/linux/toolchain.py and build_vkd3d.py look."""

@@ -76,7 +76,11 @@ public sealed partial class ClassicSurface
             float leftW = right - left - rightW - gap;
             float rx = left + leftW + gap;
 
-            if (Installed)
+            if (Finished)
+                PaintHeader(g, W, Installed ? "GAME FILES" : "FIRST-TIME SETUP", Installed ? "READ YOUR FILES AGAIN" : "CHOOSE YOUR FILES",
+                    Installed ? "New DLC: put its .nsp files in the game folder (or a dlc folder in it), or install it in your emulator. Then Set up."
+                        : "Put the game, its 13.0.5 update and your DLC in one folder. Folders found on this PC are filled in.");
+            else if (Installed)
                 PaintHeader(g, W, "GAME FILES", "REBUILD THE GAME",
                     "New DLC: put its .nsp files in the game folder (or a dlc folder in it), or install it in your emulator. Then Rebuild.");
             else
@@ -94,6 +98,45 @@ public sealed partial class ClassicSurface
                 ArtworkTheme.DrawText(g, "Username", f, ArtworkTheme.Text, left + 4 * s, nameY, 108 * s, 36 * s);
             // The native username control is arranged at these same coordinates by ClassicSurface.
 
+            if (Finished) PaintSetupFinished(g, rx, rightW);
+            else PaintSetupOptions(g, rx, rightW);
+
+            float ay = 574 * s;
+            string label = _failedBefore ? "RESUME"
+                : Finished ? "SET UP"
+                : _succeeded && _jobKind == "install" && !_jobDry ? "BUILD AGAIN"
+                : Installed ? "REBUILD"
+                : "SET UP AND BUILD";
+            float ax = ActionButton(g, "act:check", "CHECK FILES", left, ay, primary: false);
+            ax = ActionButton(g, "act:install", label, ax, ay, primary: true);
+            ax = ActionButton(g, "act:logs", "OPEN LOGS", ax, ay, false);
+            if (Installed) ActionButton(g, "act:home", "BACK", ax, ay, false);
+        }
+
+        // Where the program came finished (tools/dragoon.py shipped): there is nothing to choose about a build.
+        void PaintSetupFinished(Graphics g, float rx, float rightW)
+        {
+            float s = _s, y = 158 * s, tw = rightW - 32 * s;
+            SectionLabel(g, "WHAT HAPPENS", rx, 138 * s);
+            ArtworkTheme.Card(g, rx, y, rightW, 392 * s, 10 * s, s);
+            y += 16 * s;
+            void Part(string title, string text, float h)
+            {
+                using (var f = ArtworkTheme.Display(16 * s))
+                    ArtworkTheme.Label(g, title, f, ArtworkTheme.Text, rx + 16 * s, y, 18 * s, 0.16f * s);
+                using (var f = ArtworkTheme.Body(13 * s))
+                    ArtworkTheme.DrawWrapped(g, text, f, ArtworkTheme.Muted, rx + 16 * s, y + 24 * s, tw, h * s);
+                y += (h + 40) * s;
+            }
+            Part("ABOUT A MINUTE", "OpenSmash reads your game files, applies the update and gets the plugins that mods need. Nothing else is installed.", 54);
+            Part("LEAVE YOUR GAME FILES WHERE THEY ARE", "The game is read from them while you play, so it takes about 5 GB here instead of a second copy. If you move them, run this setup again.", 72);
+            Part("THE FIRST MATCHES", "Some effects can stutter the first time they appear. The launcher prepares them in the background while it is open.", 54);
+            PaintOption(g, "opt:shortcuts", "Make a desktop shortcut", _optShortcuts, rx, y, rightW, 36 * s, "A desktop shortcut that starts OpenSmash.");
+        }
+
+        void PaintSetupOptions(Graphics g, float rx, float rightW)
+        {
+            float s = _s;
             SectionLabel(g, "OPTIONS", rx, 138 * s);
             float oy = 158 * s;
             float cardH = 392 * s;
@@ -124,16 +167,6 @@ public sealed partial class ClassicSurface
             if (Project?.Platform == OpenSmash.Core.DesktopPlatform.Windows)
                 PaintOption(g, "opt:license", "Accept Microsoft's license terms for the C runtime and Windows SDK (the compiler download, about 570 MB)", _optLicense, rx, oy + 64 * s, rightW, 72 * s, "Read them first: https://go.microsoft.com/fwlink/?LinkId=2327714");
             else using (var f = ArtworkTheme.Body(12.5f * s)) ArtworkTheme.DrawWrapped(g, "The platform installer checks and installs the build dependencies. System authorization is handled by your desktop; completed work is kept if setup stops.", f, ArtworkTheme.Muted, rx + 16 * s, oy + 70 * s, rightW - 32 * s, 68 * s);
-
-            float ay = 574 * s;
-            string label = _failedBefore ? "RESUME"
-                : _succeeded && _jobKind == "install" && !_jobDry ? "BUILD AGAIN"
-                : Installed ? "REBUILD"
-                : "SET UP AND BUILD";
-            float ax = ActionButton(g, "act:check", "CHECK FILES", left, ay, primary: false);
-            ax = ActionButton(g, "act:install", label, ax, ay, primary: true);
-            ax = ActionButton(g, "act:logs", "OPEN LOGS", ax, ay, false);
-            if (Installed) ActionButton(g, "act:home", "BACK", ax, ay, false);
         }
 
         float PaintPathRow(Graphics g, string id, string title, string hint, string path, string status, bool? ok, float x, float y, float w)
@@ -198,15 +231,16 @@ public sealed partial class ClassicSurface
             float s = _s, left = 96 * s, right = W - 96 * s;
             bool failed = !_running && !_succeeded;
 
-            string what = _jobKind == "bootstrap" ? "SETUP" : _jobKind == "update" ? "UPDATE" : _jobDry ? "DRY RUN" : "BUILD";
+            string what = _jobKind == "bootstrap" ? "SETUP" : _jobKind == "update" ? "UPDATE" : _jobDry ? "DRY RUN" : Finished ? "SETUP" : "BUILD";
             string title = _running
-                ? (_jobKind == "bootstrap" ? "GETTING READY" : _jobKind == "update" ? "UPDATING" : _jobDry ? "DRY RUN" : "BUILDING THE GAME")
+                ? (_jobKind == "bootstrap" ? "GETTING READY" : _jobKind == "update" ? "UPDATING" : _jobDry ? "DRY RUN" : Finished ? "SETTING UP" : "BUILDING THE GAME")
                 : _succeeded
                     ? (_jobKind == "install" && !_jobDry ? "READY TO PLAY" : what + " FINISHED")
                     : what + " STOPPED";
             string sub = _running
                 ? (_jobKind == "bootstrap" ? "Setting up a private Python for the installer (one time, about 100 MB). Nothing is installed system-wide."
                    : _jobKind == "update" ? "Getting the latest version of OpenSmash."
+                   : Finished ? "This takes about a minute."
                    : "This takes from 30 minutes to a few hours. You can close the window: the next start goes on from where it stopped.")
                 : _succeeded ? _status
                 : "Nothing that finished is lost. Fix the problem below, then resume.";
