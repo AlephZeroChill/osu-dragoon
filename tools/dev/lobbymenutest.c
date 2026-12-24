@@ -83,6 +83,7 @@ void display_fit(unsigned w, unsigned h, unsigned *x, unsigned *y, unsigned *fw,
 }
 int gfx_window_focused(void) { return 1; }
 void gfx_closing(void) {}
+void online_delay_changed(void) {}
 static volatile LONG osk_frames;   /* (osk: a "renderer" that shows frames again, so the keyboard is the menu's) */
 int gfx_present_again(void) { return osk_frames; }
 static int renderer_saved;   /* (the Display page's Renderer row: what it saved, shown again) */
