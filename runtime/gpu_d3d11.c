@@ -43,7 +43,6 @@
 #include <sys/file.h>  /* flock: one warm pass at a time */
 #include <sys/resource.h>
 #include <sys/stat.h>
-#include <sys/uio.h>   /* process_vm_readv */
 #include "linux/dxvk_cache.h"   /* (DXVK's and Mesa's shader caches, kept between runs) */
 #include <unistd.h>
 #endif
@@ -4216,15 +4215,9 @@ static int read_guarded(void *dst, u64 g, u32 n) {
     rt_probing = 0;
     return ok;
 }
-#else   /* (Linux: process_vm_readv fails with EFAULT where a read would fault) */
-static int read_guarded(void *dst, u64 g, u32 n) {
-    struct iovec to = {dst, n}, from = {G2V(g), n};
-    ssize_t got = process_vm_readv(getpid(), &to, 1, &from, 1, 0);
-    if (got == (ssize_t)n) return 1;
-    if (got >= 0 || errno == EFAULT) return 0;
-    memcpy(dst, P(void, g), n);   /* (where the call isn't allowed, as in some sandboxes: a plain read) */
-    return 1;
-}
+#else
+size_t rt_copy_guarded(void *dst, const void *src, size_t n);   /* host.c: how many bytes could not be read */
+static int read_guarded(void *dst, u64 g, u32 n) { return !rt_copy_guarded(dst, G2V(g), n); }
 #endif
 
 /* A partial page's bytes inside the region (n at g; was: as the GPU copy last took them): taken

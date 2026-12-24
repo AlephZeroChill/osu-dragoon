@@ -105,6 +105,18 @@ const char *rt_data_dir;
 /* This thread is reading another thread's stack (debug_profile.c): a fault there is expected and
  * handled where it happens, not a crash. */
 __declspec(thread) int rt_probing;
+#ifdef __linux__
+/* Copies n bytes of guest memory that may be gone (the game gives some back that a GPU binding still reaches): how many it
+ * could not copy, the last ones. A single instruction reads, so on_fault knows where a fault is no crash and goes on behind
+ * it, and the instruction's own count is what is left. process_vm_readv can do the same, but it is a system call: the Vulkan
+ * back end makes some 5,700 of these copies a frame, and that took 3 of the 5 ms it needed for one. */
+extern const char rt_guarded_read[], rt_guarded_done[];
+__attribute__((noinline)) size_t rt_copy_guarded(void *dst, const void *src, size_t n) {
+    __asm__ volatile("rt_guarded_read: rep movsb\n"
+                     "rt_guarded_done:" : "+D"(dst), "+S"(src), "+c"(n) : : "memory");
+    return n;
+}
+#endif
 
 /* ---- diagnostics ----------------------------------------------------------------- */
 static struct HostFn { u64 host, guest; } *by_host;   /* guest == 0 marks runtime code */
@@ -1580,6 +1592,10 @@ static void on_fault(int sig, siginfo_t *si, void *ucv) {
     if (sig == SIGSEGV && writing && rb_marks_fault(si->si_addr)) return;
 #endif
     u64 addr = (u64)si->si_addr, pc = (u64)uc->uc_mcontext.gregs[REG_RIP];
+    if (!writing && pc == (u64)rt_guarded_read && (sig == SIGSEGV || sig == SIGBUS)) {   /* (rt_copy_guarded) */
+        uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(u64)rt_guarded_done;
+        return;
+    }
     static volatile pid_t reporter;
     pid_t me = gettid(), none = 0;
 #endif
