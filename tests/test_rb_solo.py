@@ -111,6 +111,19 @@ class SoloTests(unittest.TestCase):
                 self.assertIsNotNone(m, out)
                 self.assertGreater(int(m[1]), 90, out)
 
+    def test_stall_load_does_not_silence_sends(self):
+        # After a peer stall, kernel_rb_load() rewinds the fixed guest clock (rb_vtick) back to the pre-stall save.
+        # Carrying host-side SO.sent136/144 across the load (mode='sent_clock') puts the last-send timestamp in the
+        # future of rb_vtick, silencing outgoing packets and trapping both games in a repeating burst/freeze death loop.
+        code_bug, out_bug, bug = self.run_one(64, 5, 0, 6, 2, 2, 'sent_clock', extra_env={'STALL': '500:800'})
+        self.assertIsNotNone(bug, out_bug)
+        self.assertTrue(code_bug != 0 or bug[2] > 50, f'expected host-carried sent136/144 to freeze peer: {out_bug}')
+        self.assertGreater(bug[1], 100, f'expected host-carried sent136/144 to cascade stalls: {out_bug}')
+        code_fix, out_fix, fix = self.run_one(64, 5, 0, 6, 2, 2, 'solo', extra_env={'STALL': '500:800'})
+        self.assertEqual(code_fix, 0, out_fix)
+        self.assertEqual(fix[2], 0, f'expected guest-clock-consistent sends to keep peer smooth: {out_fix}')
+        self.assertLessEqual(fix[1], 55, out_fix)
+
     def test_the_test_can_fail(self):
         for bug in ('packets', 'pads', 'checks', 'end'):
             with self.subTest(bug=bug):

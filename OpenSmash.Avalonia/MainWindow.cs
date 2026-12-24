@@ -282,6 +282,8 @@ public sealed partial class MainWindow : Window
             Directory.CreateDirectory(p.PathIn("build"));
             await EnsureOnlineFiles();   // #394: OnlineFiles.cs
             string log=p.PathIn("build","opensmash-play.log");
+            string prevLog=p.PathIn("build","opensmash-play.prev.log");
+            if(File.Exists(log)){try{File.Copy(log,prevLog,true);}catch(IOException){}}
             // (v0.5.0: the account's lobby ticket for the official lobbies, renewed while the game runs; MainWindow.Account.cs)
             var ticket=await AccountPassForGame(p.Root);
             PresenceStop();   // (the game's own Rich Presence takes over; MainWindow.Discord.cs)

@@ -57,7 +57,6 @@ static struct {
     int tail;                                /* the fight is over: the frames it ran are still to be released */
     int hold_end, hold_io; double hold_t0;   /* no new frame: the fight looks over on guesses; a thread's event waits */
     int saw_match, no_match, pre;               /* the lockstep was in this match; not played here after all; copies taken before GO! */
-    i64 sent136, sent144;                    /* the step's last sends as they were, not as a load puts them back */
     double sent_ms[SO_KEEP]; u32 sent_key[SO_KEEP], sent_new;
     u32 rng[SO_KEEP], rng_key[SO_KEEP], cmp_key[SO_KEEP];
     long long cmp_ok, cmp_bad; u32 cmp_first_bad;
@@ -285,7 +284,7 @@ static int solo_begin(void) {
     net_own_delay = SO.e; net_own_fixed = set >= 0;
     InterlockedIncrement(&rb_ping_gen);
     SO.tail = SO.sent = SO.hold_end = SO.hold_io = 0; SO.pre = 0;
-    SO.sent136 = (i64)ld64(self + 136); SO.sent144 = (i64)ld64(self + 144); SO.sent_new = 0;
+    SO.sent_new = 0;
     memset(solo_raw, 0, sizeof solo_raw); solo_loaded = 0;
     memset(SO.sent_key, 0, sizeof SO.sent_key); memset(SO.rng_key, 0, sizeof SO.rng_key); memset(SO.cmp_key, 0, sizeof SO.cmp_key);
     memset(SO.put_key, 0, sizeof SO.put_key); SO.put_bad = SO.apart = 0; SO.wr_n = 0; memset(SO.wr, 0, sizeof SO.wr);
@@ -486,15 +485,26 @@ int rb_solo_pad(Cpu *c) {
     c->x[0] = 1;
     return 1;
 }
-/* around main+0x16d7730, the step: how far ahead it may read, and nothing sent from a frame that runs again */
+/* around main+0x16d7730, the step: how far ahead it may read, and nothing sent from a frame that runs again.
+ * Never carry host-side copies of [self + 136] / [self + 144] across a rollback load: kernel_rb_load() rewinds
+ * the fixed guest clock (rb_vtick) back to the save, so writing a post-stall timestamp back into guest memory
+ * put the last-send time seconds in the future of the guest clock and silenced all outgoing packets until the
+ * clock caught up (trapping both games in a self-perpetuating 18-frame burst / 1-2 s freeze death loop). */
 static u8 solo_delay_was;
+static i64 solo_saved136, solo_saved144;
 int rb_solo_step_before(u64 self) {
     if (!solo_live || self != SO.self) return 0;
     int ahead = (i16)((u16)(SO.base + solo_done + (u32)SO.e) - ld16(self + 2));
     solo_delay_was = ld8(self + 65);
     st8(self + 65, (u8)(ahead < 0 ? 0 : ahead > 60 ? 60 : ahead));
-    if (rb_fast > 1) { st64(self + 136, (u64)(SO.sent136 + SO_FAR)); st64(self + 144, (u64)(SO.sent144 + SO_FAR)); }
-    else { st64(self + 136, (u64)(SO.sent136 > 2000000 ? SO.sent136 - 2000000 : SO.sent136)); st64(self + 144, (u64)SO.sent144); }   /* (2 ms: a frame a little short is a frame) */
+    solo_saved136 = (i64)ld64(self + 136);
+    solo_saved144 = (i64)ld64(self + 144);
+    if (rb_fast > 1) {
+        st64(self + 136, (u64)(solo_saved136 + SO_FAR));
+        st64(self + 144, (u64)(solo_saved144 + SO_FAR));
+    } else if (solo_saved136 > 2000000) {
+        st64(self + 136, (u64)(solo_saved136 - 2000000));   /* (2 ms: a frame a little short is a frame) */
+    }
     return 1;
 }
 /* a frame run again takes one own pad a step, as the first time, but the first time there may have been more steps than
@@ -508,11 +518,11 @@ static void solo_checks(u64 self);
 void rb_solo_step_after(u64 self) {
     if (!solo_live || self != SO.self) return;
     st8(self + 65, solo_delay_was);
-    if (rb_fast > 1) { st64(self + 136, (u64)SO.sent136); st64(self + 144, (u64)SO.sent144); }
-    else {
-        i64 a = (i64)ld64(self + 136), b = (i64)ld64(self + 144);
-        if (a != SO.sent136 - 2000000) SO.sent136 = a; else st64(self + 136, (u64)SO.sent136);
-        SO.sent144 = b;
+    if (rb_fast > 1) {
+        st64(self + 136, (u64)solo_saved136);
+        st64(self + 144, (u64)solo_saved144);
+    } else if (solo_saved136 > 2000000 && (i64)ld64(self + 136) == solo_saved136 - 2000000) {
+        st64(self + 136, (u64)solo_saved136);
     }
     solo_take(self, 1);
     u32 newest = rbn_local_newest();
@@ -673,7 +683,7 @@ static void solo_sync(u32 key) {
     u32 used = 0;
     double least = solo_sync_early(&used, NULL);
     if (least > 1e8) return;
-    if (SO.waiting || (SO.wait_end_ms > 0 && now_ms() - SO.wait_end_ms < 500.0)) {
+    if (SO.waiting) {
         solo_ts_n = 0; SO.sync_last_used = used; SO.sync_stale = 0; return;
     }
     if (used == SO.sync_last_used) {
@@ -692,9 +702,12 @@ static void solo_sync(u32 key) {
     solo_ts_e[solo_ts_n % 64] = least;
     solo_ts_h[solo_ts_n % 64] = (double)(i32)(net_remote_low() - key);
     solo_ts_n++;
-    if (solo_ts_n < (u32)win) return;
+    /* (if we drifted far ahead during a brief stall, don't wait a full 20-frame window before pulling back) */
+    int n = solo_ts_n < (u32)win ? (int)solo_ts_n : win;
+    if (n < win && !(n >= 6 && SO.sync_stale == 0)) return;
     double lo = 1e9, h = 0;
-    for (int k = 1; k <= win; k++) { double v = solo_ts_e[(solo_ts_n - k) % 64]; if (v < lo) lo = v; h += solo_ts_h[(solo_ts_n - k) % 64] / win; }
+    for (int k = 1; k <= n; k++) { double v = solo_ts_e[(solo_ts_n - k) % 64]; if (v < lo) lo = v; h += solo_ts_h[(solo_ts_n - k) % 64] / n; }
+    if (n < win && !(lo > target + 2.0 && h < -2.0)) return;
     SO.early = lo; SO.here = h; SO.jitter = 0; SO.turn = lo - target;
     double err = lo - target, ex = 0;
     if (err > 0.4 && h < 1) { ex = err * gain; if (ex > 1.5) ex = 1.5; }   /* (0.4: catches lo == 2.0 when RTT is an exact multiple of a frame) */

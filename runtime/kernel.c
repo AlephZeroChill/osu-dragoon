@@ -1415,6 +1415,9 @@ static u32 wait_objects(Cpu *c, u64 handles, u32 count, i64 timeout, u32 *index)
  * seen signalled), and is freed when the wait ends. (The handle array is the waiting thread's
  * own: it does not change under the wait.) */
 static u32 wait_synchronization(Cpu *c, u64 handles, u32 count, i64 timeout, u32 *index) {
+    /* (rollback, SSBU_RB) A thread whose event is already signaled (e.g., the audio thread draining audio.skip
+     * after a load) returns from wait_objects without reaching kwait(); park here if a hold is active. */
+    if (rb_hold) rb_park(c->thread);
     if (!recycle) return wait_objects(c, handles, count, timeout, index);
     for (u32 i = 0; i < count; i++)
         if (!slot_of(ld32(handles + 4 * i))) return R_INVALID_HANDLE;
@@ -1430,6 +1433,7 @@ static u32 wait_synchronization(Cpu *c, u64 handles, u32 count, i64 timeout, u32
 
 static u32 wait_for_address(Cpu *c, u64 addr, u32 type, i32 value, i64 timeout) {
     KThread *me = c->thread;
+    if (rb_hold) rb_park(me);
     i32 v = (i32)ld32(addr);
     if (type == 0 || type == 1) { if (!(v < value)) return R_INVALID_STATE; }
     else if (type == 2) { if (v != value) return R_INVALID_STATE; }
@@ -1707,6 +1711,7 @@ static void system_call(Cpu *c, u32 n) {
         x[0] = R_OK;
         break;
     case 0x1A:     /* ArbitrateLock(owner handle, mutex address, own handle) */
+        if (rb_hold) rb_park(me);
         if (ld32(x[1]) == ((u32)x[0] | WAITERS)) {
             me->mutex_tag = (u32)x[2];
             enqueue(me, WAIT_MUTEX, x[1]);

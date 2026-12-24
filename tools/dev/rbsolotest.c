@@ -75,7 +75,7 @@ static u32 net_remote_low(void) {
     return low;
 }
 static void net_rollback(Cpu *c, u64 frame, u32 key, u32 m);
-static int bug_packets, bug_pads, bug_checks, bug_end;
+static int bug_packets, bug_pads, bug_checks, bug_end, bug_sent_clock;
 #define fprintf(f, ...) (verbose ? fprintf(f, __VA_ARGS__) : 0)
 static int verbose;
 #include "../../runtime/hle_rb_solo.h"
@@ -88,7 +88,7 @@ static int verbose;
 #define RINGS (HEAP + 0x64000)      /* the stations' two rings' frames */
 #define RNGP (HEAP + 0x70000)
 #define PKT (HEAP + 0x70100)        /* (a connection's packet number: + 8) */
-#define TOY (HEAP + 0x70200)        /* +0 the state, +8 the frames run, +12 the fight is over */
+#define TOY (HEAP + 0x70200)        /* +0 the state, +8 the frames run, +12 the fight is over, +16 guest vtick (ns, rewound on load!) */
 #define CAP 40
 #define FIRST 65000                 /* the lockstep's first number: it goes over 65535 in the fight */
 #define GO 100
@@ -115,9 +115,10 @@ static void setup(int g) {
     st64(0x71052C4D08ull, HEAP + 0x71000); st64(HEAP + 0x71008, SELF); st64(PAD_FRAME_CTRL, PC);
     st64(SO_RNG, RNGP); st64(RNGP, RNGP + 16); st64(RNGP + 16, RNGP + 32); st64(RNGP + 24, RNGP + 72);
     st8(SELF + 1, (u8)g); st8(SELF + 65, (u8)delay); st8(SELF + 66, 1); st8(SELF + 98, 4); st8(SELF + 56, 1);
-    st16(SELF + 2, FIRST); st16(SELF + 4, FIRST);
+    st16(SELF + 2, FIRST); st16(SELF + 4, FIRST); st16(SELF + 6, FIRST);
     float trip = (float)(2 * way); memcpy(at_(SELF + 20, 4), &trip, 4);
     st32(PC + 8, 1); st8(PC + 13, (u8)((1 << games) - 1));
+    st64(TOY + 16, 1000000000ull);
     for (int p = 0; p < 8; p++) {
         st8(SELF + 0x40000 + 38088 + 8ull * (u64)p, p < games ? (u8)p : 255); st8(SELF + 0x40000 + 38089 + 8ull * (u64)p, p < games);
         st64(PC + 768 + 72ull * (u64)p, 4); st64(PC + 800 + 72ull * (u64)p, QDATA + 64ull * (u64)p);
@@ -169,6 +170,14 @@ static void receive(void) {
 }
 static void release_orig(Cpu *c) {
     u64 self = c->x[0]; u16 next = ld16(self + 2); u64 most = 0;
+    {   /* (main+0x16d65d0: self+6 tracks the oldest station's next frame across all active stations) */
+        u16 oldest = next;
+        for (int s = 0; s < games; s++) {
+            u16 u = s == me ? next : ld16(self + 16344ull * (u64)s + 38728);
+            if ((i16)(u - oldest) < 0) oldest = u;
+        }
+        if ((i16)(oldest - ld16(self + 6)) > 0) st16(self + 6, oldest);
+    }
     for (int p = 0; p < games; p++) { u64 n = ld64(PC + 776 + 72ull * (u64)p); if (p == 0 || n < most) most = n; }
     if (most == 3) return;
     u8 need = ld8(self + 60) ? ld8(self + 66) : ld8(self + 65);
@@ -202,13 +211,23 @@ static void step_once(void) {
         memcpy(e, &num, 2); e[5] = 1; memcpy(e + 10, &v, 8);
         push(ring(me, 0), e); st16(SELF + 4, (u16)(num + 1));
     }
-    i64 ns = (i64)(clock_now * 1e6) + 1000000000;
+    i64 ns = (i64)ld64(TOY + 16);
     if (ns - (i64)ld64(SELF + 136) >= 16000000) { st64(SELF + 136, (u64)ns); send_all(); }
 }
+static i64 bug_sent136, bug_sent144;
 static void step(void) {   /* (as hle_online_delay.c wraps it) */
     for (int k = 0; k < 4; k++) {
         int solo = me == 0 && !lockstep_only ? rb_solo_step_before(SELF) : 0;
+        if (solo && bug_sent_clock && rb_fast <= 1) {
+            if (bug_sent136 > (i64)ld64(SELF + 136)) st64(SELF + 136, (u64)(bug_sent136 - 2000000));
+            if (bug_sent144 > (i64)ld64(SELF + 144)) st64(SELF + 144, (u64)bug_sent144);
+        }
         step_once();
+        if (solo && bug_sent_clock && rb_fast <= 1) {
+            i64 a = (i64)ld64(SELF + 136), b = (i64)ld64(SELF + 144);
+            if (a != bug_sent136 - 2000000 && a > bug_sent136) bug_sent136 = a;
+            if (b > bug_sent144) bug_sent144 = b;
+        }
         if (solo) rb_solo_step_after(SELF);
         if (!solo || !rb_solo_step_again(SELF)) break;
     }
@@ -262,6 +281,7 @@ static void pass(void) {   /* one turn of the main loop */
     Cpu c = {{SELF}}; int solo = me == 0 && !lockstep_only, go;
     if (solo) setjmp(back);
     do {
+        st64(TOY + 16, ld64(TOY + 16) + 16666667ull);   /* (kernel.c rb_clock_fixed: +16.67 ms per safe point, rewound by load!) */
         c.x[0] = SELF;
         if (!solo || !rb_solo_release(&c, release_orig)) { c.x[0] = SELF; release_orig(&c); }
         c.x[0] = PC;
@@ -280,7 +300,7 @@ int main(int argc, char **argv) {
     if (getenv("SEED")) rs = (u32)atoi(getenv("SEED")) * 7919u;   /* (another line, and the games started at other times) */
     const char *mode = argv[7]; verbose = getenv("VERBOSE") != NULL;
     lockstep_only = !strcmp(mode, "lockstep"); bug_packets = !strcmp(mode, "packets"); bug_pads = !strcmp(mode, "pads");
-    bug_checks = !strcmp(mode, "checks"); bug_end = !strcmp(mode, "end");
+    bug_checks = !strcmp(mode, "checks"); bug_end = !strcmp(mode, "end"); bug_sent_clock = !strcmp(mode, "sent_clock");
     const double period[GAMES] = {1000.0 / 60 / (1 + (argc > 8 ? atof(argv[8]) : 0) / 100), 1000.0 / 60 * 1.0004, 1000.0 / 60 * 0.9998}; double next[GAMES] = {0, 7, 12};
     if (getenv("SEED")) for (int i = 0; i < GAMES; i++) next[i] = rnd() % 200;
     for (int g = 0; g < games; g++) setup(g);
