@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The game's modules for a program with Dragoon in place of the recompiled game (docs/DRAGOON.md).
 
-Usage: dragoon.py <exefs dir> [--out <dir>] [--nro <dir>]
+Usage: dragoon.py <exefs dir> [--out <dir>] [--nro <dir>] [--jobs N]
        dragoon.py --windows [--out <dir>]
 
 Writes for main, subsdk0, sdk and each NRO, into <out> (default: dump/modules):
@@ -18,6 +18,7 @@ the recompiled build: all code has to lie within 4 GiB here, so they come right 
 Cargo builds. It works on Linux as well, with clang-cl, lld-link and llvm-lib on the PATH, `rustup target add
 x86_64-pc-windows-msvc`, and Microsoft's C runtime and Windows SDK in deps/msvc (tools/msvc_deps.py). The program for
 Linux is tools/linux/build_linux.py --dragoon."""
+import concurrent.futures
 import contextlib
 import hashlib
 import io
@@ -195,26 +196,69 @@ def tables(path, name, base, runtime):
     return head + b"".join(body) + bytes(text.data), size
 
 
-def prepare(exefs, out, nro=None):
+def size_in_memory(path):
+    """How much room a module's image takes, with the unwind tables made for it."""
+    eh = recomp.unwind_tables(path) if path.endswith(".nro") else None
+    return eh[0] + len(eh[1]) if eh else recomp.Module(path).mem_end
+
+
+def write_module(path, name, out, runtime, bases, nro):
+    """A module's two files. Returns what there is to say about it (it runs in a process of its own)."""
+    recomp.NRO_DIR = nro
+    recomp.MODULES.update(bases)
+    said = io.StringIO()
+    with contextlib.redirect_stdout(said):
+        data, _size = tables(path, name, bases[name], runtime)
+        recomp.image(path, os.path.join(out, name + ".reloc.bin"))
+    with open(os.path.join(out, name + ".module.bin"), "wb") as f:
+        f.write(data)
+    return said.getvalue()
+
+
+class Here:
+    """In place of a pool of processes, for one module at a time: in this process, with what was changed in it."""
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+    def map(self, fn, *args, chunksize=1):
+        return map(fn, *args)
+
+    def submit(self, fn, *args):
+        job = concurrent.futures.Future()
+        job.set_result(fn(*args))
+        return job
+
+
+def workers(jobs=None):
+    """Processes for the modules, several at a time: Python reads the game's code, up to 0.6 GB of memory for main."""
+    n = max(1, min(jobs or os.cpu_count() or 1, 16))
+    return concurrent.futures.ProcessPoolExecutor(n) if n > 1 else Here()
+
+
+def prepare(exefs, out, nro=None, jobs=None):
     """Every module's two files, and modules.txt."""
     recomp.NRO_DIR = nro or recomp.NRO_DIR
     os.makedirs(out, exist_ok=True)
     runtime = runtime_id(os.path.join(recomp.ROOT, "runtime"))
     paths = recomp.module_paths(exefs)
-    after = NRO_BASE
     if os.path.exists(os.path.join(out, REGIONS)):   # (a run of the modules before these)
         os.remove(os.path.join(out, REGIONS))
-    for name, path in paths.items():
-        if name not in BOOT:
-            recomp.MODULES[name] = after
-        data, size = tables(path, name, recomp.MODULES[name], runtime)
-        if name not in BOOT:
+    with workers(jobs) as pool:
+        nros = [n for n in paths if n not in BOOT]
+        after, bases = NRO_BASE, {n: recomp.MODULES[n] for n in paths if n in BOOT}
+        for name, size in zip(nros, pool.map(size_in_memory, [paths[n] for n in nros], chunksize=4)):
+            bases[name] = after
             after += (size + SLOT - 1) // SLOT * SLOT
             if after > NRO_LIMIT:
                 raise SystemExit(f"no room left for {name} among the game's modules")
-        recomp.image(path, os.path.join(out, name + ".reloc.bin"))
-        with open(os.path.join(out, name + ".module.bin"), "wb") as f:
-            f.write(data)
+        # (main first: it takes the longest by far)
+        jobs = [pool.submit(write_module, path, name, out, runtime, bases, recomp.NRO_DIR) for name, path in paths.items()]
+        for n, job in enumerate(jobs, 1):
+            print(job.result(), end="")
+            print(f"  {n} of {len(jobs)} modules", flush=True)
     with open(os.path.join(out, "modules.txt"), "w", newline="\n") as f:
         f.writelines(n + "\n" for n in (*BOOT, *(n for n in paths if n not in BOOT)))
 
@@ -245,7 +289,8 @@ def main():
         sys.exit(0 if windows_program(os.path.abspath(recomp.arg("--out", os.path.join(recomp.ROOT, "build")))) else 1)
     if len(sys.argv) < 2 or sys.argv[1].startswith("-"):
         sys.exit(__doc__)
-    prepare(sys.argv[1], recomp.arg("--out", os.path.join(recomp.ROOT, "dump", "modules")), recomp.arg("--nro"))
+    prepare(sys.argv[1], recomp.arg("--out", os.path.join(recomp.ROOT, "dump", "modules")), recomp.arg("--nro"),
+            int(recomp.arg("--jobs") or 0) or None)
 
 
 if __name__ == "__main__":

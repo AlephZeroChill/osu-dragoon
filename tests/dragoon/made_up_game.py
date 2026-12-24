@@ -221,7 +221,8 @@ def main():
     recomp.CODE_PATCHES = {MAIN_ID: [(at["patched_one"], 0x52800020, [0x52800040], "mov w0, #2"),
                                      (at["patched_more"], 0x7100201F, [0x12000800, 0x7100201F], "and w0, w0, #7 before cmp w0, #8")]}
     import dragoon
-    dragoon.prepare(os.path.join(out, "exefs"), os.path.join(out, "modules"), os.path.join(out, "nro"))
+    # (one at a time: in this process, which has the made-up game's own hooks)
+    dragoon.prepare(os.path.join(out, "exefs"), os.path.join(out, "modules"), os.path.join(out, "nro"), jobs=1)
     print(f"wrote {os.path.relpath(out)}")
     if "--recompile" in sys.argv:
         recompile(recomp, out, arg("--recompile", ""))

@@ -70,6 +70,7 @@ every block; an update that doesn't is not 13.0.5's, and is refused (Patch.hash_
 """
 import argparse
 import bisect
+import concurrent.futures
 import hashlib
 import itertools
 import os
@@ -634,21 +635,36 @@ def unconfirmed(patch, digests):
     return [b for b in range(patch.blocks) if digests[b * 32:b * 32 + 32] != patch.hashes[b * 32:b * 32 + 32]]
 
 
+def digests_of(cfg, first, count, block, at_once=256):
+    """The SHA-256 of each of `count` blocks from `first` on, one after another. It reads 4 MB at a time, so that
+    several of these at once don't make a hard disk jump back and forth for every block."""
+    img = RomfsImage(cfg)
+    try:
+        out = bytearray()
+        for b in range(first, first + count, at_once):
+            size = min(at_once, first + count - b) * block
+            data = img.read(b * block, size)
+            data = memoryview(bytes(data).ljust(size, b"\0"))
+            for at in range(0, size, block):
+                out += hashlib.sha256(data[at:at + block]).digest()
+        return bytes(out)
+    finally:
+        img.close()
+
+
 def verify(patch, cfg, report=None):
     """Check every block of the RomFS that `cfg` describes against the update's hash tree;
     `report`: romfs.unverified.txt, written (report_unverified) or removed."""
-    img = RomfsImage(cfg)
-    digests, t0 = bytearray(), time.time()
-    try:
-        for b in range(patch.blocks):
-            data = img.read(b * patch.block, patch.block)
-            if len(data) < patch.block:
-                data += bytes(patch.block - len(data))
-            digests += hashlib.sha256(data).digest()
-            if b % 200000 == 0 and b:
-                log(f"  verified {b:,} of {patch.blocks:,} blocks ({time.time() - t0:.0f}s)")
-    finally:
-        img.close()
+    digests, t0, part = bytearray(), time.time(), 8192
+    parts = [(b, min(part, patch.blocks - b)) for b in range(0, patch.blocks, part)]
+    if len(parts) == 1:   # (small: not worth other processes)
+        digests += digests_of(cfg, 0, patch.blocks, patch.block)
+    elif parts:
+        with concurrent.futures.ProcessPoolExecutor(max(1, min(os.cpu_count() or 1, 8))) as pool:
+            for n, job in enumerate([pool.submit(digests_of, cfg, first, count, patch.block) for first, count in parts], 1):
+                digests += job.result()
+                if n % 8 == 0:
+                    log(f"  verified {n * part:,} of {patch.blocks:,} blocks ({time.time() - t0:.0f}s)")
     bad = unconfirmed(patch, bytes(digests))
     log(f"{patch.blocks - len(bad):,} of {patch.blocks:,} blocks match the update's hash tree; {len(bad)} do not")
     if report:
