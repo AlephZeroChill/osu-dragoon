@@ -93,6 +93,10 @@ int display_fifo_tearfree(void);
 int display_fifo_tearfree_hz(void);
 /* The vsync thread: returns when the next refresh the game sees is due. */
 void display_wait_tick(void);
+/* Scheduled display grid timestamps for timestamped input sampling (gpu_display.c). */
+long long display_last_due_qpc(void);
+long long display_stretch_total_qpc(void);
+long long display_qpc_freq(void);
 /* frame_rate = 60 | 120 | 240 (display.ini, SSBU_FRAME_RATE; the settings menu changes it at once): how many times a
  * second the game's main loop runs, draws and reads the controllers; its logic stays at 60 a second (hle_frame_rate.c). */
 int display_frame_rate(void);

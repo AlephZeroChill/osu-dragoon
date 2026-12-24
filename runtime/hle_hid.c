@@ -10,6 +10,8 @@
 #include <stdio.h>
 
 #include "pad.h"
+#include "pad_grid.h"
+#include "display.h"
 #include "input_seq.h"
 
 enum { STYLE_FULLKEY = 1u << 0, STYLE_GC = 1u << 5 };
@@ -245,6 +247,81 @@ static u64 keyboard_buttons(i32 *lx, i32 *ly, i32 *rx, i32 *ry) {
     return pad_keyboard_state(key_down, lx, ly, rx, ry);
 }
 
+/* Scheduled 60 Hz timestamped pad read (pad_grid.h, SSBU_INPUT_GRID=1 default; =0 live pad_get).
+ * Samples from hle_pad.c's 1 kHz timestamped ring at the frame's scheduled display instant so
+ * rollback catch-ups and micro-hitches preserve button, stick, trigger and hold-length cadence. */
+extern volatile LONG rb_fast;
+u64 vi_real_frame_gen(void);
+i64 vi_frame_due_qpc(void);
+u64 vi_skip_count(void);
+int game_fight_on(void);
+
+static int hid_grid_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("SSBU_INPUT_GRID");
+        on = !(e && *e == '0');
+        if (!on) fprintf(stderr, "[input] SSBU_INPUT_GRID=0: live pad_get (no timestamped 60 Hz grid)\n");
+    }
+    return on;
+}
+
+static void hid_grid_log(const PadGrid *g, const char *why) {
+    if (g->frames < 30) return;
+    double off_pct = g->frames > 1 ? 100.0 * (double)g->off_grid / (double)(g->frames - 1) : 0.0;
+    fprintf(stderr, "[input] grid (%s): %lld frames (%lld on-time, %lld from-history, %lld far-late, %lld clamped); "
+            "off-grid (>3 ms) %lld (%.2f%%), max gap %.1f ms, max lookback %.1f ms\n",
+            why, g->frames, g->on_time, g->from_history, g->far_late, g->clamped,
+            g->off_grid, off_pct, g->max_gap_ms, g->max_late_ms);
+}
+
+static int hid_pad_read(u32 ph, PadState *p) {
+    if (!pad_get(ph, p)) return 0;
+    if (!hid_grid_on() || rb_fast > 0 || display_speed() != 1.0) return 1;
+    u64 gen = vi_real_frame_gen();
+    if (!gen) return 1;
+
+    static SRWLOCK grid_lock = SRWLOCK_INIT;
+    static PadGrid grid;
+    static int inited, fight_was;
+    static long long fight_next_log;
+
+    LARGE_INTEGER now_li;
+    QueryPerformanceCounter(&now_li);
+    i64 now = now_li.QuadPart;
+    i64 vi_due = vi_frame_due_qpc();
+    i64 stretch = (i64)display_stretch_total_qpc();
+    u64 skips = vi_skip_count();
+    int mult = display_tick_mult();
+    int fight = game_fight_on();
+
+    AcquireSRWLockExclusive(&grid_lock);
+    if (!inited) {
+        pad_grid_reset(&grid, (int64_t)display_qpc_freq());
+        inited = 1;
+    }
+    if (fight && !fight_was) {
+        pad_grid_reset_stats(&grid);
+        fight_next_log = 3600;
+    } else if (!fight && fight_was) {
+        hid_grid_log(&grid, "fight end");
+        pad_grid_reset_stats(&grid);
+    }
+    fight_was = fight;
+
+    i64 target = (i64)pad_grid_step(&grid, (int64_t)now, (int64_t)vi_due, (uint64_t)gen,
+                                    (int64_t)stretch, (uint64_t)skips, mult);
+    i64 sample_qpc = 0;
+    int ok = pad_get_at(ph, target, p, &sample_qpc);
+    if (ok && sample_qpc > 0) pad_grid_note_sample(&grid, (int64_t)sample_qpc, mult);
+    if (fight && grid.frames >= fight_next_log) {
+        hid_grid_log(&grid, "fight");
+        fight_next_log = grid.frames + 3600;
+    }
+    ReleaseSRWLockExclusive(&grid_lock);
+    return ok;
+}
+
 /* State shared by every style: { s64 sampling; u64 buttons; s32 lx, ly; s32 rx, ry; u32 attributes; u32 reserved }.
  * The attributes say connected only in the player's own style. A GameCube state goes on with
  * { u32 trigger l, trigger r (0..32767); u32 pad }, as nn::hid's NpadGcState (libnx): the game
@@ -265,7 +342,7 @@ static void npad_state(u64 out, u32 id, u32 style) {
         if (bench_on() && !bench_pads()) {
             if (id == NPAD_NO1) buttons = bench_buttons(&lx, &ly);
         } else if (seq_player(ph)) { if (ph == NPAD_NO1) seq_player_poll(&buttons, &lx, &ly); else seq2_player_poll(&buttons, &lx, &ly); }
-        else if (pad_get(ph, &p) && (pad_background() || gfx_window_focused())) {
+        else if (hid_pad_read(ph, &p) && (pad_background() || gfx_window_focused())) {
             buttons = p.buttons;
             lx = p.lx; ly = p.ly; rx = p.rx; ry = p.ry;
             lt = p.lt; rt = p.rt;

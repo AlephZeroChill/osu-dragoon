@@ -1150,6 +1150,9 @@ static int vblank_tick(int mult) {
 #endif
 
 static volatile LONG64 tick_stretch_us;   /* (display_tick_stretch: owed to the clock's schedule, us) */
+static volatile LONG64 tick_last_due_qpc;     /* scheduled QPC due time of the last display_wait_tick */
+static volatile LONG64 tick_stretch_total_qpc; /* monotonic cumulative time-sync stretch applied to base */
+static volatile LONG64 tick_qpc_freq;         /* cached QueryPerformanceFrequency */
 static double tick_owed;   /* (display pacing: what is owed short of one of the monitor's refreshes, ms; the main thread's) */
 /* Returns 1 when a whole 60 Hz refresh is owed on a 60 Hz monitor held to it: the caller leaves one out (ipc_vi.c's
  * rb_vsync_skip, which this file does not link against). */
@@ -1180,6 +1183,19 @@ void display_tick_stretch_reset(void) {   /* (a fight starts: nothing owed from 
 static volatile LONG tick_mult = 1;   /* (the refreshes per 60 Hz frame the last wait was for: display_tick_mult) */
 int display_tick_mult(void) { return (int)tick_mult; }
 
+long long display_last_due_qpc(void) { return (long long)__atomic_load_n(&tick_last_due_qpc, __ATOMIC_ACQUIRE); }
+long long display_stretch_total_qpc(void) { return (long long)__atomic_load_n(&tick_stretch_total_qpc, __ATOMIC_ACQUIRE); }
+long long display_qpc_freq(void) {
+    LONG64 f = __atomic_load_n(&tick_qpc_freq, __ATOMIC_ACQUIRE);
+    if (!f) {
+        LARGE_INTEGER fq;
+        QueryPerformanceFrequency(&fq);
+        f = fq.QuadPart;
+        __atomic_store_n(&tick_qpc_freq, f, __ATOMIC_RELEASE);
+    }
+    return (long long)f;
+}
+
 void display_wait_tick(void) {
     static LARGE_INTEGER freq, base;
     static long long ticks;
@@ -1200,6 +1216,7 @@ void display_wait_tick(void) {
         if (--look <= 0 && gfx_window_handle()) { look = 60 * mult; InterlockedExchange(&tf_hz, monitor_hz()); } }
     if (!freq.QuadPart) {
         QueryPerformanceFrequency(&freq);
+        __atomic_store_n(&tick_qpc_freq, freq.QuadPart, __ATOMIC_RELEASE);
         QueryPerformanceCounter(&base);
         timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         if (!timer) { timeBeginPeriod(1); timer = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS); }
@@ -1215,6 +1232,7 @@ void display_wait_tick(void) {
      * this is the clock's own path, as clock pacing is, with the renderer presenting in sync instead of this wait) */
     if (cfg.pacing == PACING_DISPLAY && vblank_tick(mult)) {   /* the clock restarts from here if it is needed later */
         QueryPerformanceCounter(&base);
+        __atomic_store_n(&tick_last_due_qpc, base.QuadPart, __ATOMIC_RELEASE);
         ticks = 0;
         return;
     }
@@ -1230,8 +1248,13 @@ void display_wait_tick(void) {
     }
     ticks++;
     {   LONG64 st = InterlockedExchange64(&tick_stretch_us, 0);   /* (rollback's time sync: this refresh and the next ones later) */
-        if (st) base.QuadPart += st * freq.QuadPart / 1000000; }
+        if (st) {
+            LONG64 dq = st * freq.QuadPart / 1000000;
+            base.QuadPart += dq;
+            __atomic_add_fetch(&tick_stretch_total_qpc, dq, __ATOMIC_RELAXED);
+        } }
     long long due = base.QuadPart + ticks * freq.QuadPart / rate;
+    __atomic_store_n(&tick_last_due_qpc, due, __ATOMIC_RELEASE);
     for (;;) {
         QueryPerformanceCounter(&now);
         long long left = due - now.QuadPart;

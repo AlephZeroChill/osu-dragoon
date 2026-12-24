@@ -1880,6 +1880,13 @@ u32 kernel_rb_list(const void *self, void **kthread, u64 *id, u64 *entry, unsign
     }
     return n;
 }
+/* (rollback slow-hold diagnostics: best-effort snapshot of a running guest thread's entry, guest LR and wait kind) */
+void kernel_rb_thread_where(const void *kthread, u64 *entry, u64 *lr, int *wait) {
+    const KThread *t = (const KThread *)kthread;
+    if (entry) *entry = t ? t->entry : 0;
+    if (lr) *lr = (t && t->cpu) ? t->cpu->x[30] : 0;
+    if (wait) *wait = t ? t->wait : 0;
+}
 
 /* (rollback build, M2) Wakes every guest thread from kwait, for a hold (rb_hold already set). */
 void (*kernel_rb_wake_hook)(void);

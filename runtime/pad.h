@@ -18,6 +18,9 @@ typedef struct PadState {
 
 void pad_start(void);                                     /* once; the first hid call does it */
 int pad_get(u32 slot, PadState *out);                     /* returns out->connected */
+/* Timestamped 1 kHz pad history (hle_pad.c): returns the newest sample at or before `target_qpc`
+ * (or the latest sample if `target_qpc <= 0` or older than the ring). */
+int pad_get_at(u32 slot, i64 target_qpc, PadState *out, i64 *sample_qpc);
 int pad_keyboard_slot(void);                              /* the keyboard's slot, or -1 */
 /* The keyboard's keys (controllers.ini [keyboard]): binding i is console button i (0-15, NpadButton
  * bits), a stick direction (16-23: LSTICK_LEFT, _UP, _RIGHT, _DOWN, then RSTICK's) or WALK (24), each with up to

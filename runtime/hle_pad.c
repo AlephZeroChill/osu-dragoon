@@ -39,6 +39,7 @@
 
 #include "config_folder.h"
 #include "pad.h"
+#include "pad_grid.h"
 #include "padusb.h"
 #include "padble.h"
 #include "settings.h"
@@ -1208,6 +1209,7 @@ static void dev_state(Dev *d, const Raw *raw, PadState *o) {
 /* ---- the slot table, shared with guest threads ------------------------------------- */
 static SRWLOCK lock = SRWLOCK_INIT;
 static PadState slots[PAD_SLOTS];
+static PadHist slot_hist[PAD_SLOTS];
 static char slot_names[PAD_SLOTS][48];
 static PadInfo slot_info[PAD_SLOTS];
 static float rumble_amp[PAD_SLOTS][2];
@@ -1271,11 +1273,15 @@ static void dev_info(const Dev *d, const Raw *raw, PadInfo *o) {
     memcpy(o->axis_hi, d->axis_hi, sizeof o->axis_hi);
 }
 
+static i64 pad_qpc_now(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
+
 static void publish(const PadState fresh[PAD_SLOTS], const char names[PAD_SLOTS][48], const PadInfo info[PAD_SLOTS]) {
+    i64 now = pad_qpc_now();
     AcquireSRWLockExclusive(&lock);
     memcpy(slots, fresh, sizeof slots);
     memcpy(slot_names, names, sizeof slot_names);
     memcpy(slot_info, info, sizeof slot_info);
+    for (int s = 0; s < PAD_SLOTS; s++) pad_hist_push(&slot_hist[s], now, &fresh[s]);
     ReleaseSRWLockExclusive(&lock);
 }
 
@@ -1903,6 +1909,19 @@ int pad_get(u32 slot, PadState *out) {
     AcquireSRWLockShared(&lock);
     *out = slots[slot];
     ReleaseSRWLockShared(&lock);
+    return (int)out->connected;
+}
+
+int pad_get_at(u32 slot, i64 target_qpc, PadState *out, i64 *sample_qpc) {
+    memset(out, 0, sizeof *out);
+    if (sample_qpc) *sample_qpc = 0;
+    if (slot >= PAD_SLOTS) return 0;
+    pad_start();
+    int64_t sq = 0;
+    AcquireSRWLockShared(&lock);
+    if (!pad_hist_at(&slot_hist[slot], target_qpc, out, &sq)) *out = slots[slot];
+    ReleaseSRWLockShared(&lock);
+    if (sample_qpc) *sample_qpc = sq;
     return (int)out->connected;
 }
 

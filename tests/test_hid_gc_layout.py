@@ -44,6 +44,7 @@ static int seq_player(u32 id) { (void)id; return 0; }
 static void seq_player_poll(u64*b,i32*x,i32*y) { (void)b;(void)x;(void)y; }
 static void seq2_player_poll(u64*b,i32*x,i32*y) { (void)b;(void)x;(void)y; }
 static int pad_get(u32 id,PadState*p) { (void)id; *p=pad;return 1; }
+static int hid_pad_read(u32 id,PadState*p) { return pad_get(id,p); }
 static int pad_background(void) { return 1; }
 static int gfx_window_focused(void) { return 1; }
 static u64 scripted_buttons(i32*x,i32*y) { (void)x;(void)y;return 0; }

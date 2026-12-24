@@ -728,6 +728,8 @@ static SRWLOCK fe_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE fe_done = CONDITION_VARIABLE_INIT;
 static int fe_inside;   /* the game is inside its frame end */
 static u64 fe_gen;      /* frame ends finished so far */
+static volatile u64 vi_real_gen;    /* real (rb_fast <= 0) frame ends: input grid frame epoch */
+static volatile LONG64 vi_due_qpc;  /* scheduled QPC instant of the latest non-fast frame release */
 static void fe_before(Cpu *c, const u64 args[8], void *ctx) {
     (void)c; (void)args; (void)ctx;
     AcquireSRWLockExclusive(&fe_lock); fe_inside = 1; ReleaseSRWLockExclusive(&fe_lock);
@@ -735,8 +737,12 @@ static void fe_before(Cpu *c, const u64 args[8], void *ctx) {
 static void fe_after(Cpu *c, const u64 args[8], void *ctx) {
     (void)c; (void)args; (void)ctx;
     AcquireSRWLockExclusive(&fe_lock); fe_inside = 0; fe_gen++; ReleaseSRWLockExclusive(&fe_lock);
+    if (rb_fast <= 0) __atomic_add_fetch(&vi_real_gen, 1, __ATOMIC_RELEASE);
     WakeAllConditionVariable(&fe_done);
 }
+u64 vi_real_frame_gen(void) { return __atomic_load_n(&vi_real_gen, __ATOMIC_ACQUIRE); }
+i64 vi_frame_due_qpc(void) { return (i64)__atomic_load_n(&vi_due_qpc, __ATOMIC_ACQUIRE); }
+u64 vi_skip_count(void) { return (u64)__atomic_load_n(&rb_vsync_skipped, __ATOMIC_ACQUIRE) + __atomic_load_n(&double_drains, __ATOMIC_ACQUIRE); }
 static u64 fe_gen_now(void) {
     AcquireSRWLockShared(&fe_lock); u64 g = fe_gen; ReleaseSRWLockShared(&fe_lock);
     return g;
@@ -777,10 +783,12 @@ static DWORD WINAPI vsync_thread(LPVOID unused) {
          * shown: each is taken off the queue as soon as it is drawn, and the next refresh is now) */
         int fast = rb_fast > 0 && !keep_pending;
         double lat_tick_ms = 0;
-        LONG64 refresh_at = 0;   /* (low_latency: the release is timed from the refresh, not from after SSBU_VI_READY's wait and the take) */
+        LONG64 refresh_at = 0, sched_due = 0;   /* (low_latency: the release is timed from the refresh, not from after SSBU_VI_READY's wait and the take) */
         if (!fast) {
             display_wait_tick();   /* the next refresh (display.ini's pacing and frame_rate) */
             refresh_at = qpc_now();
+            sched_due = (LONG64)display_last_due_qpc();
+            if (sched_due <= 0) sched_due = refresh_at;
             gft_refreshed(refresh_at);
             if (lat_tf) lat_tick_ms = lat_ms();
             LONG m = display_tick_mult();
@@ -788,8 +796,14 @@ static DWORD WINAPI vsync_thread(LPVOID unused) {
         }
         if (!fast && rb_vsync_skip > 0) { InterlockedDecrement(&rb_vsync_skip); InterlockedIncrement64(&rb_vsync_skipped); ll_prev_release = 0; continue; }
         int double_held = display_low_latency() && !display_pacing_vrr();   /* (low_latency: the turn comes with the late release, below) */
-        if (!fast) { double_refresh(); if (!double_held) double_turn(); }
-        int not_drawn = !fast && vi_ready_skip();   /* (SSBU_VI_READY=1: the oldest picture is not drawn yet: show nothing new) */
+        int not_drawn = !fast && vi_ready_skip();   /* (SSBU_VI_READY=1: wait for oldest draw before double_refresh checks drawn state) */
+        if (!fast) {
+            double_refresh();
+            if (!double_held) {
+                __atomic_store_n(&vi_due_qpc, sched_due, __ATOMIC_RELEASE);
+                double_turn();
+            }
+        }
         LONG64 d = fast ? 0 : ll_delay();
         int hold = d > 0 && ll_hold_on();
         queue_lock();
@@ -831,6 +845,7 @@ static DWORD WINAPI vsync_thread(LPVOID unused) {
         /* (d was worked out before the show: a miss seen now releases this refresh at once, as before) */
         ll_delayed = d > 0;
         if (d) { ll_wait_until(tick + d); ll_delayed_frames++; ll_delay_sum += d; }
+        if (!fast) __atomic_store_n(&vi_due_qpc, sched_due + d, __ATOMIC_RELEASE);
         if (hold) {
             u64 gen = fe_gen_now();   /* read before the release, so the frame end it lets finish counts after this */
             ll_release_held(oldest >= 0);

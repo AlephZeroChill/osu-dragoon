@@ -42,6 +42,7 @@ extern int rb_log;   /* (hle_rb_core.c) */
 void kernel_rb_census(const void *self, u32 *alive, u32 *waiting, u32 *sleeping, u64 *busy, u32 max, u32 *nbusy);
 void kernel_rb_wake_all(void);
 u32 kernel_rb_list(const void *self, void **kthread, u64 *id, u64 *entry, unsigned long *tid, u32 max);
+void kernel_rb_thread_where(const void *kthread, u64 *entry, u64 *lr, int *wait);
 int profile_dump_some(const unsigned long *tids, unsigned n, void (*line)(const char *text));   /* (debug_profile.c) */
 const char *rt_describe(u64 addr, char *buf, size_t n);   /* (host.c) */
 void *kernel_rb_save(void);
@@ -345,7 +346,7 @@ static int hold(void *self, u32 *n) {
     *n = others(self);
     double t0 = now_ms(), t_snap = 0;
     double limit = rb_park_quick_ms > 0 ? rb_park_quick_ms : park_limit_ms;
-    u64 slow_id[8]; u32 slow_n = 0;
+    u64 slow_id[8], slow_entry[8], slow_lr[8]; int slow_wait[8]; u32 slow_n = 0;
     while (stopped_now(self) < *n) {
         double dt = now_ms() - t0;
         if (!woken && dt > 0.03) { woken = 1; kernel_rb_wake_all(); }   /* (one that sleeps elsewhere: in the network's waits, or since before there were saves) */
@@ -355,7 +356,11 @@ static int hold(void *self, u32 *n) {
             for (u32 i = 0; i < m && slow_n < 8; i++) {
                 int parked = 0;
                 for (LONG r = 0; r < nrecs; r++) if (recs[r]->kthread == kt[i] && (recs[r]->stopped || recs[r]->in_park)) { parked = 1; break; }
-                if (!parked) slow_id[slow_n++] = id[i];
+                if (!parked) {
+                    slow_id[slow_n] = id[i];
+                    kernel_rb_thread_where(kt[i], &slow_entry[slow_n], &slow_lr[slow_n], &slow_wait[slow_n]);
+                    slow_n++;
+                }
             }
             t_snap = dt;
         }
@@ -372,8 +377,15 @@ static int hold(void *self, u32 *n) {
         double now = now_ms();
         if (now - last_slow > 2000.0) {
             last_slow = now;
-            char list[128] = ""; size_t k = 0;
-            for (u32 i = 0; i < slow_n && k < sizeof list - 16; i++) k += (size_t)snprintf(list + k, sizeof list - k, "%s#%llu", i ? ", " : "", slow_id[i]);
+            char list[512] = ""; size_t k = 0;
+            for (u32 i = 0; i < slow_n && k < sizeof list - 80; i++) {
+                char eb[64], lb[64];
+                k += (size_t)snprintf(list + k, sizeof list - k, "%s#%llu(entry=%s lr=%s wait=%d)",
+                                      i ? ", " : "", slow_id[i],
+                                      rt_describe(slow_entry[i], eb, sizeof eb),
+                                      slow_lr[i] ? rt_describe(slow_lr[i], lb, sizeof lb) : "0",
+                                      slow_wait[i]);
+            }
             fprintf(stderr, "[rb] slow hold: %.1f ms (at %.1f ms still running: %s)\n", now - t0, t_snap, list);
         }
     }
