@@ -58,6 +58,7 @@ typedef struct Cpu {
 #ifdef SSBU_DRAGOON
     /* What Dragoon and runtime/linux/dragoon.cpp keep besides. All zero is a new context. */
     u8 flags[4];   /* N, Z, C, V */
+    _Alignas(8) u8 limit[7];   /* the engine's own; `stop` has to follow it */
     u8 stop;
     u64 pc, next, cycles, deadline;
     u64 exclusive, value[2];   /* the last exclusive load's address, and what was there */

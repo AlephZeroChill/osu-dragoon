@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <vector>
 #ifndef _WIN32
 #include <sys/resource.h>
 #include <sys/uio.h>
@@ -87,6 +88,8 @@ static void marks_start(void) {
 #define PARTS 256
 #define PART (DRAGOON_CODE_SIZE / PARTS)
 static u64 code_end[PARTS];
+/* The same for all that a module has in memory. */
+static u64 image_end[PARTS];
 /* Whether a plugin's code is there. Functions of the game's own follow the calling convention: they neither get the flags of
  * a comparison nor return any, and Dragoon leaves them out there. Plugins come from other compilers, and one that was made
  * small may have a comparison in a function that several places share, and the branch behind the call (HDR's has about
@@ -110,6 +113,13 @@ static bool fetch(void *, u64 pc, u32 *word) {
     return true;
 }
 
+/* (the tables of the game's switches lie behind its code) */
+static bool data(void *, u64 address, u32 *word) {
+    if (!in_window(address) || address + 4 > __atomic_load_n(&image_end[(address - DRAGOON_CODE) / PART], __ATOMIC_ACQUIRE)) return false;
+    *word = ld32(address);
+    return true;
+}
+
 /* (any thread. What it says of a part is there before its code is: code_end) */
 static bool passes_flags(void *, u64 pc) { return in_window(pc) && plugin[(pc - DRAGOON_CODE) / PART]; }
 
@@ -124,7 +134,9 @@ void dragoon_code(u64 start, u64 size, int of_plugin) {
 }
 
 /* ---- compiling ahead --------------------------------------------------------------------- */
-/* What an earlier run compiled, in order: <modules>/regions.bin. tools/dragoon.py removes it when the modules change. */
+/* What an earlier run compiled, in order: <modules>/regions.bin. tools/dragoon.py removes it when the modules change. The odd
+ * ones are where native functions had the guest come back (hold): a hook there makes the engine drop the regions around it,
+ * so it is better to have it before they are compiled than in the middle of a fight. */
 static u64 *known;
 static size_t known_count;
 static char known_path[1100];
@@ -146,15 +158,23 @@ static int by_address(const void *a, const void *b) {
     return x < y ? -1 : x > y;
 }
 
+static SRWLOCK hooks = SRWLOCK_INIT;   /* (what `held` and `inlined` say is what the engine has) */
+static std::vector<u64> backs;   /* (all that hold() has put a hook at) */
+static void hold(u64 back);
+
 /* (at exit. Another file first, then its name: a game that is started again meanwhile reads all of it or none) */
 static void write_known(void) {
+    AcquireSRWLockExclusive(&hooks);
+    const std::vector<u64> held_at = backs;
+    ReleaseSRWLockExclusive(&hooks);
     size_t room = dragoon_regions(engine, NULL, 0) + 4096, n;
-    u64 *pcs = (u64 *)malloc((room + known_count) * sizeof *pcs);
+    u64 *pcs = (u64 *)malloc((room + held_at.size() + known_count) * sizeof *pcs);
     if (!pcs) return;
     n = dragoon_regions(engine, pcs, room);
     if (n > room) n = room;
+    for (u64 back : held_at) pcs[n++] = back | 1;
     /* (a module that this run did not load keeps what was known of it) */
-    for (size_t i = 0; i < known_count; i++) if (!is_code(known[i])) pcs[n++] = known[i];
+    for (size_t i = 0; i < known_count; i++) if (!is_code(known[i] & ~1ull)) pcs[n++] = known[i];
     qsort(pcs, n, sizeof *pcs, by_address);
     char path[1200];
     snprintf(path, sizeof path, "%s.%d", known_path, (int)GetCurrentProcessId());
@@ -168,12 +188,18 @@ static void write_known(void) {
 }
 
 void dragoon_ahead(const RtModule *mod) {
+    for (u64 at = mod->base; at < mod->base + mod->image_size; at += PART)
+        __atomic_store_n(&image_end[(at - DRAGOON_CODE) / PART], mod->base + mod->image_size, __ATOMIC_RELEASE);
     if (!ahead) return;
     size_t n = 0;
     u64 *pcs = (u64 *)malloc((known_count + mod->entry_count) * sizeof *pcs);
     if (!pcs) return;
-    for (size_t i = 0; i < known_count; i++)
-        if (known[i] - mod->base < mod->text_size && !rt_native_at(known[i])) pcs[n++] = known[i];
+    for (size_t i = 0; i < known_count; i++) {
+        const u64 pc = known[i] & ~1ull;
+        if (pc - mod->base >= mod->text_size || rt_native_at(pc)) continue;
+        if (known[i] & 1) hold(pc);
+        pcs[n++] = pc;
+    }
     for (u32 i = 0; i < mod->entry_count; i++)
         if (!rt_native_at(mod->base + mod->entries[i])) pcs[n++] = mod->base + mod->entries[i];
     dragoon_precompile(engine, pcs, n, NULL);
@@ -263,8 +289,6 @@ static void set_bit_at(u8 *bits, u64 addr) {
     __atomic_fetch_or(&bits[i >> 3], (u8)(1 << (i & 7)), __ATOMIC_RELEASE);
 }
 
-static SRWLOCK hooks = SRWLOCK_INIT;   /* (what `held` and `inlined` say is what the engine has) */
-
 static void hold(u64 back) {
     if (!is_code(back)) return;   /* (0, as from rt_call: the engine always comes back for that) */
     if (bit_at(held, back)) return;
@@ -272,6 +296,7 @@ static void hold(u64 back) {
     if (!bit_at(held, back)) {
         if (!rt_native_at(back)) dragoon_hook_call(engine, back, maybe_back, NULL);   /* (else the engine stops there anyway) */
         set_bit_at(held, back);
+        backs.push_back(back);
     }
     ReleaseSRWLockExclusive(&hooks);
 }
@@ -570,10 +595,11 @@ u64 dragoon_guest_of(u64 host) {
 void dragoon_status(void) {
     const dragoon_stats s = dragoon_get_stats(engine);
     fprintf(stderr, "[dragoon] %llu regions from %llu instructions, %llu KB of code and %llu KB of tables, %llu ms of compiling "
-            "(longest %llu us), %llu changed, %llu flushes, %llu waiting; entered %llu times, "
+            "(longest %llu us), %llu late by %llu ms, %llu changed, %llu flushes, %llu waiting; entered %llu times, "
             "at most %u deep, %u stubs\n",
             (unsigned long long)s.regions, (unsigned long long)s.instructions, (unsigned long long)s.code >> 10,
             (unsigned long long)s.tables >> 10, (unsigned long long)s.nanoseconds / 1000000, (unsigned long long)s.longest / 1000,
+            (unsigned long long)s.late, (unsigned long long)s.late_nanoseconds / 1000000,
             (unsigned long long)s.changed, (unsigned long long)s.flushes, (unsigned long long)s.waiting, (unsigned long long)s.entered,
             __atomic_load_n(&deepest, __ATOMIC_RELAXED), __atomic_load_n(&stub_count, __ATOMIC_RELAXED));
 }
@@ -651,9 +677,11 @@ void dragoon_start(const char *dir) {
     options.fetch = fetch;
     options.memory = (size < 2047 ? size : 2047) << 20;
     options.threads = ahead;
+    /* Nobody here looks at the cycles, so Dragoon need not count them. */
+    options.uncounted = true;
     options.begin = begin;
     marks_start();
-    engine = dragoon_arm64_new(&options, &registers, marks, DRAGOON_CODE, passes_flags);
+    engine = dragoon_arm64_new(&options, &registers, marks, DRAGOON_CODE, passes_flags, data);
     if (!engine) rt_fatal("Dragoon did not start");
     read_known(dir);
     atexit(dragoon_end);
