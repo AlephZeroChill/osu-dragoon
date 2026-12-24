@@ -130,14 +130,31 @@ def base_of(path):
     return MODULES[key]
 
 
+_RUNTIME_CACHE = {}
+
+
+def _runtime_stamp(runtime):
+    """Cheap stat fingerprint of runtime/*.c so cached parses invalidate if any source changes."""
+    try:
+        return (runtime, tuple(sorted((e.name, e.stat().st_mtime_ns, e.stat().st_size)
+                                      for e in os.scandir(runtime) if e.name.endswith(".c") and not e.name.startswith("._"))))
+    except OSError:
+        return (runtime, ())
+
+
 def hle_names():
     """Exported names that have a native implementation in the runtime sources."""
-    names = set()
     runtime = os.path.join(ROOT, "runtime")
+    key = ("hle_names", _runtime_stamp(runtime))
+    cached = _RUNTIME_CACHE.get(key)
+    if cached is not None:
+        return set(cached)
+    names = set()
     for name in os.listdir(runtime):
         if name.endswith(".c") and not name.startswith("._"):   # (not macOS's ._* files on exFAT)
             with open(os.path.join(runtime, name), encoding="utf-8") as f:
                 names |= set(re.findall(r"^HLE\((\w+)\)", f.read(), re.M))
+    _RUNTIME_CACHE[key] = frozenset(names)
     return names
 
 
@@ -175,8 +192,12 @@ def runtime_wraps():
     either macro not in its form at the start of a line, or another name in code that starts as
     theirs do (wrap_uses_unread), one wrapped twice and a name both replaced (HLE) and wrapped
     stop the build."""
-    by_address, by_name, replaced = {}, {}, set()
     runtime = os.path.join(ROOT, "runtime")
+    key = ("runtime_wraps", _runtime_stamp(runtime))
+    cached = _RUNTIME_CACHE.get(key)
+    if cached is not None:
+        return dict(cached[0]), dict(cached[1])
+    by_address, by_name, replaced = {}, {}, set()
     for name in sorted(os.listdir(runtime)):
         if name.endswith(".c") and not name.startswith("._"):
             with open(os.path.join(runtime, name), encoding="utf-8") as f:
@@ -194,14 +215,15 @@ def runtime_wraps():
                                  "(and code names no other that starts as they do: a string or comment may)")
             replaced |= set(re.findall(r"^HLE\((\w+)\)", text, re.M))
             for n, digest, a, symbol in wraps:
-                key, found = (int(a, 16), by_address) if a else (symbol, by_name)
-                if key in found:
+                key_w, found = (int(a, 16), by_address) if a else (symbol, by_name)
+                if key_w in found:
                     raise SystemExit(f"runtime/{name}: {f'HLE_WRAP({a})' if a else f'HLE_WRAP_EXPORT({symbol})'} "
                                      "is wrapped twice")
-                found[key] = (int(n), digest) if n else None
+                found[key_w] = (int(n), digest) if n else None
     both = sorted(replaced & set(by_name))
     if both:
         raise SystemExit(f"runtime: {both[0]} is both replaced (HLE) and wrapped (HLE_WRAP_EXPORT): one or the other")
+    _RUNTIME_CACHE[key] = (dict(by_address), dict(by_name))
     return by_address, by_name
 
 
@@ -1091,20 +1113,32 @@ def emit(path, roots, out, depth, sample=0):
     print(f"wrote {out}: {len(bodies)} functions, {len(stubs)} stubs")
 
 
-def unwind_tables(path):
+_UNSET = object()
+
+
+def unwind_tables(path, loaded=None):
     """For a module without an unwind table (a Skyline plugin): (offset, bytes, header size) of
     the ones tools/plugin_eh.py makes, which go after its image; else None."""
-    mod, found, funcs = load(path)
-    if not plugin_like(mod, found, sizes_of(mod)):
+    if loaded is None:
+        mod = Module(path)
+        sizes = sizes_of(mod)
+        if sum(sizes.values()) * 4 >= mod.text.end - mod.text.mem:
+            return None
+        found, funcs = functions(mod)
+    else:
+        mod, found, funcs = loaded
+        sizes = sizes_of(mod)
+    if not plugin_like(mod, found, sizes):
         return None
     import plugin_eh
     return plugin_eh.tables(mod, funcs)
 
 
-def image(path, out):
-    mod, base = Module(path), base_of(path)
+def image(path, out, mod=None, eh=_UNSET):
+    mod, base = mod or Module(path), base_of(path)
     img = bytearray(mod.image) + bytes(mod.mem_end - len(mod.image))
-    eh = unwind_tables(path) if path.endswith(".nro") else None
+    if eh is _UNSET:
+        eh = unwind_tables(path) if path.endswith(".nro") else None
     if eh:
         import plugin_eh
         at, data, hdr_size = eh

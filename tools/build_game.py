@@ -1110,9 +1110,12 @@ def write_romfs_cfg(game, keys, the_program):
             base_ref = nca_ref(base) if base["romfs"] == "plain" else [decrypt_once(base, keys)]
         run([sys.executable, os.path.join("tools", "nca.py"), "romfs-cfg", *base_ref, "--keys", keys, "--out", base_cfg],
             f"The game data inside {gamefiles.where(base)} can't be read (see above).")
-        log("  applying the update over the game's data (a few minutes; every block of the result is checked)")
+        log("  applying the update over the game's data")
         inner = ["--inner", program["name"]] if program["container"] else []   # (the package may hold the game too)
-        run([sys.executable, os.path.join("tools", "update.py"), "apply", path, *inner, "--base", base_cfg, "--keys", keys],
+        verify = [] if os.environ.get("SSBU_VERIFY_UPDATE", "").strip() == "1" else ["--no-verify-exact"]
+        inplace = ["--in-place"] if data_in_place() else []
+        run([sys.executable, os.path.join("tools", "update.py"), "apply", path, *inner, "--base", base_cfg, "--keys", keys,
+             "--no-exefs", *verify, *inplace],
             "The update could not be applied over the game's data (see above). Most often a file of the game or of "
             "the update is incomplete: a copy cut short, a download in parts not joined into one file, or an archive "
             "not unpacked to the end. Compare each file's size with the original's, copy or dump it again, and run "
@@ -1206,9 +1209,12 @@ def write_version():
     if os.path.isfile(path):
         return
     try:
-        from arc import Arc
+        import arc
         from nso import Module
-        v = Arc(os.path.join(MODULES, "romfs.cfg")).version
+        cfg = os.path.join(MODULES, "romfs.cfg")
+        v = arc.game_data_version(cfg) if hasattr(arc, "game_data_version") else arc.Arc(cfg).version
+        if v is None:
+            return
         data = f"{v >> 16}.{(v >> 8) & 0xFF}.{v & 0xFF}"
         text = (f"{data}\n# game version of this folder (tools/build_game.py): the version, then what it is made of\n"
                 f"main {Module(os.path.join(EXEFS, 'main')).build_id}\ndata.arc {data}\n")
@@ -1627,20 +1633,17 @@ STEPS = {"tools": "Check the tools", "packages": "Install the Python packages", 
          "data": "Connect your game data (dump\\modules\\romfs.cfg)", "dlc": "Turn on your DLC (dump\\modules\\aoc.cfg)",
          "fighters": "Take out the fighters (dump\\nro)", "build": "Build the game"}
 STEPS_FINISHED = {"folders": "Your game files", "program": "The game's program", "fonts": "The fonts",
-                  "data": "The game's data and its update", "dlc": "Your DLC", "fighters": "The fighters",
-                  "plugins": "The plugins that mods need", "code": "The game's code"}
+                  "data": "The game's data and its update", "dlc": "Your DLC", "code": "The game's code"}
 
 
 def finish_setup(a, step):
-    """The last steps where the program came finished: the standard plugins, then every module as Dragoon reads it."""
+    """The last step where the program came finished: every module as Dragoon reads it. Modding plugins are fetched
+    later if the player turns on a mod or installs HDR (Dragoon needs no recompile when they are added)."""
     import dragoon
-    step("plugins")
-    if a.prepare_only:
+    step("code")
+    if getattr(a, "prepare_only", False):
         log("  not now (--prepare-only)")
         return
-    if not plugins_first(a.jobs):   # (no connection: the launcher fetches them when a mod needs them)
-        log("  They are fetched later, when you turn on a mod. The game itself doesn't need them.")
-    step("code")
     for command in dragoon.commands(ROOT, a.jobs or os.cpu_count() or 4):
         run(command, "The game's code could not be read (see above).")
 
@@ -1656,7 +1659,8 @@ def build(a):
         import isa
         if isa.target(os.path.dirname(EXE))[0] != "avx2":
             raise Failed("This PC's processor has no AVX2, which OpenSmash needs (Intel since 2013, AMD since 2015).")
-        if missing_packages(os.path.join(ROOT, "requirements.txt")):   # (the package brings its own Python, with them)
+        bundled_venv = os.path.abspath(os.path.join(ROOT, "deps", "venv")) + os.sep
+        if not os.path.abspath(sys.executable).startswith(bundled_venv) and missing_packages(os.path.join(ROOT, "requirements.txt")):
             install_packages()
     else:
         step("tools")
@@ -1801,26 +1805,37 @@ def build(a):
                 f.write("no DLC was found in the game files; give --game to look again\n")
         else:
             # (read again over an aoc.cfg already there: --merge keeps the DLC added since from another folder, by the
-            # launcher's Settings > DLC, and adds what the game folder holds)
-            run([sys.executable, os.path.join("tools", "nca.py"), "aoc-cfg", dlc, "--keys", keys,
+            # launcher's Settings > DLC, and adds what the game folder holds. When DLC is loose .nsp/.xci packages in
+            # the game folder, pass those files directly instead of walking the base/update packages again.)
+            import nca as _nca
+            dlc_targets = [dlc]
+            if dlc == game:
+                pkg_paths = list(dict.fromkeys(
+                    c["path"] for c in result["contents"]
+                    if c.get("kind") == "dlc" and c.get("app") == rec["app"] and c.get("path")))
+                if pkg_paths and all(p.lower().endswith(_nca.AOC_PACKAGES) and os.path.isfile(p) for p in pkg_paths):
+                    dlc_targets = pkg_paths
+            run([sys.executable, os.path.join("tools", "nca.py"), "aoc-cfg", *dlc_targets, "--keys", keys,
                  "--out", os.path.join("dump", "modules", "aoc.cfg"), "--app", f"{title & ~0xFFF:016X}"]
                 + (["--merge"] if again else []),
                 f"Could not read the DLC in {dlc} (see above).")
 
-    step("fighters")
-    run([sys.executable, os.path.join("tools", "arc.py"), "nro"],
-        "Could not read the fighters from the game data (see above). Check that the game data from step 6 is "
-        "the game's, with your update applied.")
-    # (0.6.2, BFDDE6B5) fighters bases.txt lists whose file is gone: taken out again; a plugin copy gone: its row removed
-    import nro_repair
-    still = nro_repair.fix(ROOT, log=log)
-    if still:
-        raise Failed(nro_repair.message(still))
+    if not ready_made:
+        step("fighters")
+        run([sys.executable, os.path.join("tools", "arc.py"), "nro"],
+            "Could not read the fighters from the game data (see above). Check that the game data from step 6 is "
+            "the game's, with your update applied.")
+        # (0.6.2, BFDDE6B5) fighters bases.txt lists whose file is gone: taken out again; a plugin copy gone: its row removed
+        import nro_repair
+        still = nro_repair.fix(ROOT, log=log)
+        if still:
+            raise Failed(nro_repair.message(still))
     write_version()
 
     if ready_made:
         finish_setup(a, step)
-        online_files(log)
+        if not LINUX:   # (Linux has no Discord SDK and the desktop launcher uses Account, not discord.txt)
+            online_files(log)
         log("\nDone: the game is ready.")
         return
     exe = os.path.relpath(EXE, ROOT)

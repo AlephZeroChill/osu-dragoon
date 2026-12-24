@@ -56,7 +56,7 @@ USER_AGENT = "OpenSmash-installer"
 DEPS = os.path.join(ROOT, "deps")
 VENV = os.path.join(DEPS, "venv")
 TOOLCHAIN = os.path.join(DEPS, "linux-toolchain")
-FINISHED_DISK_GB = 6   # (where the program came finished: the update's data and the game's code)
+FINISHED_DISK_GB = 1   # (where the program came finished: the game's code and data read in place)
 NEED_DISK_GB = 30   # (the C, the objects and the program: 7 GB; the update's data: 4; a game to decrypt first: 17)
 MIN_RAM_GB = 7   # (8 GB machines report a little less)
 PY7ZR = "py7zr==1.1.4"   # (the Windows installer's pin)
@@ -1254,8 +1254,12 @@ def step_files(a):
     firmware = ask_folder("firmware", found["firmware"], check_firmware, interactive)
     if interactive and not a.game:
         found["game"] = ask("Game folder (the game's .nca, .nsp or .xci files, with its 13.0.5 update)", found["game"], True)
-    game = ask_folder("game", found["game"], lambda p: (False, "choose the folder with your game files")
-                      if not p or not os.path.isdir(p) else scan_game(p, keys), interactive)
+    # (for a finished package invoked non-interactively with --game, skip the duplicate gamefiles.py scan here:
+    # build_game.py scans the folder immediately next and reports any problem)
+    check_game = (lambda p: (True, "game folder") if p and os.path.isdir(p) else (False, "choose the folder with your game files")) \
+        if finished() and not interactive and a.game else (lambda p: (False, "choose the folder with your game files")
+                                                           if not p or not os.path.isdir(p) else scan_game(p, keys))
+    game = ask_folder("game", found["game"], check_game, interactive)
     name = a.online_name or (ask("Online name (what other players see)", default_name, True) if interactive else default_name)
     if name != read_text(name_file).strip():
         with open(name_file, "w", encoding="utf-8", newline="\n") as f:
@@ -1284,28 +1288,35 @@ def step_launchers(a):
         path = os.path.join(ROOT, name)
         if os.path.isfile(path) and not a.dry_run:
             os.chmod(path, 0o755)
+    shortcuts = os.environ.get("SSBU_GUI_SHORTCUTS", "1").strip() != "0"
     apps = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "applications")
-    entry = os.path.join(apps, "opensmash.desktop")
-    old_entry = os.path.join(apps, "windowsmash.desktop")   # (its name before the rename)
-    if os.path.isfile(old_entry) and not a.dry_run:
-        os.remove(old_entry)
-    text = desktop_entry(ROOT)
-    if read_text(entry) == text:
-        info(f"applications menu: OpenSmash ({entry})")
-    elif a.dry_run:
-        would(f"add OpenSmash to the applications menu ({entry})")
+    if shortcuts:
+        if not finished():
+            entry = os.path.join(apps, "opensmash.desktop")
+            old_entry = os.path.join(apps, "windowsmash.desktop")   # (its name before the rename)
+            if os.path.isfile(old_entry) and not a.dry_run:
+                os.remove(old_entry)
+            text = desktop_entry(ROOT)
+            if read_text(entry) == text:
+                info(f"applications menu: OpenSmash ({entry})")
+            elif a.dry_run:
+                would(f"add OpenSmash to the applications menu ({entry})")
+            else:
+                os.makedirs(apps, exist_ok=True)
+                with open(entry, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(text)
+                os.chmod(entry, 0o755)
+                info(f"applications menu: OpenSmash ({entry})")
+        launcher = os.path.join(apps, "opensmash-launcher.desktop")
+        if a.dry_run:
+            would(f"add the OpenSmash Launcher to the applications menu ({launcher})")
+        else:
+            write_desktop_entry(launcher, launcher_desktop_entry(ROOT))
+            info(f"applications menu: OpenSmash Launcher ({launcher}): setup, updates, Play, settings and mods in a window")
     else:
-        os.makedirs(apps, exist_ok=True)
-        with open(entry, "w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
-        os.chmod(entry, 0o755)
-        info(f"applications menu: OpenSmash ({entry})")
-    launcher = os.path.join(apps, "opensmash-launcher.desktop")
-    if a.dry_run:
-        would(f"add the OpenSmash Launcher to the applications menu ({launcher})")
-    else:
-        write_desktop_entry(launcher, launcher_desktop_entry(ROOT))
-        info(f"applications menu: OpenSmash Launcher ({launcher}): setup, updates, Play, settings and mods in a window")
+        info("applications menu entry skipped")
+    if finished():
+        return
     info("in this folder: play-ssbu.sh (online); in launchers/: play-ssbu-offline.sh, host-ssbu-netplay.sh, "
          "join-ssbu-netplay.sh, unlock-all-fighters.sh, prepare-shaders.sh")
     firewall = None

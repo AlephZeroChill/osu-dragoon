@@ -43,6 +43,7 @@ public static class ProjectLayout
     {
 
 
+        if(File.Exists(Path.Combine(root,"build-linux","shipped.txt"))||File.Exists(Path.Combine(root,"build","shipped.txt")))return;
         bool legacy=Scripts.Any(s=>File.Exists(Path.Combine(root,s.Old)));
 
 

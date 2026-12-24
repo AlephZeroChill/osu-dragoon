@@ -82,7 +82,7 @@ from collections import defaultdict
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from arc import Arc, data_arc_offset  # noqa: E402
 from game_version import needs  # noqa: E402
-from nca import LAYER_ZERO, Nca, RomfsImage, copy_out, nsp_ncas, pfs0_entries, read_layers, romfs_entries, write_layers  # noqa: E402
+from nca import LAYER_ZERO, Nca, RomfsImage, add_crypt_regions, copy_out, nsp_ncas, pfs0_entries, read_layers, romfs_entries, write_layers  # noqa: E402
 
 ZERO = "zero"        # a piece of zeros
 DUMP = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "dump")
@@ -948,7 +948,7 @@ def apply_exefs(patch, dump):
         copy_out(patch.exefs, off, size, os.path.join(dump, "exefs", name))
 
 
-def apply_romfs(patch, base_cfg, keydir, dump):
+def apply_romfs(patch, base_cfg, keydir, dump, verify_exact=True, in_place=False):
     """The updated RomFS over the base's: <dump>/modules/romfs.cfg and its files.
     Returns the blocks left unconfirmed."""
     t0 = time.time()
@@ -956,7 +956,8 @@ def apply_romfs(patch, base_cfg, keydir, dump):
     os.makedirs(modules, exist_ok=True)
     b = Builder(patch, base_cfg, keydir)
     start = b.base_section()
-    if start is not None and b.is_original(start):
+    original = start is not None and b.is_original(start)
+    if original:
         log("the base is the release this update was made for: applying the patch as it is")
     else:
         log("the base is not the release this update was made for (an earlier update merged in?): "
@@ -975,14 +976,39 @@ def apply_romfs(patch, base_cfg, keydir, dump):
                     [s.pick[1] + (s.e - s.v) for s in b.segs if isinstance(s.pick, tuple)])
     bin_path = os.path.abspath(os.path.join(modules, "romfs_patch.bin"))
     map_path = os.path.abspath(os.path.join(modules, "romfs.layers"))
-    log(f"writing {bin_path} ({patch_end / 2**30:.2f} GiB) and {len(layers):,} layer pieces")
-    write_patch_data(patch, bin_path, patch_end)
-    write_layers(map_path, patch.l6size, layers)
     cfg = os.path.join(modules, "romfs.cfg")
+    if in_place and patch.sec.enc_type == 4:
+        sec_base = patch.nca.base + patch.sec.start
+        patch_src = os.path.abspath(patch.nca.path)
+        layers = [(at, src, sec_base + off if src == 1 else off) for at, src, off in layers]
+        regions = []
+        if not patch.nca.plaintext and patch.nca.body_key:
+            for k, (off_k, _pad, ctr_val) in enumerate(patch.ctr):
+                if off_k >= patch_end:
+                    break
+                end_k = min(patch_end, patch.ctr[k + 1][0] if k + 1 < len(patch.ctr) else patch.cend)
+                if end_k > off_k:
+                    regions.append((sec_base + off_k, sec_base + end_k, patch.nca.body_key, struct.pack(">II", patch.secure, ctr_val)))
+        add_crypt_regions(cfg, patch_src, patch.nca.base, regions)
+        if os.path.exists(bin_path):
+            os.remove(bin_path)
+        log(f"reading the update in place from {patch_src} ({len(regions):,} BKTR regions, {len(layers):,} layer pieces; no 3.6 GiB copy)")
+    else:
+        patch_src = bin_path
+        log(f"writing {bin_path} ({patch_end / 2**30:.2f} GiB) and {len(layers):,} layer pieces")
+        write_patch_data(patch, bin_path, patch_end)
+    write_layers(map_path, patch.l6size, layers)
     with open(cfg, "w", newline="\n") as f:
-        f.write(f"layered\n{map_path}\n{b.base_path}\n{bin_path}\n")
-    log(f"wrote {cfg}; verifying the result as the runtime will read it:")
-    bad = check_result(patch, cfg, os.path.join(modules, "romfs.unverified.txt"))
+        f.write(f"layered\n{map_path}\n{b.base_path}\n{patch_src}\n")
+    report = os.path.join(modules, "romfs.unverified.txt")
+    if original and not verify_exact:
+        if os.path.exists(report):
+            os.remove(report)
+        log(f"wrote {cfg} (exact base confirmed by sample; skipping full 16 GiB hash pass)")
+        bad = []
+    else:
+        log(f"wrote {cfg}; verifying the result as the runtime will read it:")
+        bad = check_result(patch, cfg, report)
     log(f"done in {time.time() - t0:.0f}s")
     return bad
 
@@ -1004,8 +1030,11 @@ def check_result(patch, cfg, report):
 
 def apply(a):
     patch = open_patch(a.nsp, a.keys, a.inner)
-    apply_exefs(patch, a.dump)
-    apply_romfs(patch, a.base, a.keys, a.dump)
+    if not getattr(a, "no_exefs", False):
+        apply_exefs(patch, a.dump)
+    apply_romfs(patch, a.base, a.keys, a.dump,
+                verify_exact=not getattr(a, "no_verify_exact", False),
+                in_place=getattr(a, "in_place", False))
 
 
 def main():
@@ -1017,6 +1046,11 @@ def main():
     ap.add_argument("--base", help="apply: romfs.cfg of the installed base (e.g. dump/modules/romfs.cfg)")
     ap.add_argument("--inner", help="the update's Program NCA inside the package, by name (a package can hold the "
                                     "game and its update together; without it, the Program NCA with a patch RomFS)")
+    ap.add_argument("--no-exefs", action="store_true", help="apply: ExeFS is already extracted; only apply the RomFS")
+    ap.add_argument("--no-verify-exact", action="store_true",
+                    help="apply: when the base matches the original release sample, skip the full 16 GiB hash pass")
+    ap.add_argument("--in-place", action="store_true",
+                    help="apply: read the update's BKTR data in place via romfs.crypt instead of writing romfs_patch.bin")
     ap.add_argument("--dry-run", action="store_true", help="recover: only say which unconfirmed blocks would be found, "
                                                            "and where; change nothing")
     a = ap.parse_args()

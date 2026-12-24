@@ -55,6 +55,8 @@ void dragoon_end(void);
 
 /* A module's tables from the file tools/dragoon.py wrote, or NULL and why. */
 const RtModule *dragoon_module(const char *path, char *why, size_t n);
+/* A module's tables parsed directly from an NRO image in memory (nn::ro::LoadModule without pre-extracting NROs). */
+const RtModule *dragoon_nro_from_memory(const u8 *raw, u64 raw_size, u64 base, char *why, size_t n);
 
 /* host.c: the dispatch table's function for this address, or NULL where the guest's own code runs. */
 GuestFn *rt_native_at(u64 addr);

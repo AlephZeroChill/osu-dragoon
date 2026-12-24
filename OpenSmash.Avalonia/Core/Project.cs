@@ -84,7 +84,7 @@ public sealed class Project
             if(Platform==DesktopPlatform.Windows&&File.Exists(ready)&&File.Exists(own))return own;
             string[] candidates = Platform == DesktopPlatform.Windows
                 ? [PathIn("deps", "python", "python.exe"), PathIn("deps", "venv", "Scripts", "python.exe"), PathIn(".venv", "Scripts", "python.exe")]
-                : [PathIn("deps", "venv", "bin", "python3"), PathIn(".venv", "bin", "python3"), PathIn("deps", "python", "bin", "python3")];
+                : [PathIn("deps", "venv", "bin", "python3"), PathIn("deps", "venv", "bin", "python"), PathIn(".venv", "bin", "python3"), PathIn("deps", "python", "bin", "python3")];
             string configured = PathIn("build", "python_path.txt");
             if (File.Exists(configured)) candidates = candidates.Prepend(File.ReadAllText(configured).Trim().Trim('"')).ToArray();
             return candidates.FirstOrDefault(File.Exists) ?? (Platform == DesktopPlatform.Windows ? "python" : "python3");

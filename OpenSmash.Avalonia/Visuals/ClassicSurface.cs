@@ -230,6 +230,16 @@ public sealed partial class ClassicSurface : Control
         switch(kind) { case "game":_gamePath=path;break;case "keys":_keysPath=path;break;case "firmware":_fwPath=path;break; }
         CheckFolders();
     }
+    static bool HasNca(string path)
+    {
+        try { return Directory.Exists(path) && Directory.EnumerateFiles(path).Any(f => f.EndsWith(".nca", StringComparison.OrdinalIgnoreCase)); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+    }
+    static bool HasEntries(string path)
+    {
+        try { return Directory.Exists(path) && Directory.EnumerateFileSystemEntries(path).Any(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+    }
     void LoadFolders()
     {
         if(Project==null) return;
@@ -237,25 +247,31 @@ public sealed partial class ClassicSurface : Control
         if(File.Exists(saved)) foreach(var line in File.ReadLines(saved))
         { int i=line.IndexOf('='); if(i<0)continue; string key=line[..i],value=line[(i+1)..]; if(key=="game")_gamePath=value; if(key=="keys")_keysPath=value; if(key=="firmware")_fwPath=value; }
         string app=Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),home=Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        var bases=new[]{app,Path.Combine(home,".local","share"),Path.Combine(home,"Library","Application Support")};
+        var bases=new List<string>{app,Path.Combine(home,".local","share"),Path.Combine(home,"Library","Application Support")};
+        string flatpak=Path.Combine(home,".var","app");
+        if(Directory.Exists(flatpak))
+            foreach(string appDir in Directory.EnumerateDirectories(flatpak))
+                { bases.Add(Path.Combine(appDir,"data")); bases.Add(Path.Combine(appDir,"config")); }
         foreach(string basePath in bases) foreach(string name in new[]{"yuzu","eden","sudachi","citron","suyu","Ryujinx"})
         {
             string dir=Path.Combine(basePath,name);
             foreach(string key in new[]{Path.Combine(dir,"keys"),Path.Combine(dir,"system")}) if(_keysPath==""&&File.Exists(Path.Combine(key,"prod.keys")))_keysPath=key;
-            foreach(string game in new[]{Path.Combine(dir,"nand","user","Contents","registered"),Path.Combine(dir,"bis","user","Contents","registered")}) if(_gamePath==""&&Directory.Exists(game))_gamePath=game;
-            foreach(string fw in new[]{Path.Combine(dir,"nand","system","Contents","registered"),Path.Combine(dir,"bis","system","Contents","registered")}) if(_fwPath==""&&Directory.Exists(fw))_fwPath=fw;
+            foreach(string game in new[]{Path.Combine(dir,"nand","user","Contents","registered"),Path.Combine(dir,"sdmc","Nintendo","Contents","registered"),Path.Combine(dir,"bis","user","Contents","registered"),Path.Combine(dir,"sdcard","Nintendo","Contents","registered")}) if(_gamePath==""&&HasEntries(game))_gamePath=game;
+            foreach(string fw in new[]{Path.Combine(dir,"nand","system","Contents","registered"),Path.Combine(dir,"bis","system","Contents","registered")}) if(_fwPath==""&&HasNca(fw))_fwPath=fw;
         }
         if(_keysPath==""&&File.Exists(Path.Combine(home,".switch","prod.keys")))_keysPath=Path.Combine(home,".switch");
-        string online=Project.ConfigFile("online_name.txt"); if(File.Exists(online))_username.Text=File.ReadAllText(online).Trim();
+        string online=Project.ConfigFile("online_name.txt");
+        if(File.Exists(online))_username.Text=File.ReadAllText(online).Trim();
+        else if(string.IsNullOrWhiteSpace(_username.Text))_username.Text="Player"+Random.Shared.Next(1000,10000);
         CheckFolders();
     }
     public bool CheckFolders()
     {
-        _gameOk=Directory.Exists(_gamePath);_keysOk=File.Exists(Path.Combine(_keysPath,"prod.keys"));_fwOk=_fwPath==""||Directory.Exists(_fwPath);
+        _gameOk=Directory.Exists(_gamePath);_keysOk=File.Exists(Path.Combine(_keysPath,"prod.keys"));_fwOk=_fwPath==""||HasNca(_fwPath);
         _gameStatus=_gameOk==true?"Game folder selected — Check files verifies the dump":"Choose the folder containing your own dumped game";
         _keysStatus=_keysOk==true?"prod.keys found":"prod.keys was not found in this folder";
-        _fwStatus=_fwPath==""?"Optional: open-source fonts will be used":_fwOk==true?"Firmware folder selected":"Folder not found";
-        _status=Finished?"Choose your files, type a username, then Set up."
+        _fwStatus=_fwPath==""?"Optional: open-source fonts will be used":_fwOk==true?"Firmware folder selected":Directory.Exists(_fwPath)?"No .nca files found in this folder":"Folder not found";
+        _status=Finished?"Choose your files, then Set up."
             :Installed?"Check the folders, then Rebuild. Steps already done are skipped.":"Choose your files, type a username, then Set up and build.";
         InvalidateVisual();return _gameOk==true&&_keysOk==true&&_fwOk==true;
     }
@@ -425,6 +441,7 @@ public sealed partial class ClassicSurface : Control
         else if(id=="act:back")Navigate("setup");
         else if(id=="act:home"&&Installed&&!_running)Navigate("home");
         else if(id=="act:continue") { if(Installed){Navigate("home");ActionRequested?.Invoke("project:ready");}else ActionRequested?.Invoke("close"); }
+        else if(id=="act:play_now") { if(Installed){Navigate("home");ActionRequested?.Invoke("project:play");}else ActionRequested?.Invoke("close"); }
         else ActionRequested?.Invoke(id);
         UpdateNativeControls();InvalidateVisual();
     }
@@ -447,7 +464,7 @@ public sealed partial class ClassicSurface : Control
         _modal=null;_running=false;_jobEnd=DateTime.Now;_succeeded=exit==0&&_doneOk!=false&&Installed;_failedBefore=!_succeeded;
         foreach(var step in _steps.Where(s=>s.State=="run"))SetStepState(step,_succeeded?"done":"fail",null,"");
         if(!_succeeded&&_errMsg=="")_errMsg=$"Setup stopped (exit {exit}). See the log, fix the problem, then resume.";
-        _status=_succeeded?(Finished?"The game is ready. Press Continue to open the launcher.":"The game is built. Press Continue to open the launcher."):_errMsg;InvalidateVisual();
+        _status=_succeeded?(Finished?"The game is ready. Press Play Now to start, or Continue to open the launcher.":"The game is built. Press Play Now to start, or Continue to open the launcher."):_errMsg;InvalidateVisual();
     }
     public void BeginShaderStep()
     {

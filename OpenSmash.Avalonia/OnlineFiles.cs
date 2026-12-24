@@ -8,7 +8,9 @@ public sealed partial class MainWindow
     {
         try
         {
-            var p=RequireProject();string script=p.PathIn("tools","online_files.py");
+            var p=RequireProject();
+            if(p.IsFinished&&p.Platform==DesktopPlatform.Linux)return;
+            string script=p.PathIn("tools","online_files.py");
             if(!File.Exists(script))return;
             Directory.CreateDirectory(p.PathIn("build","logs"));
             await ProcessRunner.Run(new Command(p.Python,[script,Path.GetDirectoryName(p.GameExecutable)!],p.Root),_=>{},CancellationToken.None,

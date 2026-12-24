@@ -18,7 +18,7 @@ renderer, sound, input and online play.
 | Build | C is written and compiled: 30 minutes to a few hours | The game's modules are read, and the runtime is compiled |
 | A plugin's function hook | Works at once, but calls that the compiler copied into their callers need a build | Works at once |
 | A plugin's inline hook or code patch | Noted in `dump/skyline/`, works after a build and another start | Works at once |
-| A module that isn't known | Saved in `dump/nro/`, works after a build | The same: its tables have to be written first |
+| A module that isn't known | Saved in `dump/nro/`, works after a build | Loaded directly from memory on `nn::ro::LoadModule` (no fighter NRO extraction needed) |
 | First start | | Compiles all of the game's functions in the background, on a few threads with low priority |
 | Later starts | | The same, but first what the last run used (`dump/modules/regions.bin`) |
 
@@ -30,9 +30,9 @@ anything newer, and your own copy of the game with its 13.0.5 update, your keys 
 
 1. Make the file executable and start it. It puts OpenSmash into `~/.local/share/OpenSmash` (`OPENSMASH_HOME` names another
    folder) and opens the launcher.
-2. Choose the folder with your game files and the one with your keys, type a name and press **Set up**. yuzu's and Ryujinx's
-   folders are filled in. It took 30 seconds and 4.4 GB here, most of it for the update and the standard plugins.
-3. Press **Play**. **OpenSmash Launcher** is in the applications menu from now on.
+2. Choose the folder with your game files and the one with your keys, and press **Set up**. yuzu's and Ryujinx's
+   folders (including Flatpak installs) are filled in. Modding plugins are fetched only if you later turn on a mod or HDR.
+3. Press **Play Now**. **OpenSmash Launcher** is in the applications menu from now on.
 
 The game is read from your own files while you play, so leave them where they are. If you move them, run the setup again.
 

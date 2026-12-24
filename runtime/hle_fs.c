@@ -174,13 +174,28 @@ static void rom_aes_key(const u8 *key, u8 rk[11][16]) { (void)key; (void)rk; }
 static void rom_aes_ctr(const RomCrypt *c, u64 pos, u8 *p, u64 n) { (void)c; (void)pos; (void)p; (void)n; }
 #endif
 
+static int rom_crypt_cmp(const void *a, const void *b) {
+    u64 fa = ((const RomCrypt *)a)->from, fb = ((const RomCrypt *)b)->from;
+    return fa < fb ? -1 : fa > fb ? 1 : 0;
+}
+
 /* pread_all of a RomFS source, with what romfs.crypt says is encrypted of it decrypted. */
 static int rom_src_read(u32 src, HANDLE h, u64 offset, void *buf, u64 size) {
     if (!pread_all(h, offset, buf, size)) return 0;
-    for (u32 k = 0; k < rom_crypt[src].n; k++) {
-        const RomCrypt *c = &rom_crypt[src].v[k];
-        u64 lo = offset > c->from ? offset : c->from, hi = offset + size < c->to ? offset + size : c->to;
-        if (lo < hi) rom_aes_ctr(c, lo - c->nca, (u8 *)buf + (lo - offset), hi - lo);
+    u32 n = rom_crypt[src].n;
+    if (!n) return 1;
+    const RomCrypt *v = rom_crypt[src].v;
+    /* binary search for the first region whose end > offset (regions are sorted by from and disjoint) */
+    u32 lo = 0, hi = n;
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        if (v[mid].to <= offset) lo = mid + 1;
+        else hi = mid;
+    }
+    for (u32 k = lo; k < n && v[k].from < offset + size; k++) {
+        const RomCrypt *c = &v[k];
+        u64 lo_b = offset > c->from ? offset : c->from, hi_b = offset + size < c->to ? offset + size : c->to;
+        if (lo_b < hi_b) rom_aes_ctr(c, lo_b - c->nca, (u8 *)buf + (lo_b - offset), hi_b - lo_b);
     }
     return 1;
 }
@@ -210,7 +225,9 @@ static void rom_crypt_open(void) {
     snprintf(path, sizeof path, "%s/romfs.crypt", rt_data_dir);
     FILE *f = fopen(path, "r");
     if (!f) return;
-    u32 found = 0;
+    u32 found = 0, cap[ROM_SOURCES + 1] = {0};
+    u8 last_key[16] = {0}, last_rk[11][16];
+    int have_key = 0;
     while (fgets(line, sizeof line, f)) {
         char *tab = strchr(line, '\t');
         if (!tab) continue;
@@ -218,20 +235,33 @@ static void rom_crypt_open(void) {
         unsigned long long from, to, nca;
         char key[40], ctr[24];
         if (sscanf(tab + 1, "%llu\t%llu\t%llu\t%32s\t%16s", &from, &to, &nca, key, ctr) != 5 || strlen(key) != 32 || strlen(ctr) != 16) continue;
+        u8 k[16], ctr_bytes[8];
+        int parsed = 0;
         for (u32 s = 0; s <= ROM_SOURCES; s++) {
             if (!rom_paths[s][0] || !rom_same_path(rom_paths[s], line)) continue;
-            RomCrypt *c;
-            u8 k[16];
-            rom_crypt[s].v = realloc(rom_crypt[s].v, sizeof *c * (rom_crypt[s].n + 1));
-            c = &rom_crypt[s].v[rom_crypt[s].n];
+            if (!parsed) {
+                if (!rom_hex(key, k, 16) || !rom_hex(ctr, ctr_bytes, 8)) rt_fatal("%s: a line's key cannot be read", path);
+                if (!have_key || memcmp(k, last_key, 16)) {
+                    memcpy(last_key, k, 16);
+                    rom_aes_key(k, last_rk);
+                    have_key = 1;
+                }
+                parsed = 1;
+            }
+            if (rom_crypt[s].n == cap[s]) {
+                cap[s] = cap[s] ? cap[s] * 2 : 16;
+                rom_crypt[s].v = realloc(rom_crypt[s].v, sizeof(RomCrypt) * cap[s]);
+            }
+            RomCrypt *c = &rom_crypt[s].v[rom_crypt[s].n++];
             c->from = from; c->to = to; c->nca = nca;
-            if (!rom_hex(key, k, 16) || !rom_hex(ctr, c->ctr, 8)) rt_fatal("%s: a line's key cannot be read", path);
-            rom_aes_key(k, c->rk);
-            rom_crypt[s].n++;
+            memcpy(c->ctr, ctr_bytes, 8);
+            memcpy(c->rk, last_rk, sizeof last_rk);
             found++;
         }
     }
     fclose(f);
+    for (u32 s = 0; s <= ROM_SOURCES; s++)
+        if (rom_crypt[s].n > 1) qsort(rom_crypt[s].v, rom_crypt[s].n, sizeof(RomCrypt), rom_crypt_cmp);
     if (!found) return;
     if (!rom_aes_ok())
         rt_fatal("the game's data is read in place from the game's own encrypted file (%s), which needs a processor with AES "

@@ -127,6 +127,19 @@ class Starts:
         self.same(result)
         self.assertFalse(os.path.exists(os.path.join(modules, dragoon.REGIONS)))
 
+    def test_dynamic_nro(self):
+        """An NRO absent from modules.txt is parsed, relocated and run directly from guest memory on nn::ro::LoadModule."""
+        modules = self.modules("dynamic-nro")
+        with open(os.path.join(modules, "modules.txt"), encoding="utf-8") as f:
+            boot = [line for line in f.read().splitlines() if line in dragoon.BOOT]
+        self.assertEqual(len(boot), 3)
+        with open(os.path.join(modules, "modules.txt"), "w", newline="\n") as f:
+            f.writelines(n + "\n" for n in boot)
+        for name in os.listdir(modules):
+            if name.startswith("extra."):
+                os.remove(os.path.join(modules, name))
+        self.same(self.start(modules))
+
     def test_code_thrown_away(self):
         modules = self.modules("thrown")
         every = lambda i: self.start(modules, SSBU_DRAGOON_AHEAD=str(i % 3), SSBU_DRAGOON_MB="4", SSBU_DRAGOON_FLUSH_MS=str(40 + 20 * (i % 3)))
@@ -512,6 +525,29 @@ class Tools(unittest.TestCase):
                 built.assert_not_called()
         dragoon.write_note(os.path.join(self.tree, "build-linux", dragoon.NOTE))   # (a program built here in its place)
         self.assertFalse(dragoon.shipped(self.tree))
+
+    @unittest.skipUnless(LINUX, "Linux only")
+    def test_shipped_needs_no_standard_plugins_until_mods_are_used(self):
+        import json
+        import skyline
+        os.makedirs(os.path.join(self.tree, "runtime"))
+        self.put("build-linux/ssbu", when=2000)
+        self.put(f"build-linux/{dragoon.NOTE}", when=2000)
+        with mock.patch.object(dragoon, "runtime_id", lambda runtime: 0x1234):
+            dragoon.write_shipped(os.path.join(self.tree, "build-linux"), "runtime")
+            with open(os.path.join(self.tree, "dump", "modules", "main.module.bin"), "wb") as f:
+                f.write(struct.pack("<8sQ", dragoon.MAGIC, 0x1234) + b"more")
+            self.assertFalse(skyline.need_standard_plugins(self.tree))
+            self.assertIsNone(skyline.game_link_reason(self.tree))
+            self.assertIsNone(skyline.needs_build(self.tree))
+            # turning on a mod makes standard plugins required (and Play Vanilla still skips them)
+            os.makedirs(os.path.join(self.tree, "mods", "cool_skin"), exist_ok=True)
+            with open(os.path.join(self.tree, "mods", "mods.json"), "w", encoding="utf-8") as f:
+                json.dump({"order": ["cool_skin"], "mods": {"cool_skin": {"enabled": True}}}, f)
+            self.assertTrue(skyline.need_standard_plugins(self.tree, mods=True))
+            self.assertFalse(skyline.need_standard_plugins(self.tree, mods=False))
+            self.assertIn("isn't fetched", skyline.game_link_reason(self.tree, mods=True))
+            self.assertIsNone(skyline.game_link_reason(self.tree, mods=False))
 
 
 if __name__ == "__main__":

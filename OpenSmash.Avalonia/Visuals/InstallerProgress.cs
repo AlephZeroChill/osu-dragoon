@@ -118,7 +118,7 @@ public sealed partial class ClassicSurface
         static double EstForFinished(string title)
         {
             string t = title.ToLowerInvariant();
-            return t.Contains("update") ? 12 : t.Contains("plugins") ? 7 : t.Contains("code") ? 6 : t.Contains("fighter") ? 2 : 0.5;
+            return t.Contains("code") ? 4 : t.Contains("update") ? 2 : t.Contains("font") ? 1.5 : 0.5;
         }
 
         static double EstFor(string title)

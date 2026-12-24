@@ -1305,6 +1305,26 @@ def unbuilt_mod_plugin(tree):
 NEW_VERSION = "the game's code has to be read again for this version"   # (a newer finished program came)
 
 
+def need_standard_plugins(tree, mods=True):
+    """Whether the standard community plugins must be fetched and ready: always for a recompiled build (their hooks are
+    compiled into the game), and for a shipped Dragoon package only once mods are turned on, HDR is installed, or a
+    standard plugin is already in skyline/plugins."""
+    if not dragoon().shipped(tree):
+        return True
+    if not mods:
+        return False
+    import std_plugins
+    folder = std_plugins.folder(tree)
+    if os.path.isdir(folder) and any(n.lower().endswith(".nro") for n in os.listdir(folder)):
+        return True
+    import mods as mods_mod
+    t = mods_mod.Tree(tree)
+    state = t.load()
+    if any(isinstance(m, dict) and m.get("enabled") for m in (state.get("mods") or {}).values()):
+        return True
+    return bool(mods_mod.hdr_seen(t))
+
+
 def game_link_reason(tree, mods=True):
     """Why the program itself must be linked again, or None. On Windows a mod plugin's own file is not
     a reason: the game loads that at start. On macOS and Linux it is compiled into the program.
@@ -1330,9 +1350,10 @@ def game_link_reason(tree, mods=True):
     if mods and not dragoon().built_with_it(tree) and os.path.exists(patches) and os.path.getmtime(patches) > built:
         return "dump/skyline/patches.txt is newer than the game"
     import std_plugins
-    for name, plugin in std_plugins.PLUGINS.items():
-        if plugin[5] == "runs" and not os.path.exists(os.path.join(std_plugins.folder(tree), name)):
-            return f"{name} isn't fetched"
+    if need_standard_plugins(tree, mods):
+        for name, plugin in std_plugins.PLUGINS.items():
+            if plugin[5] == "runs" and not os.path.exists(os.path.join(std_plugins.folder(tree), name)):
+                return f"{name} isn't fetched"
     for name in std_plugins.outdated(tree):   # (0.6.2: Smashline 1.6 where 2.0 is OpenSmash's - HDR's plugin needs it)
         return f"{name} {std_plugins.PLUGINS[name][0]} isn't fetched (an older release is there)"
     missing = unbuilt_standard(tree) or (unbuilt_mod_plugin(tree) if mods and os.name != "nt" else None)
@@ -1479,9 +1500,10 @@ def needs_build(tree):
     if not dragoon().built_with_it(tree) and os.path.exists(patches) and os.path.getmtime(patches) > built:
         return "dump/skyline/patches.txt is newer than it"
     import std_plugins
-    for name, plugin in std_plugins.PLUGINS.items():
-        if plugin[5] == "runs" and not os.path.exists(os.path.join(std_plugins.folder(tree), name)):
-            return f"{name} isn't fetched"
+    if need_standard_plugins(tree):
+        for name, plugin in std_plugins.PLUGINS.items():
+            if plugin[5] == "runs" and not os.path.exists(os.path.join(std_plugins.folder(tree), name)):
+                return f"{name} isn't fetched"
     for name in std_plugins.outdated(tree):   # (0.6.2: Smashline 1.6 where 2.0 is OpenSmash's - HDR's plugin needs it)
         return f"{name} {std_plugins.PLUGINS[name][0]} isn't fetched (an older release is there)"
     return plugin_refresh_reason(tree) or game_link_reason(tree)

@@ -76,6 +76,8 @@ class BuildPassesTheChoiceTests(unittest.TestCase):
         call = self.apply_call(program, base)
         self.assertEqual(call[call.index('apply') + 1], str(self.game / 'game+update.nsp'))
         self.assertEqual(call[call.index('--inner') + 1], 'update.nca')
+        self.assertIn('--no-exefs', call)
+        self.assertIn('--no-verify-exact', call)
         decrypt = next(c for c in self.calls if 'decrypt' in c)
         self.assertEqual(decrypt[decrypt.index('--inner') + 1], 'base.nca')     # the base out of the same package
 
@@ -113,6 +115,78 @@ class BuildPassesTheChoiceTests(unittest.TestCase):
         self.g['log'] = logged.append
         self.apply_call(self.record('update.nca', 'update', 'patch', None), self.record('base.nca', 'base', 'plain', None))
         self.assertFalse([line for line in logged if 'WARNING' in line])
+
+    def test_in_place_flag_passed_when_enabled(self):
+        """With SSBU_DATA_IN_PLACE=1, update.py apply gets --in-place so no 3.6 GB romfs_patch.bin is written."""
+        import os
+        old = os.environ.get('SSBU_DATA_IN_PLACE')
+        os.environ['SSBU_DATA_IN_PLACE'] = '1'
+        try:
+            program = self.record('update.nca', 'update', 'patch', 'game+update.nsp')
+            base = self.record('base.nca', 'base', 'encrypted', 'game+update.nsp')
+            call = self.apply_call(program, base)
+            self.assertIn('--in-place', call)
+        finally:
+            if old is None:
+                os.environ.pop('SSBU_DATA_IN_PLACE', None)
+            else:
+                os.environ['SSBU_DATA_IN_PLACE'] = old
+
+
+class InPlacePatchTests(unittest.TestCase):
+    """In-place BKTR patch reading via romfs.crypt + CryptFile binary search: no romfs_patch.bin written,
+    and base + update NCAs inside one .nsp coexist in romfs.crypt."""
+
+    def test_crypt_file_coexisting_ncas_and_many_regions(self):
+        import nca
+        AES = nca.AES
+
+        with tempfile.TemporaryDirectory(prefix='in-place-crypt-') as tmp:
+            top = Path(tmp)
+            cfg = str(top / 'romfs.cfg')
+            blob = top / 'combo.nsp'
+            key_base, ctr_base = bytes(range(16)), bytes(range(8))
+            key_upd, ctr_upd = bytes(range(16, 32)), bytes(range(8, 16))
+            base_nca_off, upd_nca_off = 0x1000, 0x10000
+            raw = bytearray(0x40000)
+
+            def encrypt_into(nca_off, start, end, key, ctr_hi, plain):
+                assert len(plain) == end - start
+                rel = start - nca_off
+                iv = ctr_hi + (rel >> 4).to_bytes(8, 'big')
+                raw[start:end] = AES.new(key, AES.MODE_CTR, nonce=b'', initial_value=int.from_bytes(iv, 'big')).encrypt(plain)
+
+            base_plain = bytes((i * 13 + 7) & 0xFF for i in range(0x2000))
+            encrypt_into(base_nca_off, base_nca_off + 0x200, base_nca_off + 0x2200, key_base, ctr_base, base_plain)
+            upd_regions = []
+            upd_plains = []
+            for k in range(30):
+                s = upd_nca_off + 0x400 + k * 0x1000
+                e = s + 0x1000
+                ctr_k = ctr_upd[:4] + (k + 1).to_bytes(4, 'big')
+                pt = bytes(((i + k * 29) & 0xFF) for i in range(0x1000))
+                encrypt_into(upd_nca_off, s, e, key_upd, ctr_k, pt)
+                upd_regions.append((s, e, key_upd, ctr_k))
+                upd_plains.append((s, pt))
+            blob.write_bytes(raw)
+
+            nca.add_crypt(cfg, str(blob), base_nca_off + 0x200, base_nca_off + 0x2200, base_nca_off, key_base, ctr_base)
+            nca.add_crypt_regions(cfg, str(blob), upd_nca_off, upd_regions)
+            crypt = nca.read_crypt(cfg)
+            self.assertEqual(len(crypt[nca._same(str(blob))]), 31)   # base + 30 update BKTR regions coexist
+
+            with nca.open_source(str(blob), crypt) as f:
+                f.seek(base_nca_off + 0x200 + 19)
+                self.assertEqual(f.read(500), base_plain[19:519])
+                # Read spanning two update BKTR regions with different counters
+                s0, pt0 = upd_plains[14]
+                s1, pt1 = upd_plains[15]
+                f.seek(s0 + 0xF00)
+                self.assertEqual(f.read(0x200), pt0[0xF00:] + pt1[:0x100])
+                # Last region
+                sl, ptl = upd_plains[-1]
+                f.seek(sl + 3)
+                self.assertEqual(f.read(128), ptl[3:131])
 
 
 if __name__ == '__main__':

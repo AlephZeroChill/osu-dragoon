@@ -207,9 +207,9 @@ class Strings:
         return self.at[text]
 
 
-def tables(path, name, base, runtime):
+def tables(path, name, base, runtime, loaded=None, eh=recomp._UNSET):
     """(contents of <name>.module.bin, the image's size)"""
-    mod, found, funcs = recomp.load(path)
+    mod, found, funcs = loaded or recomp.load(path)
     text = Strings()
     imports, relocs = {}, []
     for off, typ, sym, addend in mod.relocs:
@@ -217,7 +217,8 @@ def tables(path, name, base, runtime):
             continue
         sname, _value, _size, info, _shndx = mod.symbols[sym]
         relocs.append((off, addend, imports.setdefault(sname, (len(imports), info >> 4 == 2))[0]))
-    eh = recomp.unwind_tables(path) if path.endswith(".nro") else None
+    if eh is recomp._UNSET:
+        eh = recomp.unwind_tables(path, loaded=(mod, found, funcs)) if path.endswith(".nro") else None
     size = eh[0] + len(eh[1]) if eh else mod.mem_end
     entries = [a for a, _size in funcs]
     natives = replaced(mod, base, found, funcs, name)
@@ -237,8 +238,15 @@ def tables(path, name, base, runtime):
 
 def size_in_memory(path):
     """How much room a module's image takes, with the unwind tables made for it."""
-    eh = recomp.unwind_tables(path) if path.endswith(".nro") else None
-    return eh[0] + len(eh[1]) if eh else recomp.Module(path).mem_end
+    mod = recomp.Module(path)
+    if path.endswith(".nro"):
+        sizes = recomp.sizes_of(mod)
+        if sum(sizes.values()) * 4 < mod.text.end - mod.text.mem:
+            found, funcs = recomp.functions(mod)
+            eh = recomp.unwind_tables(path, loaded=(mod, found, funcs))
+            if eh:
+                return eh[0] + len(eh[1])
+    return mod.mem_end
 
 
 def write_module(path, name, out, runtime, bases, nro):
@@ -247,8 +255,10 @@ def write_module(path, name, out, runtime, bases, nro):
     recomp.MODULES.update(bases)
     said = io.StringIO()
     with contextlib.redirect_stdout(said):
-        data, _size = tables(path, name, bases[name], runtime)
-        recomp.image(path, os.path.join(out, name + ".reloc.bin"))
+        loaded = recomp.load(path)
+        eh = recomp.unwind_tables(path, loaded=loaded) if path.endswith(".nro") else None
+        data, _size = tables(path, name, bases[name], runtime, loaded=loaded, eh=eh)
+        recomp.image(path, os.path.join(out, name + ".reloc.bin"), mod=loaded[0], eh=eh)
     with open(os.path.join(out, name + ".module.bin"), "wb") as f:
         f.write(data)
     return said.getvalue()

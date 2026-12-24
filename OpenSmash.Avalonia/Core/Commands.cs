@@ -53,6 +53,13 @@ public static class Commands
             if(!options.Updates)args.Add("-NoUpdate");if(options.AcceptLicense)args.Add("-AcceptLicense");
             return new("powershell.exe",args,p.Root);
         }
+        if(p.Platform==DesktopPlatform.Linux&&p.IsFinished)
+        {
+            var direct=new List<string>{"-u",p.PathIn("tools","linux","install_linux.py"),
+                "--yes","--game",options.Game,"--keys",options.Keys,"--online-name",options.Name};
+            if(options.Firmware=="")direct.Add("--no-firmware");else direct.AddRange(["--firmware",options.Firmware]);
+            return new(p.Python,direct,p.Root);
+        }
         var unix=new List<string>{p.Platform==DesktopPlatform.MacOS?p.PathIn("tools","mac","install.sh"):p.PathIn("tools","linux","install.sh"),
             "--yes","--game",options.Game,"--keys",options.Keys,"--online-name",options.Name,"--jobs",options.Jobs.ToString()};
         if(p.Platform==DesktopPlatform.MacOS)unix.Add("--no-wizard");
@@ -62,9 +69,13 @@ public static class Commands
     }
     public static IReadOnlyDictionary<string,string> GuiEnvironment(Project p,bool shortcuts=false,bool firewall=false)
     {
-        var values=new Dictionary<string,string>{{"SSBU_GUI_INSTALL","1"},{"SSBU_GUI_SHORTCUTS",shortcuts?"1":"0"},{"SSBU_GUI_FIREWALL",firewall?"1":"0"}};
-        string askpass=p.PathIn("tools","linux","askpass.sh");
-        if(p.Platform==DesktopPlatform.Linux&&File.Exists(askpass))values["SUDO_ASKPASS"]=askpass;
+        var values=new Dictionary<string,string>{{"SSBU_GUI_INSTALL","1"},{"SSBU_GUI_SHORTCUTS",shortcuts?"1":"0"}};
+        if(!p.IsFinished)
+        {
+            values["SSBU_GUI_FIREWALL"]=firewall?"1":"0";
+            string askpass=p.PathIn("tools","linux","askpass.sh");
+            if(p.Platform==DesktopPlatform.Linux&&File.Exists(askpass))values["SUDO_ASKPASS"]=askpass;
+        }
         return values;
     }
     public static readonly string[] ClearedGameVariables = ["SSBU_NET_BACKEND", "SSBU_DATA_ROOT", "SSBU_INPUT", "SSBU_RENDERER",
@@ -75,6 +86,8 @@ public static class Commands
         DesktopPlatform.Windows => new(project.GameExecutable,
             online ? ["dump/modules", "--status", "30", "--online"] : ["dump/modules", "--status", "30"], project.Root),
         DesktopPlatform.MacOS => new("/bin/bash", [project.PathIn("tools", "mac", "launch.sh"), "--gui", online ? "play" : "offline"], project.Root),
+        DesktopPlatform.Linux when project.IsFinished => new(project.GameExecutable,
+            online ? ["dump/modules", "--status", "30", "--online"] : ["dump/modules", "--status", "30"], project.Root),
         _ => new("/bin/bash", [online ? project.PathIn("tools","linux","play.sh") : project.PathIn("launchers", "play-ssbu-offline.sh")], project.Root)
     };
 

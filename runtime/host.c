@@ -48,12 +48,16 @@ static u32 game_nro_count;
 #endif
 #ifdef SSBU_DRAGOON
 /* There is no recompiled game: the modules' tables are files beside their images, and Dragoon runs their code
- * (runtime/dragoon_run.h). A module's function table and its dispatch table hold only what replaces the game's own code. */
+ * (runtime/dragoon_run.h). A module's function table and its dispatch table hold only what replaces the game's own code.
+ * NROs not listed ahead of time (fighter modules) are parsed from memory on nn::ro::LoadModule into [DYN_NRO_BASE, DYN_NRO_LIMIT). */
 #include "dragoon_run.h"
 #include "game_dll.h"
 RtModule rt_module_main, rt_module_subsdk0, rt_module_sdk;
 static const RtModule *game_nros[1024];
 static u32 game_nro_count;
+#define DYN_NRO_BASE  0x7110000000ull
+#define DYN_NRO_LIMIT 0x71F0000000ull
+static u64 dyn_nro_next;
 #define rt_nro_modules game_nros
 #define rt_nro_count game_nro_count
 #endif
@@ -1916,21 +1920,61 @@ static u32 by_host_cap;
 int kernel_rb_switch(void);                 /* (kernel.c: SSBU_RB, rollback netplay, on) */
 void rb_mem_note(u64 at, u64 size);         /* (kernel.c: memory a rollback savestate copies whole) */
 
-/* Map module m's image at its guest address and make its code reachable. */
-static void map_module(u32 m, const char *dir) {
+/* Map module m's image at its guest address and make its code reachable. With src_image non-NULL,
+ * the raw NRO image is copied from memory and its R_AARCH64_RELATIVE relocations applied in place
+ * instead of reading <dir>/<name>.reloc.bin from disk. */
+static void map_module(u32 m, const char *dir, const u8 *src_image, u64 src_size) {
     const RtModule *mod = modules[m];
-    char path[1024];
-    snprintf(path, sizeof path, "%s/%s.reloc.bin", dir, mod->name);
-    FILE *f = fopen(path, "rb");
-    if (!f) rt_fatal("cannot open %s", path);
     u64 size = (mod->image_size + 0xFFFF) & ~0xFFFFull, text = (mod->text_size + 0xFFF) & ~0xFFFull;
     u8 *image = VirtualAlloc(G2V(mod->base), size, MEM_COMMIT, PAGE_READWRITE);   /* inside its reservation (NROs) */
     /* (rollback netplay, SSBU_RB: modules' writes are watched, so a savestate copies only the pages written) */
     if (image != G2H(mod->base))
         image = VirtualAlloc(G2V(mod->base), size, MEM_RESERVE | MEM_COMMIT | (kernel_rb_switch() && !rt_marks_wanted() ? MEM_WRITE_WATCH : 0), PAGE_READWRITE);
     if (image != G2H(mod->base)) rt_fatal("cannot map %s at %#llx", mod->name, mod->base);
-    if (fread(image, 1, mod->image_size, f) < mod->text_size) rt_fatal("%s is truncated", path);
-    fclose(f);
+    if (src_image) {
+        if (src_size > size) rt_fatal("%s image (%#llx) exceeds mapped size (%#llx)", mod->name, src_size, size);
+        memcpy(image, src_image, (size_t)src_size);
+        u32 mod0 = 0;
+        if (src_size >= 8) memcpy(&mod0, src_image + 4, 4);
+        if ((u64)mod0 + 8 <= src_size && !memcmp(src_image + mod0, "MOD0", 4)) {
+            i32 dyn_rel = 0;
+            memcpy(&dyn_rel, src_image + mod0 + 4, 4);
+            u64 dyn = (u64)((i64)mod0 + dyn_rel);
+            u64 tab[2] = {0, 0}, tsz[2] = {0, 0};
+            int has[2] = {0, 0};
+            for (u64 a = dyn; a + 16 <= src_size; a += 16) {
+                u64 tag = 0, val = 0;
+                memcpy(&tag, src_image + a, 8);
+                memcpy(&val, src_image + a + 8, 8);
+                if (!tag) break;
+                if (tag == 7 && !has[0]) { tab[0] = val; has[0] = 1; }
+                else if (tag == 8 && !tsz[0]) tsz[0] = val;
+                else if (tag == 23 && !has[1]) { tab[1] = val; has[1] = 1; }
+                else if (tag == 2 && !tsz[1]) tsz[1] = val;
+            }
+            for (int k = 0; k < 2; k++) {
+                if (!has[k] || !tsz[k] || tab[k] + tsz[k] > src_size) continue;
+                for (u64 o = tab[k]; o + 24 <= tab[k] + tsz[k]; o += 24) {
+                    u64 off = 0, info = 0;
+                    i64 addend = 0;
+                    memcpy(&off, src_image + o, 8);
+                    memcpy(&info, src_image + o + 8, 8);
+                    memcpy(&addend, src_image + o + 16, 8);
+                    if ((u32)info == 1027 && off + 8 <= size) {
+                        u64 v = mod->base + (u64)addend;
+                        memcpy(image + off, &v, 8);
+                    }
+                }
+            }
+        }
+    } else {
+        char path[1024];
+        snprintf(path, sizeof path, "%s/%s.reloc.bin", dir, mod->name);
+        FILE *f = fopen(path, "rb");
+        if (!f) rt_fatal("cannot open %s", path);
+        if (fread(image, 1, mod->image_size, f) < mod->text_size) rt_fatal("%s is truncated", path);
+        fclose(f);
+    }
     /* code, read-only data, data: as the console maps them (plugins find a module's sections with
      * QueryMemory, hle_rtld.c). An NRO's header says where; the boot modules' are 13.0.5's. */
     u64 ro = text, data = text;
@@ -2029,13 +2073,17 @@ static void load(const char *dir) {
     for (u32 m = 0; m < module_count; m++) { funcs += modules[m]->func_count; exports += modules[m]->export_count; }
     for (u32 m = 0; m < nro_count_all(); m++) exports += nro_by_index(m)->export_count;
     for (RtHook *h = rt_hook_list(); h; h = h->next) hooked++;
+#ifdef SSBU_DRAGOON
+    for (symtab_size = 1024; symtab_size < exports * 3 + 131072; symtab_size *= 2) {}
+#else
     for (symtab_size = 1024; symtab_size < exports * 3 + 65536; symtab_size *= 2) {}
+#endif
     symtab = calloc(symtab_size, sizeof *symtab);
     by_host_cap = funcs + hooked + 16;
     by_host = malloc(sizeof *by_host * by_host_cap);
 
     for (u32 m = 0; m < module_count; m++) {
-        map_module(m, dir);
+        map_module(m, dir, NULL, 0);
         publish_exports(m);
     }
     /* a hookable function's own code (hookable.h): the module's table holds only what calls it
@@ -2050,6 +2098,21 @@ static void load(const char *dir) {
         if (VirtualAlloc(G2V(nro->base), size, MEM_RESERVE | (kernel_rb_switch() && !rt_marks_wanted() ? MEM_WRITE_WATCH : 0), PAGE_NOACCESS) != G2H(nro->base))   /* (SSBU_RB: watched, as above) */
             fprintf(stderr, "[ro] warning: cannot reserve %s's range at %#llx (error %lu)\n", nro->name, nro->base, (unsigned long)GetLastError());
     }
+#ifdef SSBU_DRAGOON
+    /* Reserve space for NROs loaded directly from memory on nn::ro::LoadModule (e.g. fighter NROs without pre-extraction). */
+    dyn_nro_next = DYN_NRO_BASE;
+    for (u32 k = 0; k < nro_count_all(); k++) {
+        const RtModule *nro = nro_by_index(k);
+        u64 slot_size = 1ull << SLOT_SHIFT;
+        u64 e = (nro->base + nro->image_size + slot_size - 1) & ~(slot_size - 1);
+        if (e > dyn_nro_next) dyn_nro_next = e;
+    }
+    if (dyn_nro_next < DYN_NRO_LIMIT) {
+        u64 span = DYN_NRO_LIMIT - dyn_nro_next;
+        if (VirtualAlloc(G2V(dyn_nro_next), span, MEM_RESERVE | (kernel_rb_switch() && !rt_marks_wanted() ? MEM_WRITE_WATCH : 0), PAGE_NOACCESS) != G2H(dyn_nro_next))
+            fprintf(stderr, "[ro] warning: cannot reserve dynamic NRO range at %#llx (error %lu)\n", dyn_nro_next, (unsigned long)GetLastError());
+    }
+#endif
     GuestFn *own[] = {(GuestFn *)rt_call, (GuestFn *)rt_lookup, (GuestFn *)rt_backtrace, (GuestFn *)rt_fatal,
                       (GuestFn *)rt_trap, (GuestFn *)rt_svc, (GuestFn *)load, (GuestFn *)main, (GuestFn *)guest_main,
                       wrap_startup, wrap_main, unresolved};
@@ -2139,9 +2202,10 @@ static void load_plugin_dlls(void) {
 }
 
 /* nn::ro: load the recompiled module built from the NRO with this image - map it at its
- * fixed address, link it against everything loaded so far and run its initialiser. Returns
- * its load address, or 0 if no recompiled module matches the image. */
-static u64 load_nro(Cpu *c, const char *id, const char *name);
+ * fixed address, link it against everything loaded so far and run its initialiser. Under
+ * SSBU_DRAGOON, an NRO not listed ahead of time is parsed and loaded directly from the
+ * guest's image in memory. Returns its load address, or 0 if it cannot be loaded. */
+static u64 load_nro(Cpu *c, const char *id, const char *name, u64 raw_image);
 void skyline_module_loaded(const char *name, u64 base);   /* (hle_skyline.c: the plugins' hooks into it) */
 void rtld_module_loaded(u64 base, u64 size);               /* (hle_rtld.c: nn::ro's lists) */
 void native_mods_module_loaded(void);                      /* (hle_native_mods.c) */
@@ -2151,12 +2215,12 @@ u64 rt_load_nro(Cpu *c, u64 image) {
     char id[65];
     for (int i = 0; i < 32; i++) snprintf(id + 2 * i, 3, "%02X", *P(u8, image + 0x40 + i));
     for (int n = 64; n > 1 && id[n - 1] == '0'; n--) id[n - 1] = 0;
-    return load_nro(c, id, NULL);
+    return load_nro(c, id, NULL, image);
 }
 
 /* Load the recompiled NRO module with this build id (or, with id NULL, this name), as
  * rt_load_nro does. */
-static u64 load_nro(Cpu *c, const char *id, const char *name) {
+static u64 load_nro(Cpu *c, const char *id, const char *name, u64 raw_image) {
     static SRWLOCK lock = SRWLOCK_INIT;
     AcquireSRWLockExclusive(&lock);
     for (u32 m = BOOT_MODULES; m < module_count; m++)
@@ -2164,10 +2228,41 @@ static u64 load_nro(Cpu *c, const char *id, const char *name) {
     const RtModule *mod = NULL;
     for (u32 k = 0; k < nro_count_all() && !mod; k++)
         if (id ? !strcmp(nro_by_index(k)->build_id, id) : !strcmp(nro_by_index(k)->name, name)) mod = nro_by_index(k);
+    const u8 *src_image = NULL;
+    u64 src_size = 0;
+#ifdef SSBU_DRAGOON
+    if (!mod && raw_image && module_count < MAX_MODULES && game_nro_count < sizeof game_nros / sizeof *game_nros) {
+        u32 nro_size = *P(u32, raw_image + 0x18);
+        char why[256] = "";
+        const u8 *raw = P(u8, raw_image);
+        const RtModule *dyn = dragoon_nro_from_memory(raw, nro_size, dyn_nro_next, why, sizeof why);
+        if (!dyn) {
+            fprintf(stderr, "[ro] cannot parse NRO %s from memory: %s\n", id ? id : "?", why);
+            ReleaseSRWLockExclusive(&lock);
+            return 0;
+        }
+        u64 slot_size = 1ull << SLOT_SHIFT;
+        u64 span = (dyn->image_size + slot_size - 1) & ~(slot_size - 1);
+        if (dyn_nro_next + span > DYN_NRO_LIMIT) {
+            fprintf(stderr, "[ro] no dynamic NRO address space left for %s\n", dyn->name);
+            ReleaseSRWLockExclusive(&lock);
+            return 0;
+        }
+        dyn_nro_next += span;
+        game_nros[game_nro_count++] = dyn;
+        mod = dyn;
+        src_image = raw;
+        u32 data_mem = *P(u32, raw_image + 0x30), data_sz = *P(u32, raw_image + 0x34);
+        src_size = (u64)data_mem + data_sz;
+        if (src_size > nro_size) src_size = nro_size;
+    }
+#else
+    (void)raw_image;
+#endif
     if (!mod || module_count == MAX_MODULES) { ReleaseSRWLockExclusive(&lock); return 0; }
     u32 m = module_count;
     modules[m] = mod;
-    map_module(m, rt_data_dir);
+    map_module(m, rt_data_dir, src_image, src_size);
     qsort(by_host, by_host_count, sizeof *by_host, by_host_cmp);
     publish_exports(m);
     u32 relocs = bind_module(m);
@@ -2191,7 +2286,7 @@ static u64 load_nro(Cpu *c, const char *id, const char *name) {
 
 /* Skyline plugins (hle_skyline.c): a recompiled NRO loaded by its module name, not by an image the
  * game hands over; 0 if no such module was recompiled in. */
-u64 rt_load_nro_named(Cpu *c, const char *name) { return load_nro(c, NULL, name); }
+u64 rt_load_nro_named(Cpu *c, const char *name) { return load_nro(c, NULL, name, 0); }
 
 /* A loaded module by name: its base, image and code sizes; 0 if it is not loaded. */
 u64 rt_module_named(const char *name, u64 *image_size, u64 *text_size) {
@@ -2232,6 +2327,9 @@ u64 rt_module_clone(const char *donor, const char *name, GuestFn ***code_out, Gu
     if (!dm || clone_count == MAX_CLONES) { ReleaseSRWLockExclusive(&lock); return 0; }
     const RtModule *d = modules[dm];
     u64 end = SLOT_BASE;
+#ifdef SSBU_DRAGOON
+    if (end < 0x7200000000ull) end = 0x7200000000ull;   /* (past DYN_NRO_LIMIT and NATIVE_BASE) */
+#endif
     for (u32 k = 0; k < nro_count_all(); k++) {
         const RtModule *nro = nro_by_index(k);
         u64 e = nro->base + ((nro->image_size + 0xFFFF) & ~0xFFFFull);

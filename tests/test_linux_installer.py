@@ -413,6 +413,38 @@ class FinishedTests(unittest.TestCase):
         self.assertEqual((code, ran), (0, []))
         self.assertIn('AppImage', said)
 
+    def test_shortcuts_env_and_single_launcher_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            xdg = os.path.join(tmp, 'xdg')
+            a = types.SimpleNamespace(dry_run=False)
+            with unittest.mock.patch.object(il, 'finished', lambda: True), \
+                    unittest.mock.patch.object(il, 'ROOT', tmp), \
+                    unittest.mock.patch.dict(os.environ, {'XDG_DATA_HOME': xdg, 'SSBU_GUI_SHORTCUTS': '0'}), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                il.step_launchers(a)
+            self.assertFalse(os.path.exists(os.path.join(xdg, 'applications')))
+            with unittest.mock.patch.object(il, 'finished', lambda: True), \
+                    unittest.mock.patch.object(il, 'ROOT', tmp), \
+                    unittest.mock.patch.dict(os.environ, {'XDG_DATA_HOME': xdg, 'SSBU_GUI_SHORTCUTS': '1'}), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                il.step_launchers(a)
+            apps = os.listdir(os.path.join(xdg, 'applications'))
+            self.assertEqual(apps, ['opensmash-launcher.desktop'])
+
+    def test_finished_skips_duplicate_game_scan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game, keys = os.path.join(tmp, 'game'), os.path.join(tmp, 'keys')
+            os.makedirs(game), os.makedirs(keys)
+            open(os.path.join(keys, 'prod.keys'), 'w').close()
+            a = types.SimpleNamespace(game=game, keys=keys, firmware='', online_name='P1', yes=True, dry_run=False)
+            with unittest.mock.patch.object(il, 'finished', lambda: True), \
+                    unittest.mock.patch.object(il, 'ROOT', tmp), \
+                    unittest.mock.patch.object(il, 'scan_game', side_effect=AssertionError('scanned twice')), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                out = il.step_files(a)
+            self.assertEqual(out['game'], os.path.abspath(game))
+            self.assertEqual(out['keys'], os.path.abspath(keys))
+
 
 class PartsTests(unittest.TestCase):
     def test_parts_match_the_toolchain(self):

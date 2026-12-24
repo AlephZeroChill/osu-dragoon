@@ -348,24 +348,40 @@ def read_crypt(cfg):
     return out
 
 
-def add_crypt(cfg, path, start, end, nca, key, counter):
-    """romfs.crypt beside `cfg` with this region of `path` (its earlier lines for the same file replaced)."""
+def add_crypt_regions(cfg, path, nca, regions):
+    """romfs.crypt beside `cfg` with these `(start, end, key, counter)` regions of `path`'s NCA at `nca`
+    (replacing earlier lines for the same `(path, nca)` so base and update inside one .nsp coexist)."""
     name = crypt_file(cfg)
     keep = []
+    same = _same(path)
     try:
         with open(name, encoding="utf-8") as f:
-            keep = [l for l in f.read().splitlines() if l.strip() and _same(l.split("\t")[0]) != _same(path)]
+            for l in f.read().splitlines():
+                if not l.strip():
+                    continue
+                parts = l.split("\t")
+                if len(parts) >= 4 and _same(parts[0]) == same and int(parts[3]) == nca:
+                    continue
+                keep.append(l)
     except OSError:
         pass
+    abs_path = os.path.abspath(path)
+    added = [f"{abs_path}\t{start}\t{end}\t{nca}\t{key.hex()}\t{counter.hex()}" for start, end, key, counter in regions]
     os.makedirs(os.path.dirname(name), exist_ok=True)
     with open(name, "w", encoding="utf-8", newline="\n") as f:
-        f.writelines(l + "\n" for l in keep + [f"{os.path.abspath(path)}\t{start}\t{end}\t{nca}\t{key.hex()}\t{counter.hex()}"])
+        f.writelines(l + "\n" for l in keep + added)
+
+
+def add_crypt(cfg, path, start, end, nca, key, counter):
+    """romfs.crypt beside `cfg` with this region of `path` (its earlier lines for the same NCA replaced)."""
+    add_crypt_regions(cfg, path, nca, [(start, end, key, counter)])
 
 
 class CryptFile:
     """A file read with its encrypted regions (read_crypt's) decrypted: seek, tell, read, close, name."""
     def __init__(self, path, regions):
         self.f, self.name, self.regions = open(path, "rb"), path, sorted(regions)
+        self.ends = [r[1] for r in self.regions]
 
     def seek(self, off, whence=0):
         return self.f.seek(off, whence)
@@ -376,21 +392,32 @@ class CryptFile:
     def close(self):
         self.f.close()
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
     def read(self, size=-1):
         at = self.f.tell()
         data = self.f.read(size)
+        end_pos = at + len(data)
         out = None
-        for start, end, nca, key, counter in self.regions:
-            lo, hi = max(at, start), min(at + len(data), end)
-            if lo >= hi:
-                continue
-            if out is None:
-                out = bytearray(data)
-            rel = lo - nca
-            pad = rel & 0xF
-            iv = counter + ((rel - pad) >> 4).to_bytes(8, "big")
-            cipher = AES.new(key, AES.MODE_CTR, nonce=b"", initial_value=int.from_bytes(iv, "big"))
-            out[lo - at:hi - at] = cipher.decrypt(bytes(pad) + bytes(out[lo - at:hi - at]))[pad:]
+        i = bisect.bisect_right(self.ends, at)
+        while i < len(self.regions):
+            start, end, nca, key, counter = self.regions[i]
+            if start >= end_pos:
+                break
+            lo, hi = max(at, start), min(end_pos, end)
+            if lo < hi:
+                if out is None:
+                    out = bytearray(data)
+                rel = lo - nca
+                pad = rel & 0xF
+                iv = counter + ((rel - pad) >> 4).to_bytes(8, "big")
+                cipher = AES.new(key, AES.MODE_CTR, nonce=b"", initial_value=int.from_bytes(iv, "big"))
+                out[lo - at:hi - at] = cipher.decrypt(bytes(pad) + bytes(out[lo - at:hi - at]))[pad:]
+            i += 1
         return data if out is None else bytes(out)
 
 

@@ -38,12 +38,19 @@ public sealed partial class ClassicSurface
         }
     }
 
-    /// <summary>build/launch_mode.txt: the last card played. None yet: HDR if it is installed.</summary>
+    /// <summary>build/launch_mode.txt: the last card played. None yet: HDR if installed; vanilla on a finished package with no mods.</summary>
     static string SavedLaunchMode(Project project)
     {
         string file = project.PathIn("build", "launch_mode.txt"), saved = File.Exists(file) ? File.ReadAllText(file).Trim() : "";
         bool hdr = saved is "hdr" or "" && project.Platform != DesktopPlatform.MacOS && HdrInstall.Read(project).Installed;
-        return hdr ? "hdr" : saved == "vanilla" ? "vanilla" : "mods";
+        if (hdr) return "hdr";
+        if (saved == "vanilla") return "vanilla";
+        if (saved == "" && project.IsFinished)
+        {
+            string mods = project.PathIn("mods");
+            if (!Directory.Exists(mods) || !Directory.EnumerateDirectories(mods).Any()) return "vanilla";
+        }
+        return "mods";
     }
 
     // Remembered in build/launch_mode.txt.

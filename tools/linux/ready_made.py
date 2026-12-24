@@ -85,6 +85,14 @@ NOT_NEEDED = ["include", "share", "lib/pkgconfig", "lib/libpython3.so", "lib/lib
               "lib/itcl*", "lib/thread*", "bin/idle*", "bin/pip*", "bin/py7zr", "bin/pydoc*", "bin/*-config",
               "lib/python3.14/**/__pycache__", *(f"lib/python3.14/{n}" for n in ("ensurepip", "idlelib", "pydoc_data", "test", "tkinter", "turtledemo", "config-*",
                                                 "lib-dynload/_tkinter*", "site-packages/pip*"))]
+# Build-only paths pruned from the unpacked runtime folder (complete source stays in source.tar.zst in the AppImage).
+BUILD_ONLY = [
+    "ssbu-recomp", "tests", "OpenSmash.Avalonia", "OpenSmash.Launcher", "OpenSmash.Core", ".github",
+    "third_party/dragoon", "third_party/opus", "third_party/libvpx", "third_party/enet", "third_party/vulkan-headers",
+    "Build Launcher Windows.bat", "Build Launcher macOS.command", "Build Launcher Linux.sh",
+    "Install OpenSmash.command", "Install WindowSmash.command", "OpenSmash Launcher.command",
+    "Play SSBU.command", "Mods.command", "recomplauncher.json", "recomplauncher-prepare.cmd",
+]
 GLIBC = (2, 35)
 DRAGOON = os.path.join("third_party", "dragoon")   # (its source, in the package)
 DESKTOP = """[Desktop Entry]
@@ -266,6 +274,28 @@ def add_licences(tree):
         licences(tree, f"{package['name']}-{package['version']}", texts or {"LICENSE": package["license"].encode()})
 
 
+def archive_source(tree, out):
+    """Complete source of OpenSmash and Dragoon as one archive inside the AppImage (not unpacked on start)."""
+    run(["tar", "--zstd", "-cf", out, "-C", os.path.dirname(tree), os.path.basename(tree)])
+
+
+def prune_runtime(tree):
+    """Drop source/test/other-OS files that the finished Linux program never reads, so first start unpacks less."""
+    for rel in BUILD_ONLY:
+        path = os.path.join(tree, rel)
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        elif os.path.lexists(path):
+            os.remove(path)
+    docs = os.path.join(tree, "docs")
+    if os.path.isdir(docs):
+        for name in os.listdir(docs):
+            if name == "assets":   # (docs/assets/opensmash.ico: the applications-menu icon)
+                continue
+            path = os.path.join(docs, name)
+            shutil.rmtree(path) if os.path.isdir(path) and not os.path.islink(path) else os.remove(path)
+
+
 def check(tree):
     """No folder or user name of this PC in any file, and no program that needs a newer system than Ubuntu 22.04."""
     names = [os.path.expanduser("~").encode(), REPO.encode(), b"/" + getpass.getuser().encode() + b"/"]
@@ -345,9 +375,11 @@ def main():
     parts.step_parts(argparse.Namespace(dry_run=False))
     take_out(REPO, a.commit, tree)
     take_out(dragoon.folder(), "HEAD", os.path.join(tree, DRAGOON))
+    archive_source(tree, os.path.join(app, "source.tar.zst"))
     build(tree, work)
     add_parts(tree)
     add_licences(tree)
+    prune_runtime(tree)
     os.makedirs(os.path.join(tree, "deps", "package"))
     check(tree)
     write_list(tree)

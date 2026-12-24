@@ -4,7 +4,7 @@ using OpenSmash.Core;
 namespace OpenSmash;
 public sealed partial class MainWindow
 {
-    bool _opened,_closed,_checkingChanges,_playPreflight,_playQueued;
+    bool _opened,_closed,_checkingChanges,_playPreflight,_playQueued,_modsChecked,_skipBootDelay;
     string _dismissedPluginState="";
     bool _addingLocalMod;
     long _modMutationVersion;
@@ -16,7 +16,8 @@ public sealed partial class MainWindow
         {
             if(atBoot)
             {
-                await Task.Delay(850);
+                bool skip=_skipBootDelay;_skipBootDelay=false;
+                if(!skip)await Task.Delay(850);
                 if(TryResumePendingLauncherBuild())return;
                 await EnsureToolsPython();
             }
@@ -33,14 +34,26 @@ public sealed partial class MainWindow
             catch(Exception error){if(!_closed)Surface.Alert("STARTUP CHECK",error.Message);}
         }
     }
+    bool CanSkipPlayModRefresh(Project p)
+    {
+        if(!_modsChecked||!p.IsFinished||Surface.PluginBuildReason.Length>0||Surface.PluginRefreshReason.Length>0)return false;
+        string mods=p.PathIn("mods"),plugins=p.PathIn("skyline","plugins");
+        return (!Directory.Exists(mods)||!Directory.EnumerateDirectories(mods).Any())
+            && (!Directory.Exists(plugins)||!Directory.EnumerateFiles(plugins,"*.nro").Any());
+    }
     async Task<bool> PrepareExternalChanges(bool forPlay,bool force=false)
     {
         if(forPlay&&!await FinishPendingGameUpdate())return false;
         long mutationVersion=_modMutationVersion;
-        var changes=new ModChanges(RequireProject());
+        var p=RequireProject();
+        var changes=new ModChanges(p);
         // Snapshot BEFORE Python status: its Tree.load can register newly found folders.
         string[] added=changes.Scan();
-        await RefreshMods();
+        if(!forPlay||force||added.Length>0||!CanSkipPlayModRefresh(p))
+        {
+            await RefreshMods();
+            _modsChecked=true;
+        }
         if(_closed)return false;
         if(!forPlay&&(_addingLocalMod||Surface.OperationRunning||mutationVersion!=_modMutationVersion))return false;
         if(added.Length>0)

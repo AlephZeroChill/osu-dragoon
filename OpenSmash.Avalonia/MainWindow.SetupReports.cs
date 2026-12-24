@@ -79,7 +79,7 @@ public sealed partial class MainWindow
     /// found (this Play stops, the next one starts the game as it is)</summary>
     async Task<bool> CheckStaleGame(Project p)
     {
-        if(_staleSaid||!StaleGame.On||Updater.DevCopy(p.Root))return false;
+        if(_staleSaid||!StaleGame.On||p.IsFinished||Updater.DevCopy(p.Root))return false;
         Release? release=null;
         try
         {

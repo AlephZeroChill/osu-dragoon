@@ -128,10 +128,12 @@ public sealed partial class ClassicSurface
                     ArtworkTheme.DrawWrapped(g, text, f, ArtworkTheme.Muted, rx + 16 * s, y + 24 * s, tw, h * s);
                 y += (h + 40) * s;
             }
-            Part("ABOUT A MINUTE", "OpenSmash reads your game files, applies the update and gets the plugins that mods need. Nothing else is installed.", 54);
+            Part("ABOUT A MINUTE", "OpenSmash reads your game files and applies the update. Nothing else is installed.", 54);
             Part("LEAVE YOUR GAME FILES WHERE THEY ARE", "The game is read from them while you play, so it takes about 5 GB here instead of a second copy. If you move them, run this setup again.", 72);
             Part("THE FIRST MATCHES", "Some effects can stutter the first time they appear. The launcher prepares them in the background while it is open.", 54);
-            PaintOption(g, "opt:shortcuts", "Make a desktop shortcut", _optShortcuts, rx, y, rightW, 36 * s, "A desktop shortcut that starts OpenSmash.");
+            string shortcutLabel = Project?.Platform == OpenSmash.Core.DesktopPlatform.Linux ? "Add OpenSmash to your applications menu" : "Make a desktop shortcut";
+            string shortcutTip = Project?.Platform == OpenSmash.Core.DesktopPlatform.Linux ? "Adds OpenSmash Launcher to your applications menu." : "A desktop shortcut that starts OpenSmash.";
+            PaintOption(g, "opt:shortcuts", shortcutLabel, _optShortcuts, rx, y, rightW, 36 * s, shortcutTip);
         }
 
         void PaintSetupOptions(Graphics g, float rx, float rightW)
@@ -380,7 +382,15 @@ public sealed partial class ClassicSurface
             else if (_succeeded)
             {
                 if (_jobKind == "install" && !_jobDry)
-                    ax = ActionButton(g, "act:continue", Installed ? "CONTINUE" : "CLOSE", ax, ay, true);
+                {
+                    if (Installed)
+                    {
+                        ax = ActionButton(g, "act:play_now", "PLAY NOW", ax, ay, true);
+                        ax = ActionButton(g, "act:continue", "CONTINUE", ax, ay, false);
+                    }
+                    else
+                        ax = ActionButton(g, "act:continue", "CLOSE", ax, ay, true);
+                }
                 else
                     ax = ActionButton(g, "act:back", "BACK", ax, ay, true);
                 ActionButton(g, "act:logs", "OPEN LOGS", ax, ay, false);

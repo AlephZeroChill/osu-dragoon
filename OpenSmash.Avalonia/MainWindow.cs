@@ -48,7 +48,7 @@ public sealed partial class MainWindow : Window
         {
             if(Surface.GameRunning&&!Surface.StartingGame){e.Cancel=true;Surface.Alert("CLOSE THE GAME","Close the game before exiting the launcher.");}
             else if(_bootstrapCancel!=null){e.Cancel=true;Surface.Confirm("CANCEL THE DOWNLOAD?","The project will be left untouched. You can download again later.",()=>{_closeAfterBootstrap=true;_bootstrapCancel?.Cancel();});}
-            else if(Surface.IsInstalling){e.Cancel=true;Surface.Confirm("STOP THE BUILD?","Nothing that finished is lost. The next start goes on from where it stopped.",()=>{_closeAfterInstall=true;_installerCancel?.Cancel();});}
+            else if(Surface.IsInstalling){e.Cancel=true;Surface.Confirm(_project?.IsFinished==true?"STOP SETUP?":"STOP THE BUILD?","Nothing that finished is lost. The next start goes on from where it stopped.",()=>{_closeAfterInstall=true;_installerCancel?.Cancel();});}
             else if(Surface.OperationRunning){e.Cancel=true;Surface.Alert("WORKING","Wait for the current mod operation to finish before closing.");}
         };
         Opened+=(_,_)=>
@@ -149,7 +149,8 @@ public sealed partial class MainWindow : Window
                 case "close":Close();break;
                 case var community when community.StartsWith("community:"):await CommunityAction(community);break;   // (MainWindow.Discord.cs)
                 case "min":MinimizeWindow();break;
-                case "project:ready":await CheckExternalChanges(atBoot:true);break;
+                case "project:ready":_skipBootDelay=true;await CheckExternalChanges(atBoot:true);break;
+                case "project:play":await Play();break;
                 case "project:choose":await ChooseProject();break;
                 case "bootstrap:browse":await ChooseBootstrapParent();break;
                 case "bootstrap:download":await DownloadProject();break;
@@ -166,7 +167,7 @@ public sealed partial class MainWindow : Window
                 case "clear:firmware":Surface.SetFolder("firmware","");break;
                 case "act:check" when Surface.IsInstaller:await CheckFiles();break;
                 case "act:install":case "act:resume":await Install();break;
-                case "act:stop":Surface.Confirm("STOP THE BUILD?","Nothing that finished is lost. You can resume from this screen.",()=>_installerCancel?.Cancel());break;
+                case "act:stop":Surface.Confirm(_project?.IsFinished==true?"STOP SETUP?":"STOP THE BUILD?","Nothing that finished is lost. You can resume from this screen.",()=>_installerCancel?.Cancel());break;
                 case "act:logs":
                     string log=RequireProject().PathIn("build","logs");Directory.CreateDirectory(log);Commands.OpenPath(log);break;
                 case "mods:refresh":case "act:refresh":await CheckExternalChanges(force:true);break;
@@ -276,8 +277,8 @@ public sealed partial class MainWindow : Window
         Surface.GameRunning=true;Surface.StartingGame=true;Surface.InvalidateVisual();
         try
         {
-            await Task.Delay(150); // Give the starting state its first frame before preparing mods.
-            if(!withHdr&&Directory.Exists(p.PathIn("mods"))&&File.Exists(p.PathIn("mods","mods.json")))await ModCommand(Surface.LaunchMode=="vanilla"?"vanilla":"apply",refresh:false);
+            bool applyMods=!withHdr&&Directory.Exists(p.PathIn("mods"))&&File.Exists(p.PathIn("mods","mods.json"));
+            if(applyMods){await Task.Delay(150);await ModCommand(Surface.LaunchMode=="vanilla"?"vanilla":"apply",refresh:false);}
             Directory.CreateDirectory(p.PathIn("build"));
             await EnsureOnlineFiles();   // #394: OnlineFiles.cs
             string log=p.PathIn("build","opensmash-play.log");
