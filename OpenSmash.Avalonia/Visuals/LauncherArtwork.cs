@@ -41,8 +41,8 @@ public sealed partial class ClassicSurface
                 var st = PushFade(g, Up(t, 0.9f), 24 * s);
                 DrawRich(g, new[]
                 {
-                    ("Dragoon JIT. ", FB(19 * s, true), ArtworkTheme.Text),
-                    ("What if OpenSmash-Ultimate wasn't a recomp?", FB(19 * s), ArtworkTheme.Muted),
+                    ("Except it's a JIT instead of a recomp. ", FB(19 * s, true), ArtworkTheme.Text),
+                    ("Lol. Lmao, even.", FB(19 * s), ArtworkTheme.Muted),
                 }, left, 420 * s, 600 * s, 30 * s);
                 PopFade(g, st);
             }
