@@ -1477,9 +1477,19 @@ static u64 now_us(void) { return (u64)(now_ms() * 1000.0); }
  * frame advantage counts the frames the games run, not their pads. So this game may read its own player's pad fewer
  * frames ahead than agreed. Its pads would then come later to the other game, which would run again what it guessed: this
  * game runs that much ahead instead (rbn_sync_lead), and the frames guessed are its own.
- * The number of the settings menu's Online > Input delay (config/online_delay.txt), at least 1 and at most 15; Auto: the
- * agreed one. SSBU_RB_OWN_DELAY=<1-15> or auto: over the setting, and in the modes without a menu (tests). */
+ * The number of the settings menu's Online > Input delay (config/online_delay.txt), at least 1 and at most 15; Auto: Brawl
+ * Online's rule for the round trip measured before the match (rbn_own_auto_delay), kept for the whole fight. The agreed one
+ * is higher by the other rules (SSBU Arena's, 5 at 100 ms where this gives 3) and stays what older games play with; with more
+ * than two players it is this game's too. SSBU_RB_OWN_DELAY=<1-15> or auto: over the setting, and in the modes without a
+ * menu (tests). */
 static int net_own_delay = 2, net_own_fixed, net_own_gen;   /* (this fight's; 1: a number set by hand; online_delay_gen seen) */
+static int net_own_auto = -1;                               /* (this fight's by the round trip; -1: the agreed one) */
+static int own_auto_pick(double *trip) {
+    int p = net_local == 0, n = p < RBN_PLAYERS && hs_rtt_ring_n[p] < RBAD_V3_WINDOW ? hs_rtt_ring_n[p] : RBAD_V3_WINDOW;
+    long p50 = rbad_p50_us(hs_rtt_ring[p], n);
+    *trip = p50 < 0 ? -1 : p50 / 1000.0;
+    return net_mode == 2 && net_n == 2 ? rbn_own_auto_delay(*trip) : -1;
+}
 static volatile LONG rb_ping_gen;                           /* (bumped when delay/mode changes: gpu_overlay.c refreshes immediately) */
 int online_delay_gen(void);
 static int own_delay_pick(void) {
@@ -1487,7 +1497,7 @@ static int own_delay_pick(void) {
     const char *e = getenv("SSBU_RB_OWN_DELAY");
     int want = e && *e ? (*e >= '0' && *e <= '9' ? atoi(e) : -1) : net_online ? online_delay_setting() : -1;
     net_own_fixed = want >= 0;
-    return want < 0 ? net_delay : want < 1 ? 1 : want > 15 ? 15 : want;
+    return want < 0 ? (net_own_auto > 0 ? net_own_auto : net_delay) : want < 1 ? 1 : want > 15 ? 15 : want;
 }
 /* (hle_hid.c) the other PC's player's controller slot, in net mode: connected here as a Pro Controller always */
 int rb_slot_remote(u32 id) { return net_mode == 2 && net_local >= 0 && id < (u32)net_n && id != (u32)net_local; }
@@ -2640,10 +2650,13 @@ static void net_step(Cpu *c, u64 frame) {
             fprintf(stderr, "[rb] net mode: %d players, this game player %d; input delay %d this fight%s\n", net_n, net_local + 1, net_delay,
                     measured ? "" : " (no round trip measured)");
         }
+        double own_trip = -1;
+        net_own_auto = solo_live ? -1 : own_auto_pick(&own_trip);
         if (!solo_live) net_own_delay = net_mode == 2 ? own_delay_pick() : net_delay;
         net_own_gen = online_delay_gen();
         InterlockedIncrement(&rb_ping_gen);
-        if (net_own_delay != net_delay && !solo_live) fprintf(stderr, "[rb] net mode: this game's own input delay %d (the setting; agreed: %d)\n", net_own_delay, net_delay);
+        if (net_own_delay != net_delay && !solo_live) fprintf(stderr, "[rb] net mode: this game's own input delay %d (%s, round trip %.1f ms; agreed: %d)\n",
+                                                          net_own_delay, net_own_fixed ? "the setting" : "auto", own_trip, net_delay);
         if (solo_live) { rbn_reset(solo_players(), solo_own, 0); solo_seed(); }
         else rbn_reset(net_mode == 2 ? net_n : 2, net_mode == 2 ? net_local : 0, net_own_delay);
         if (net_mode == 2) {
@@ -5241,7 +5254,7 @@ int rb_net_ping_view(NetPingView *v) {
     if (n > NET_PING_PLAYERS) n = NET_PING_PLAYERS;
     if (local >= n) return 0;
     double t = now_ms();
-    v->players = n; v->local = local; v->delay = net_own_delay; v->delay_how = net_own_fixed ? NET_DELAY_FIXED : net_delay_how;
+    v->players = n; v->local = local; v->delay = net_own_delay; v->delay_how = net_own_fixed ? NET_DELAY_FIXED : net_own_auto > 0 ? NET_DELAY_AUTO : net_delay_how;
     for (int p = 0; p < NET_PING_PLAYERS; p++) v->ms[p] = p >= n || p == local ? -2 : net_ping_shown(&ping_hist[p], t);
     return n;
 }

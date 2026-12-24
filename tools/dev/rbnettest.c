@@ -222,6 +222,12 @@ int main(int argc, char **argv) {
             {46000, 3, 2, 6}, {132000, 2, 4, 7}, {5000, 2, 1, 4}, {300000, 0, 9, 9}, {270000, 2, 8, 8}, {60000, -1, 2, 4}};
         for (unsigned i = 0; i < sizeof a / sizeof *a; i++)
             if (rbn_auto_v5_delay(a[i].eff_us, a[i].bump, a[i].old) != a[i].d) { fprintf(stderr, "FAIL: Auto v5 for %ld us, +%d, 0.5.x %d is %d, not %d\n", a[i].eff_us, a[i].bump, a[i].old, rbn_auto_v5_delay(a[i].eff_us, a[i].bump, a[i].old), a[i].d); return 1; }
+        /* (this game's own delay on Auto, Brawl Online's "Normal": the round trip there is the one measured plus a frame) */
+        static const struct { double in_game; int d; } w[] = {{17, 2}, {80, 2}, {89.9, 2}, {90.1, 3}, {120, 3}, {139.9, 3}, {140.1, 4}, {150, 4}, {189.9, 4},
+                                                              {190.1, 5}, {200, 5}, {250, 5}, {251, 6}, {300, 7}, {900, 9}};
+        for (unsigned i = 0; i < sizeof w / sizeof *w; i++)
+            if (rbn_own_auto_delay(w[i].in_game - 1001.0 / 60) != w[i].d) { fprintf(stderr, "FAIL: this game's own Auto delay for %.1f ms in the game is %d, not %d\n", w[i].in_game, rbn_own_auto_delay(w[i].in_game - 1001.0 / 60), w[i].d); return 1; }
+        if (rbn_own_auto_delay(-1) != 3) { fprintf(stderr, "FAIL: this game's own Auto delay with no round trip measured is %d, not 3\n", rbn_own_auto_delay(-1)); return 1; }
         for (double rtt = 0; rtt <= 600; rtt += 0.5) {   /* (v5 never under the 0.5.x rule, for a steady ping: eff = the round trip) */
             int old = rbn_online_delay_for_rtt(rtt), d = rbn_auto_v5_delay((long)(rtt * 1000), 0, old);
             if (d < old || d < 2 || (d > 7 && d != old)) { fprintf(stderr, "FAIL: Auto v5 at %.1f ms: %d against the 0.5.x rule's %d\n", rtt, d, old); return 1; }

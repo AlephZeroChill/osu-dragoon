@@ -299,6 +299,14 @@ int rbn_auto_v5_delay(long eff_us, int bump, int old) {
     if (d > RBAD_V4_MAX) d = RBAD_V4_MAX;
     return old > d ? old : d;
 }
+int rbn_own_auto_delay(double rtt_ms) {
+    if (rtt_ms < 0) return 3;
+    const double frame = 1001.0 / 60;
+    double in_game = rtt_ms + frame;
+    int d = in_game < 90 ? 1 : in_game < 140 ? 2 : in_game < 190 ? 3 : 4;
+    while (d < 8 && in_game / (2 * frame) - 0.5 - d > 3) d++;   /* (a steady link rolls back about trip / 2 frames - 0.5 - d) */
+    return d + 1;   /* (its engines' frame: the picture is shown a frame sooner than the rule was made for) */
+}
 int rbn_hello_parse(const uint8_t *b, size_t len, RbnHello *h) {
     /* (a version 1 hello, 16 bytes, is read far enough to say which version the other game speaks) */
     if ((len != RBN_HELLO_BYTES && len != 16) || b[0] != RBN_MSG_HELLO || (b[1] >= RBN_PLAYERS && b[1] != 0xFF)) return 0;

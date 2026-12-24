@@ -116,6 +116,11 @@ int rbn_online_delay_for_rtt(double rtt_ms);
  * newest round trips' p50 and p90, microseconds) + bump frames for the rollback cost (0..2), at least 2, at most 7; never under
  * old, the 0.5.x rule's delay (rbn_online_delay_for_rtt: above 7 only from ~259 ms) */
 int rbn_auto_v5_delay(long eff_us, int bump, int old);
+/* This game's own input delay when the setting is Auto (hle_rb_core.c own_delay_pick): Brawl Online's "Normal", with the frame its
+ * engines add to it. Few frames, the rest is rolled back: 2 while the round trip in the game is under 90 ms, 3 under 140, 4 under
+ * 190, then 5 (more from ~250 ms, at most 9). The round trip in the game is the measured one (rtt_ms) plus a frame: pads are read
+ * and sent once a frame. Not measured (< 0): 3. */
+int rbn_own_auto_delay(double rtt_ms);
 int rbn_hello_parse(const uint8_t *buf, size_t len, RbnHello *h);
 
 /* CHOICE, the match's set-up: a player's own fighter and colour, from the game that plays it; player 1's
