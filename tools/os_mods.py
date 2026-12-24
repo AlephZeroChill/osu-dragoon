@@ -500,9 +500,15 @@ def main(argv):
             fetch_plugins(tree, "--again" in argv, log)
             return result(True)
         if cmd == "refresh":
-            skyline.sync(tree.root, log, skyline.build_jobs())
-            skyline.cache_mod_plugins(tree.root, skyline.build_jobs(), log)
-            skyline.probe_and_apply(tree.root, log)
+            if skyline.dragoon().built_with_it(tree.root):
+                fetch_plugins(tree, False, log)
+                code = skyline.build(tree.root, skyline.build_jobs(), log)
+                if code:
+                    raise mods.Error("the plugin build stopped")
+            else:
+                skyline.sync(tree.root, log, skyline.build_jobs())
+                skyline.cache_mod_plugins(tree.root, skyline.build_jobs(), log)
+                skyline.probe_and_apply(tree.root, log)
             return result(True)
         if cmd == "build":
             if recomp_busy():

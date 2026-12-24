@@ -76,7 +76,7 @@ public sealed partial class MainWindow : Window
         }
         catch(Exception error){Surface.Alert("COULD NOT OPEN PROJECT",error.Message);}
         if(_project==null)Surface.ShowFirstRun(DefaultBootstrapParent());
-        if(args.Contains("--play")&&_project?.IsBuilt==true)Opened+=async(_,_)=>await Play();
+        if(args.Contains("--play")&&_project?.IsBuilt==true){_skipBootDelay=true;Opened+=async(_,_)=>await Action("play");}
     }
 
     bool _moving;
@@ -200,8 +200,9 @@ public sealed partial class MainWindow : Window
                 case "update:build":await RebuildAll();break;   // Maintenance.cs
                 case "storage:refresh":Surface.SetStorageResult(await Python("data_location.py"));break;
                 case "storage:move":
+                    if(Surface.GameRunning||Surface.IsInstalling||Surface.OperationRunning){Surface.Alert("WORKING","Close the game and wait for the current operation to finish before moving game files.");break;}
                     var targets=await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions{Title="Choose a destination for dump and build",AllowMultiple=false});
-                    if(targets.FirstOrDefault()?.TryGetLocalPath() is string target)Surface.Confirm("MOVE GAME FILES?","Move dump and build into "+target+"? Close the game first. This can take a while; links are left in their place.",async()=>{try{Surface.SetStorageResult(await Python("data_location.py","--move",target));}catch(Exception error){Surface.Alert("MOVE STOPPED",error.Message);}});break;
+                    if(targets.FirstOrDefault()?.TryGetLocalPath() is string target)Surface.Confirm("MOVE GAME FILES?","Move dump and build into "+target+"? Close the game first. This can take a while; links are left in their place.",async()=>{Surface.SetOperationLabel("MOVING GAME FILES");Surface.OperationRunning=true;try{await StopShadersForUpdate();Surface.SetStorageResult(await Python("data_location.py","--move",target));}catch(Exception error){Surface.Alert("MOVE STOPPED",error.Message);}finally{Surface.OperationRunning=false;Surface.InvalidateVisual();}});break;
                 default:
                     if(id.StartsWith("modtoggle:")&&int.TryParse(id[10..],out int row))await ModCommand(Surface.ModEnabled(row)?"disable":"enable",Surface.ModNames(row));
                     else if(id.StartsWith("modvariant:"))await ModCommand("enable",[id[11..]]);
@@ -214,12 +215,20 @@ public sealed partial class MainWindow : Window
 
     async Task CheckFiles()
     {
+        if(Surface.OperationRunning||Surface.IsInstalling)return;
         if(!Surface.CheckFolders()){Surface.Alert("FIX THESE FOLDERS","Choose your game files and keys. Firmware can be left empty.");return;}
-        await EnsureToolsPython();
-        var p=RequireProject();var output=new StringBuilder();
-        await ProcessRunner.Run(new Command(p.Python,[p.PathIn("tools","gamefiles.py"),Surface.GameFolder,"--keys",Surface.KeysFolder,"--json"],p.Root),line=>output.AppendLine(line),CancellationToken.None);
-        string json=output.ToString();
-        using var doc=JsonDocument.Parse(json);Surface.ShowFileCheck(doc.RootElement);
+        Surface.SetOperationLabel("CHECKING GAME FILES");Surface.OperationRunning=true;
+        try
+        {
+            await EnsureToolsPython();
+            var p=RequireProject();var output=new StringBuilder();
+            int exit=await ProcessRunner.Run(new Command(p.Python,[p.PathIn("tools","gamefiles.py"),Surface.GameFolder,"--keys",Surface.KeysFolder,"--json"],p.Root),line=>output.AppendLine(line),CancellationToken.None);
+            string raw=output.ToString().Trim();
+            int start=raw.IndexOf('{'),end=raw.LastIndexOf('}');
+            if(start<0||end<=start)throw new InvalidOperationException(raw.Length>0?raw:$"Could not read the game folder (exit {exit}).");
+            using var doc=JsonDocument.Parse(raw[start..(end+1)]);Surface.ShowFileCheck(doc.RootElement);
+        }
+        finally{Surface.OperationRunning=false;Surface.InvalidateVisual();}
     }
     async Task Install()
     {

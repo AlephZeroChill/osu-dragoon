@@ -177,6 +177,7 @@ public sealed partial class MainWindow
     /// none before: OPENSMASH_EXIT_REPORT=0 keeps it so.</summary>
     internal async Task<bool> AccountCrashReport(string root, DateTime started, int exit, string log)
     {
+        if (_project?.IsFinished == true && !string.Equals(Environment.GetEnvironmentVariable("OPENSMASH_CRASH_REPORTS")?.Trim(), "1", StringComparison.Ordinal)) return false;
         if (!ExitCodeReport.On(Environment.GetEnvironmentVariable(ExitCodeReport.Variable)) || _account == null || !AccountMode) return false;
         bool on;
         try { string f = Path.Combine(root, "config", "crash_reports.txt"); on = !(File.Exists(f) && File.ReadAllText(f).Trim().StartsWith("off", StringComparison.OrdinalIgnoreCase)); }

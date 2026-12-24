@@ -5,14 +5,14 @@ namespace OpenSmash;
 public sealed partial class MainWindow
 {
     CancellationTokenSource? _shaderCancel;
-    Task? _shaderTask;
+    TaskCompletionSource? _shaderDone;
     async Task StopShadersForUpdate()
     {
-        var task=_shaderTask;
+        var done=_shaderDone;
         if(_shaderCancel is {IsCancellationRequested:false} cts)cts.Cancel();
-        if(task is {IsCompleted:false})
+        if(done!=null)
         {
-            try{await Task.WhenAny(task,Task.Delay(5000));}
+            try{await Task.WhenAny(done.Task,Task.Delay(5000));}
             catch(Exception){}
         }
     }
@@ -74,16 +74,18 @@ public sealed partial class MainWindow
         // As the Windows launcher (LauncherForm.AskShadersIfNeeded): prepared in the background at low priority, not asked -
         // a player who answered "later" played with every shader made at its first draw (menus and first matches stutter).
         // tools/shader_aot.py pauses while the game runs and resumes where it stopped. OPENSMASH_SHADERS_AUTO=0: asked, as before.
-        if(Environment.GetEnvironmentVariable("OPENSMASH_SHADERS_AUTO")!="0"){_shaderTask=CompileShaders("low");return;}
+        if(Environment.GetEnvironmentVariable("OPENSMASH_SHADERS_AUTO")!="0"){_=CompileShaders("low");return;}
         string priority=await Surface.ShowShaderPrompt();
-        if(priority is "low" or "medium" or "high")_shaderTask=CompileShaders(priority);
+        if(priority is "low" or "medium" or "high")_=CompileShaders(priority);
     }
     async Task CompileShaders(string priority)
     {
         if(_shaderCancel!=null||_closed)return;
         if(_project?.IsBuilt!=true){Surface.Alert("BUILD THE GAME FIRST","Finish installing the game before compiling shaders.");return;}
         var p=RequireProject();if(GameFilesMoved(p))return;
-        using var cancel=new CancellationTokenSource();_shaderCancel=cancel;Surface.ShaderActivity(true);
+        using var cancel=new CancellationTokenSource();
+        var done=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _shaderCancel=cancel;_shaderDone=done;Surface.ShaderActivity(true);
         try
         {
             string[] extra=BaseShadersCompiled()
@@ -98,6 +100,6 @@ public sealed partial class MainWindow
         }
         catch(OperationCanceledException){}
         catch(Exception error){if(!_closed)Surface.Alert("SHADER COMPILE STOPPED",error.Message);}
-        finally{_shaderCancel=null;_shaderTask=null;Surface.ShaderActivity(false);}
+        finally{_shaderCancel=null;_shaderDone=null;done.TrySetResult();Surface.ShaderActivity(false);}
     }
 }
