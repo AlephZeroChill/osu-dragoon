@@ -1,7 +1,7 @@
 /* The game's own code without a recompiled game: Dragoon compiles it while it runs (docs/DRAGOON.md).
  *
- * A build with SSBU_DRAGOON has no lifted C. The modules' images and tables are data (tools/dragoon.py
- * writes them), and every guest function is reached through a small stub that dragoon_enter makes, so
+ * A build with SSBU_DRAGOON has no lifted C. The modules' images and tables are data (dragoon_modules.c
+ * reads them from the game's own files), and every guest function is reached through a small stub that dragoon_enter makes, so
  * the rest of the runtime still calls guest code as `rt_lookup(address)(cpu)`. */
 #pragma once
 #include "module.h"
@@ -53,10 +53,20 @@ void dragoon_status(void);
 /* The program ends well: notes what was compiled for the next start. Only the first call does anything. */
 void dragoon_end(void);
 
-/* A module's tables from the file tools/dragoon.py wrote, or NULL and why. */
+/* Module 0 to 2 of the game's program (main, subsdk0, sdk) from its folder: its tables, and its image without relocations,
+ * to be freed. NULL and why if it cannot be used. */
+const RtModule *dragoon_boot_module(const char *exefs, u32 index, u8 **image, u64 *image_size, char *why, size_t n);
+/* A modding plugin's tables from the file tools/dragoon.py wrote, or NULL and why. */
 const RtModule *dragoon_module(const char *path, char *why, size_t n);
 /* A module's tables parsed directly from an NRO image in memory (nn::ro::LoadModule without pre-extracting NROs). */
 const RtModule *dragoon_nro_from_memory(const u8 *raw, u64 raw_size, u64 base, char *why, size_t n);
+
+/* What tools/dragoon.py compiles in: a number for the set of native functions that there are, which a plugin's file must
+ * have too, and the code patches of the game's program (tools/recomp.py CODE_PATCHES) by build id, with the word there. */
+typedef struct RtBuiltPatch { const char *build_id; u32 was; RtPatch patch; } RtBuiltPatch;
+extern const u64 rt_dragoon_runtime;
+extern const RtBuiltPatch rt_dragoon_patches[];
+extern const u32 rt_dragoon_patch_count;
 
 /* host.c: the dispatch table's function for this address, or NULL where the guest's own code runs. */
 GuestFn *rt_native_at(u64 addr);

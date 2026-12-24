@@ -56,7 +56,6 @@ USER_AGENT = "OpenSmash-installer"
 DEPS = os.path.join(ROOT, "deps")
 VENV = os.path.join(DEPS, "venv")
 TOOLCHAIN = os.path.join(DEPS, "linux-toolchain")
-FINISHED_DISK_GB = 1   # (where the program came finished: the game's code and data read in place)
 NEED_DISK_GB = 30   # (the C, the objects and the program: 7 GB; the update's data: 4; a game to decrypt first: 17)
 MIN_RAM_GB = 7   # (8 GB machines report a little less)
 PY7ZR = "py7zr==1.1.4"   # (the Windows installer's pin)
@@ -136,18 +135,7 @@ class Stop(Exception):
 
 
 def step(text):
-    if finished():   # (the steps to follow there are tools/build_game.py's own)
-        text = re.sub(r"^\[\d+/\d+\] ", "", text)
     print(f"\n{text}", flush=True)
-
-
-RECOMPILE = False   # (--no-dragoon: the recompiled game built here, whatever came)
-
-
-def finished():
-    """Whether the program came finished (tools/dragoon.py shipped): then setup only reads the player's game files."""
-    beside = os.path.join(ROOT, "build-linux")
-    return not RECOMPILE and all(os.path.isfile(os.path.join(beside, n)) for n in ("ssbu", "dragoon.txt", "shipped.txt"))
 
 
 def info(text):
@@ -695,9 +683,6 @@ def step_check_pc():
         raise Stop(f"The processor ({name}) lacks {', '.join(lacks)}, which the game needs at the least (x86-64-v2: Intel "
                    "processors since 2008, AMD since 2011): OpenSmash cannot run on it. (In a virtual machine, the host's "
                    "processor must have them and pass them through.)")
-    if finished() and best != "avx2":
-        raise Stop(f"The processor ({name}) has no AVX2, which OpenSmash needs (Intel since 2013, AMD since 2015). (In a virtual "
-                   "machine, the host's processor must have it and pass it through.)")
     if best == "avx2":
         info(f"{name} - has AVX2")
     elif best:
@@ -710,14 +695,13 @@ def step_check_pc():
     if ram is not None and ram < MIN_RAM_GB:
         raise Stop(f"This PC has {ram:.1f} GB of RAM; OpenSmash needs at least 8 GB (16 GB is comfortable).")
     if ram is not None:
-        info(f"{ram:.0f} GB of RAM" + (": enough, but the build will be slow (16 GB is comfortable)" if ram < 15 and not finished() else ""))
+        info(f"{ram:.0f} GB of RAM" + (": enough, but the build will be slow (16 GB is comfortable)" if ram < 15 else ""))
     already = sum(folder_gb(os.path.join(ROOT, d)) for d in ("dump", "build", "build-linux") if os.path.isdir(os.path.join(ROOT, d)))
     free = shutil.disk_usage(ROOT).free / 2**30
-    need = disk_need_gb(FINISHED_DISK_GB if finished() else NEED_DISK_GB, already)
-    what = "setup" if finished() else "the build"
-    info(f"{free:,.1f} GB free here, {need:,.1f} GB still needed for {what}")
+    need = disk_need_gb(NEED_DISK_GB, already)
+    info(f"{free:,.1f} GB free here, {need:,.1f} GB still needed for the build")
     if free < need:
-        raise Stop(f"Only {free:,.1f} GB are free in {ROOT}, and {what} still needs {need:,.1f} GB there: free at least "
+        raise Stop(f"Only {free:,.1f} GB are free in {ROOT}, and the build still needs {need:,.1f} GB there: free at least "
                    f"{max(0.1, need - free):,.1f} GB more, or move OpenSmash to a disk with room.")
     libc = platform.libc_ver()
     if libc[0]:
@@ -913,10 +897,6 @@ def debian_cxx_headers(manager, dry):
             raise Stop(f"{pkg} could not be installed (see above). Install it, then run this again.")
 
 
-NO_VULKAN = ("no Vulkan driver is installed. The game draws through Vulkan: install your graphics card's driver "
-             "(Mesa's covers AMD and Intel, and has a software one, lavapipe; NVIDIA has its own)")
-
-
 def vulkan_ready():
     """The Vulkan loader, and a driver for it."""
     import ctypes.util
@@ -1041,7 +1021,8 @@ def step_packages(a):
                        "your distribution calls them) yourself, then run this again with --no-packages.")
     step_headers(manager, a)
     if not a.dry_run and not vulkan_ready():
-        info(f"note: {NO_VULKAN}")
+        info("note: no Vulkan driver is installed. The game draws through Vulkan: install your graphics card's driver "
+             "(Mesa's covers AMD and Intel, and has a software one, lavapipe; NVIDIA has its own)")
 
 
 # ---- step 4: Python -------------------------------------------------------------------------------------
@@ -1254,12 +1235,8 @@ def step_files(a):
     firmware = ask_folder("firmware", found["firmware"], check_firmware, interactive)
     if interactive and not a.game:
         found["game"] = ask("Game folder (the game's .nca, .nsp or .xci files, with its 13.0.5 update)", found["game"], True)
-    # (for a finished package invoked non-interactively with --game, skip the duplicate gamefiles.py scan here:
-    # build_game.py scans the folder immediately next and reports any problem)
-    check_game = (lambda p: (True, "game folder") if p and os.path.isdir(p) else (False, "choose the folder with your game files")) \
-        if finished() and not interactive and a.game else (lambda p: (False, "choose the folder with your game files")
-                                                           if not p or not os.path.isdir(p) else scan_game(p, keys))
-    game = ask_folder("game", found["game"], check_game, interactive)
+    game = ask_folder("game", found["game"], lambda p: (False, "choose the folder with your game files")
+                      if not p or not os.path.isdir(p) else scan_game(p, keys), interactive)
     name = a.online_name or (ask("Online name (what other players see)", default_name, True) if interactive else default_name)
     if name != read_text(name_file).strip():
         with open(name_file, "w", encoding="utf-8", newline="\n") as f:
@@ -1282,8 +1259,7 @@ def step_opensmash_launcher(a):
 
 def step_launchers(a):
     step("[7/8] Launchers")
-    if not finished():   # (there it came with the program)
-        step_opensmash_launcher(a)
+    step_opensmash_launcher(a)
     for name in LAUNCHERS:
         path = os.path.join(ROOT, name)
         if os.path.isfile(path) and not a.dry_run:
@@ -1291,22 +1267,21 @@ def step_launchers(a):
     shortcuts = os.environ.get("SSBU_GUI_SHORTCUTS", "1").strip() != "0"
     apps = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "applications")
     if shortcuts:
-        if not finished():
-            entry = os.path.join(apps, "opensmash.desktop")
-            old_entry = os.path.join(apps, "windowsmash.desktop")   # (its name before the rename)
-            if os.path.isfile(old_entry) and not a.dry_run:
-                os.remove(old_entry)
-            text = desktop_entry(ROOT)
-            if read_text(entry) == text:
-                info(f"applications menu: OpenSmash ({entry})")
-            elif a.dry_run:
-                would(f"add OpenSmash to the applications menu ({entry})")
-            else:
-                os.makedirs(apps, exist_ok=True)
-                with open(entry, "w", encoding="utf-8", newline="\n") as f:
-                    f.write(text)
-                os.chmod(entry, 0o755)
-                info(f"applications menu: OpenSmash ({entry})")
+        entry = os.path.join(apps, "opensmash.desktop")
+        old_entry = os.path.join(apps, "windowsmash.desktop")   # (its name before the rename)
+        if os.path.isfile(old_entry) and not a.dry_run:
+            os.remove(old_entry)
+        text = desktop_entry(ROOT)
+        if read_text(entry) == text:
+            info(f"applications menu: OpenSmash ({entry})")
+        elif a.dry_run:
+            would(f"add OpenSmash to the applications menu ({entry})")
+        else:
+            os.makedirs(apps, exist_ok=True)
+            with open(entry, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+            os.chmod(entry, 0o755)
+            info(f"applications menu: OpenSmash ({entry})")
         launcher = os.path.join(apps, "opensmash-launcher.desktop")
         if a.dry_run:
             would(f"add the OpenSmash Launcher to the applications menu ({launcher})")
@@ -1315,8 +1290,6 @@ def step_launchers(a):
             info(f"applications menu: OpenSmash Launcher ({launcher}): setup, updates, Play, settings and mods in a window")
     else:
         info("applications menu entry skipped")
-    if finished():
-        return
     info("in this folder: play-ssbu.sh (online); in launchers/: play-ssbu-offline.sh, host-ssbu-netplay.sh, "
          "join-ssbu-netplay.sh, unlock-all-fighters.sh, prepare-shaders.sh")
     firewall = None
@@ -1330,8 +1303,7 @@ def step_launchers(a):
 
 # ---- step 8: the build --------------------------------------------------------------------------------------
 def step_build(a, files):
-    if not finished():
-        step("[8/8] Build the game")
+    step("[8/8] Build the game")
     cmd = [venv_python(), os.path.join(ROOT, "tools", "build_game.py")]
     for key in ("game", "keys", "firmware"):
         if files.get(key):   # (none when the game files were read already: files_ready)
@@ -1347,8 +1319,7 @@ def step_build(a, files):
     if a.dry_run:
         would("run: " + " ".join(cmd))
         return False
-    if not finished():
-        info("the program, fonts, data, DLC and fighters" + ("; not the build itself (--skip-build)" if a.skip_build else
+    info("the program, fonts, data, DLC and fighters" + ("; not the build itself (--skip-build)" if a.skip_build else
          ", then the build: one to a few hours the first time"))
     env = {**os.environ, "SSBU_LINUX_TOOLCHAIN": TOOLCHAIN}
     if subprocess.run(cmd, cwd=ROOT, env=env).returncode:
@@ -1357,29 +1328,28 @@ def step_build(a, files):
     return not a.skip_build
 
 
+def finished():
+    """Whether the program came finished, in an AppImage (tools/dragoon.py shipped)."""
+    beside = os.path.join(ROOT, "build-linux")
+    return all(os.path.isfile(os.path.join(beside, n)) for n in ("ssbu", "dragoon.txt", "shipped.txt"))
+
+
 def set_up_finished(a):
-    """Setup where the program came finished: the player's files are found and read. Nothing is fetched for a build,
-    installed on the system or compiled. A newer version comes as a new AppImage (appimage_start.py)."""
-    try:
-        if a.update_only:
-            print("To update, start a newer OpenSmash AppImage: your save, mods and settings stay.")
-            return 0
-        step_check_pc()
-        if not vulkan_ready():   # (the game would not start: tools/linux/bundle/scripts/common.sh)
-            raise Stop(NO_VULKAN[0].upper() + NO_VULKAN[1:] + ". Then set up again.")
-        if not os.path.isfile(venv_python()):   # (the package brings one)
-            step_python(a)
-        files = step_files(a)
-        step_launchers(a)
-        done = step_build(a, files)
-        print("\nDone. Start the game with ./play-ssbu.sh, or OpenSmash in your applications menu." if done else "\nSetup done.")
+    """There the launcher does the setup, which only reads the player's game files (OpenSmash.Core/GameFiles)."""
+    if a.update_only:
+        print("To update, start a newer OpenSmash AppImage: your save, mods and settings stay.")
         return 0
-    except Stop as e:
-        print(f"\nERROR: {e}")
-        return 1
-    except KeyboardInterrupt:
-        print("\nStopped. Run this again to carry on from here.")
-        return 1
+    command = [os.path.join(ROOT, "OpenSmash-Launcher"), "--setup", "--project", ROOT]
+    for key in ("game", "keys", "firmware"):
+        if getattr(a, key):
+            command += [f"--{key}", os.path.abspath(os.path.expanduser(getattr(a, key)))]
+    if a.dry_run:
+        would("run: " + " ".join(command))
+        return 0
+    if a.online_name:
+        write_atomic(config_file("online_name.txt"), (a.online_name + "\n").encode("utf-8"))
+    sys.stdout.flush()   # (what is said here comes before what the launcher says)
+    return subprocess.run(command, cwd=ROOT).returncode
 
 
 def main(argv=None):
@@ -1412,9 +1382,7 @@ def main(argv=None):
     print(f"  {ROOT}")
     if a.dry_run:
         print("  dry run: saying what each step would do, doing nothing")
-    global RECOMPILE
-    RECOMPILE = a.dragoon is False
-    if finished():
+    if finished() and a.dragoon is not False:
         return set_up_finished(a)
     try:
         if step_update(a):

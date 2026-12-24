@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""The game's modules for a program with Dragoon in place of the recompiled game (docs/DRAGOON.md).
+"""Modding plugins for a program with Dragoon in place of the recompiled game, and that program (docs/DRAGOON.md).
 
 Usage: dragoon.py <exefs dir> [--out <dir>] [--nro <dir>] [--jobs N]
        dragoon.py --windows [--out <dir>]
 
-Writes for main, subsdk0, sdk and each NRO, into <out> (default: dump/modules):
+The program reads the game's own modules (main, subsdk0, sdk and its NROs) from the game's files. A modding plugin mostly has
+no unwind tables and its patches come from tools/skyline.py, so for each this writes into <out> (default: dump/modules):
   <name>.reloc.bin    the image with its base relocations applied, as tools/recomp.py writes it
   <name>.module.bin   its tables: where functions start, its exports, what it imports, and which of
                       its functions the runtime replaces (runtime/dragoon_modules.c reads it)
-  modules.txt         their names, in the order they are loaded
+  modules.txt         the plugins' names, in the order they are loaded
 No C is written and nothing is compiled. The files hold the game's code and are the player's own.
 
-The NROs (default: dump/nro) are those that <nro>/bases.txt lists, but not at the addresses it has for
+The plugins (default: dump/nro) are those that <nro>/bases.txt lists, but not at the addresses it has for
 the recompiled build: all code has to lie within 4 GiB here, so they come right after the sdk.
 
 --windows makes the program for Windows, <out>/ssbu.exe (default: build): the runtime with Dragoon's library, which
@@ -127,31 +128,41 @@ def write_shipped(out, runtime, commit=None, tag=None, repo=None):
         f.writelines(lines)
 
 
-def for_another_program(tree):
-    """Whether a tree's modules are those of a finished program that was here before this one."""
+def prepared(modules):
+    """The plugins that were prepared in this folder."""
     try:
-        with open(beside_program(tree, SHIPPED), encoding="utf-8") as f:
-            wanted = int(f.read().split()[1], 16)
-        with open(os.path.join(tree, "dump", "modules", "main.module.bin"), "rb") as f:
-            head = f.read(16)
+        with open(os.path.join(modules, "modules.txt"), encoding="utf-8") as f:
+            return [n for n in f.read().split() if n not in BOOT]   # (BOOT: an older version's)
+    except OSError:
+        return []
+
+
+def for_another_program(tree):
+    """Whether a tree's plugins were prepared for a finished program that was here before this one."""
+    modules = os.path.join(tree, "dump", "modules")
+    try:
+        for name in prepared(modules):
+            with open(beside_program(tree, SHIPPED), encoding="utf-8") as f:
+                wanted = int(f.read().split()[1], 16)
+            with open(os.path.join(modules, name + ".module.bin"), "rb") as f:
+                if f.read(16) != struct.pack("<8sQ", MAGIC, wanted):
+                    return True
     except (OSError, ValueError, IndexError):
         return True
-    return head != struct.pack("<8sQ", MAGIC, wanted)
+    return False
 
 
 def ready(tree, name):
-    """Whether a module is among those the program loads: its files are there, and newer than the module."""
+    """Whether a plugin is among those the program loads: its files are there, and newer than the plugin."""
     modules, nro = os.path.join(tree, "dump", "modules"), os.path.join(tree, "dump", "nro", name + ".nro")
     try:
-        with open(os.path.join(modules, "modules.txt"), encoding="utf-8") as f:
-            listed = name in f.read().split()
-        return listed and os.path.getmtime(os.path.join(modules, name + ".module.bin")) >= os.path.getmtime(nro)
+        return name in prepared(modules) and os.path.getmtime(os.path.join(modules, name + ".module.bin")) >= os.path.getmtime(nro)
     except OSError:
         return False
 
 
 def commands(tree, jobs):
-    """The commands that make a tree's modules and program, in order. The modules' alone where the program is SHIPPED."""
+    """The commands that prepare a tree's plugins and make its program, in order. Without the second where that is SHIPPED."""
     this = [sys.executable, os.path.join(TOOLS, "dragoon.py")]
     program = ([*this, "--windows", "--out", os.path.join(tree, "build")] if sys.platform == "win32" else
                [sys.executable, os.path.join(TOOLS, "linux", "build_linux.py"), "--dragoon", "--port", tree,
@@ -169,8 +180,12 @@ def runtime_id(runtime):
 
 
 def runtime_text(runtime):
-    """RUNTIME: that number, for runtime/dragoon_modules.c."""
-    return f'#include "recomp.h"\n\nconst u64 rt_dragoon_runtime = {runtime_id(runtime):#x}ull;\n'
+    """RUNTIME: that number, and the code patches of the game's program, for runtime/dragoon_modules.c."""
+    rows = [f'    {{"{build}", {was:#x}, {{{off:#x}, 1, {len(words)}, {{{", ".join(map(hex, words))}}}}}}},   /* {what} */\n'
+            for build, found in recomp.CODE_PATCHES.items() for off, was, words, what in found]
+    return ('#include "dragoon_run.h"\n\n' f"const u64 rt_dragoon_runtime = {runtime_id(runtime):#x}ull;\n"
+            "const RtBuiltPatch rt_dragoon_patches[] = {\n" + "".join(rows) + "    {0}\n};\n"
+            f"const u32 rt_dragoon_patch_count = {len(rows)};\n")
 
 
 def replaced(mod, base, found, funcs, name):
@@ -290,34 +305,35 @@ class Here:
 
 
 def workers(jobs=None):
-    """Processes for the modules, several at a time: Python reads the game's code, up to 0.6 GB of memory for main."""
+    """Processes for the plugins, several at a time."""
     n = max(1, min(jobs or os.cpu_count() or 1, 16))
     return concurrent.futures.ProcessPoolExecutor(n) if n > 1 else Here()
 
 
 def prepare(exefs, out, nro=None, jobs=None):
-    """Every module's two files, and modules.txt."""
+    """Every plugin's two files, and modules.txt."""
     recomp.NRO_DIR = nro or recomp.NRO_DIR
     os.makedirs(out, exist_ok=True)
     runtime = runtime_id(os.path.join(recomp.ROOT, "runtime"))
     paths = recomp.module_paths(exefs)
-    if os.path.exists(os.path.join(out, REGIONS)):   # (a run of the modules before these)
-        os.remove(os.path.join(out, REGIONS))
+    # (what a run compiled of the modules before these; and the game's program, which older versions had here too: 150 MB)
+    for old in (REGIONS, *(n + kind for n in BOOT for kind in (".module.bin", ".reloc.bin"))):
+        if os.path.exists(os.path.join(out, old)):
+            os.remove(os.path.join(out, old))
     with workers(jobs) as pool:
         nros = [n for n in paths if n not in BOOT]
-        after, bases = NRO_BASE, {n: recomp.MODULES[n] for n in paths if n in BOOT}
+        after, bases = NRO_BASE, {}
         for name, size in zip(nros, pool.map(size_in_memory, [paths[n] for n in nros], chunksize=4)):
             bases[name] = after
             after += (size + SLOT - 1) // SLOT * SLOT
             if after > NRO_LIMIT:
                 raise SystemExit(f"no room left for {name} among the game's modules")
-        # (main first: it takes the longest by far)
-        jobs = [pool.submit(write_module, path, name, out, runtime, bases, recomp.NRO_DIR) for name, path in paths.items()]
+        jobs = [pool.submit(write_module, paths[n], n, out, runtime, bases, recomp.NRO_DIR) for n in nros]
         for n, job in enumerate(jobs, 1):
             print(job.result(), end="")
-            print(f"  {n} of {len(jobs)} modules", flush=True)
+            print(f"  {n} of {len(jobs)} plugins", flush=True)
     with open(os.path.join(out, "modules.txt"), "w", newline="\n") as f:
-        f.writelines(n + "\n" for n in (*BOOT, *(n for n in paths if n not in BOOT)))
+        f.writelines(n + "\n" for n in nros)
 
 
 def make_way(tree):

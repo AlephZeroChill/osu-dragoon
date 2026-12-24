@@ -13,6 +13,7 @@ using OpenSmash.Visuals;
 
 static class FinishedSetupChecks
 {
+    static void Wait(Task t) { while (!t.IsCompleted) { Dispatcher.UIThread.RunJobs(); Thread.Sleep(10); } Dispatcher.UIThread.RunJobs(); t.GetAwaiter().GetResult(); }
     static void Check(bool ok, string message) { if (!ok) throw new Exception(message); Console.WriteLine("PASS " + message); }
 
     public static void Run(string root, string? pictures)
@@ -33,19 +34,18 @@ static class FinishedSetupChecks
         Directory.CreateDirectory(Path.Combine(home, "build"));
         foreach (string name in new[] { "ssbu.exe", "dragoon.txt", "shipped.txt" }) File.WriteAllText(Path.Combine(home, "build", name), "fixture");
         Check(winProj.IsFinished, "Windows shipped project detected via build/shipped.txt");
-        var winInst = Commands.Install(winProj, new Commands.InstallOptions(files, files, "", "Player", 4, Shortcuts: true, Firewall: true, Shaders: true, Updates: true, AcceptLicense: true));
-        Check(winInst.Arguments.Contains("-NoUpdate") && !winInst.Arguments.Contains("-Shaders") && !winInst.Arguments.Contains("-Firewall") && !winInst.Arguments.Contains("-AcceptLicense"),
-            "shipped Windows install passes -NoUpdate and omits -Shaders, -Firewall, and -AcceptLicense");
 
         var window = new MainWindow([], home, enableBackgroundActions: false); window.Show();
         var surface = window.Surface; surface.FrozenTime = 10;
         Check(surface.IsInstaller && surface.CurrentView == "installer:setup", "a new package opens the setup");
-        Check(surface.Username.Length > 0, "a default username is filled in so setup can start right away");
         Check(surface.LaunchMode == "vanilla", "a finished package with no mods defaults to vanilla");
         string emptyFw = Path.Combine(root, "empty-fw"); Directory.CreateDirectory(emptyFw);
         surface.SetFolder("game", files); surface.SetFolder("keys", files);
         surface.SetFolder("firmware", emptyFw);
         Check(!surface.CheckFolders(), "an empty firmware folder is rejected before setup runs");
+        surface.SetFolder("keys", emptyFw);
+        Check(!surface.CheckFolders(), "and so is a keys folder without prod.keys");
+        surface.SetFolder("keys", files);
         File.WriteAllText(Path.Combine(emptyFw, "0001.nca"), "");
         Check(surface.CheckFolders(), "a firmware folder with .nca files passes");
         surface.SetFolder("firmware", "");
@@ -60,31 +60,32 @@ static class FinishedSetupChecks
                 if (pictures != null) frame!.Save(Path.Combine(pictures, $"finished-{name}-{w}.png"));
             }
         }
+        // the folders are looked into as they are chosen, and what is wrong is said below them
+        void Look() => Wait((Task)typeof(MainWindow).GetMethod("ScanFolders", inside)!.Invoke(window, null)!);
+        string Said() => (string)typeof(ClassicSurface).GetField("_gameStatus", inside)!.GetValue(surface)!;
+        Look();
+        Check(Said().Contains("no game files here") && surface.CurrentView == "installer:setup", "a folder without the game: " + Said());
+        Draw("setup-problem");
+        foreach (string id in new[] { "pick:game", "pick:keys" }) Check(hits.Any(x => x.Id == id), "the setup has " + id);
+        foreach (string id in new[] { "act:install", "act:check", "pick:firmware", "opt:shortcuts", "jobs:+", "opt:license", "opt:updates", "opt:shaders", "opt:firewall" })
+            Check(!hits.Any(x => x.Id == id), "the first setup asks for two folders and nothing else: no " + id);
+        surface.ShowScan("Super Smash Bros. Ultimate 13.0.5, 99 DLC items", true);
         Draw("setup");
-        foreach (string id in new[] { "pick:game", "pick:keys", "pick:firmware", "act:install", "opt:shortcuts" }) Check(hits.Any(x => x.Id == id), "the setup has " + id);
-        foreach (string id in new[] { "jobs:+", "opt:license", "opt:updates", "opt:shaders", "opt:firewall" }) Check(!hits.Any(x => x.Id == id), "nothing about a build: no " + id);
+        Check(hits.Any(x => x.Id == "act:install"), "and has its button once they are fine");
 
         surface.BeginInstall();
-        string[] titles = ["Your game files", "The game's program", "The fonts", "The game's data and its update", "Your DLC", "The game's code"];
+        string[] titles = OpenSmash.Core.GameFiles.GameSetup.Steps;
         double last = 0;
         void Say(string line) { surface.ReceiveInstallLine(line); Check(surface.Progress >= last && surface.Progress < 1, $"the bar goes on: {surface.Progress:P0} at {line}"); last = surface.Progress; }
-        Say("Check this PC");   // (the installer's own steps come first, without a number)
         for (int n = 0; n < titles.Length; n++)
         {
-            Say($"[{n + 1}/6] {titles[n]}");
-            if (n == 3) { Say("  verified 500,000 of 1,074,277 blocks (3s)"); Draw("working"); }
+            Say($"[{n + 1}/{titles.Length}] {titles[n]}");
+            if (n == 3) { Say("  checked 48% of the game's data, 3 blocks not found yet"); Draw("working"); }
         }
-        Say("  2 of 3 modules");
-        Check(last > .80, $"the bar is near its end at the last modules ({last:P0})");
+        Check(last > .80, $"the bar is near its end at the last step ({last:P0})");
 
         if (p.Platform == DesktopPlatform.Linux)
         {
-            var inst = Commands.Install(p, new Commands.InstallOptions(files, files, "", "Player", 4, Shortcuts: true, Firewall: false, Shaders: false, Updates: false));
-            Check(inst.Executable == p.Python && inst.Arguments.Contains(p.PathIn("tools", "linux", "install_linux.py")) && !inst.Arguments.Contains("--jobs"),
-                "shipped Linux install runs install_linux.py directly without bash/install.sh or --jobs");
-            var env = Commands.GuiEnvironment(p, shortcuts: true, firewall: false);
-            Check(!env.ContainsKey("SUDO_ASKPASS") && !env.ContainsKey("SSBU_GUI_FIREWALL"),
-                "shipped Linux install environment omits SUDO_ASKPASS and SSBU_GUI_FIREWALL");
             var playOn = Commands.Play(p, true);
             var playOff = Commands.Play(p, false);
             Check(playOn.Executable == p.GameExecutable && playOn.Arguments.Contains("--online"),
@@ -95,11 +96,32 @@ static class FinishedSetupChecks
         surface.EndInstall(0);
         Check(!p.IsBuilt && !((bool)typeof(ClassicSurface).GetField("_succeeded", inside)!.GetValue(surface)!), "without the game's data the setup has not worked, whatever it said");
         Directory.CreateDirectory(p.PathIn("dump", "modules"));
-        foreach (string name in new[] { "modules.txt", "romfs.cfg" }) File.WriteAllText(p.PathIn("dump", "modules", name), "");
+        Directory.CreateDirectory(p.PathIn("dump", "exefs"));
+        File.WriteAllText(p.PathIn("dump", "modules", "romfs.cfg"), "");
+        Check(!p.IsBuilt, "its data alone is not enough");
+        File.WriteAllText(p.PathIn("dump", "exefs", "main"), "");
+        surface.BeginInstall();
+        for (int n = 0; n < titles.Length; n++) surface.ReceiveInstallLine($"[{n + 1}/{titles.Length}] {titles[n]}");
         surface.EndInstall(0);
-        Check(p.IsBuilt, "ready once its modules and its data are there");
+        Check(p.IsBuilt, "ready once the game's program and its data are there");
         Draw("done");
         Check(hits.Any(x => x.Id == "act:play_now") && hits.Any(x => x.Id == "act:continue"), "finished setup offers Play Now and Continue");
+
+        // a setup that fails says why and can be tried again (this one: no game in the folder, and nothing of Python or an installer)
+        surface.Navigate("setup");
+        Wait((Task)typeof(MainWindow).GetMethod("Install", inside)!.Invoke(window, null)!);
+        Check(surface.CurrentView == "installer:build" && surface.LogLines.Any(l => l.StartsWith("ERROR: There are no game files here")), "a setup without the game says so");
+        Check(File.ReadAllText(p.PathIn("build", "logs", "installer_window.log")).Contains("ERROR: There are no game files here"), "in its log as well");
+        Draw("failed");
+        Check(hits.Any(x => x.Id == "act:resume") && hits.Any(x => x.Id == "act:back"), "and offers to try again, or other files");
+        surface.Navigate("setup"); surface.ShowScan("Super Smash Bros. Ultimate 13.0.5, 99 DLC items", true);
+        Draw("files");
+        foreach (string id in new[] { "pick:firmware", "act:install", "act:home" }) Check(hits.Any(x => x.Id == id), "opened from the settings, it has " + id);
+        File.WriteAllText(p.PathIn("dump", "modules", "modules.txt"), "main\nsubsdk0\nsdk\n");
+        Check(!p.HasPreparedPlugins, "the game's own modules, which an older version prepared, are no plugins");
+        File.WriteAllText(p.PathIn("dump", "modules", "modules.txt"), "libparam_hook\n");
+        Check(p.HasPreparedPlugins, "a prepared plugin is one");
+        File.Delete(p.PathIn("dump", "modules", "modules.txt"));
 
         // the game is read from the player's own file: Play says so when that is gone, and leads back to the setup
         string game = Path.Combine(files, "my game.nsp"); File.WriteAllText(game, "fixture");
@@ -168,8 +190,6 @@ static class FinishedSetupChecks
                     else { ctx.Response.StatusCode = 404; ctx.Response.Close(); }
                 }
             });
-
-            static void Wait(Task t) { while (!t.IsCompleted) { Dispatcher.UIThread.RunJobs(); Thread.Sleep(10); } t.GetAwaiter().GetResult(); }
 
             File.WriteAllText(Path.Combine(beside, "shipped.txt"), "runtime 0x1\ntag v0.1.0\n");
             Wait((Task)typeof(MainWindow).GetMethod("CheckUpdates", inside)!.Invoke(window, [true])!);

@@ -108,6 +108,24 @@ class Start(unittest.TestCase):
             self.assertEqual(self.start.main(['--update-only']), 0)
         self.assertEqual(self.read('tools/a.py'), 'v2')
 
+    def test_plugins_of_another_version_are_prepared_again(self):
+        """...and only those: the game's own program needs nothing (an older version's list names it too)."""
+        from unittest import mock
+        for listed, stale, expected in (None, True, 0), ('main\nsdk\nlibhook\n', False, 1), ('libhook\n', True, 2):
+            with self.subTest(listed=listed, stale=stale), tempfile.TemporaryDirectory() as folder:
+                modules = pathlib.Path(folder, 'dump', 'modules')
+                modules.mkdir(parents=True)
+                if listed:
+                    (modules / 'modules.txt').write_text(listed)
+                ran = []
+                def run(command, cwd=None, check=False):
+                    ran.append(command)
+                    return mock.Mock(returncode=int(stale))
+                with mock.patch.object(self.start.subprocess, 'run', run):
+                    self.start.refresh_plugins(folder)
+                self.assertEqual(len(ran), expected)
+                self.assertEqual(any('dragoon.py' in part for command in ran for part in command), expected == 2)
+
     def test_older_appimage_does_not_downgrade_newer_install(self):
         newer = self.package('newer', {
             'build-linux/shipped.txt': 'runtime 0x1\ntag v0.6.4-dragoon.3\n',

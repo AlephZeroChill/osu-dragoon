@@ -12,7 +12,7 @@
 Replacing AOT C recompilation with Dragoon fundamentally changes setup, distribution, modding, and rollback performance:
 
 - **Seconds to set up instead of hours — ~1 GB disk instead of ~60 GB.**
-  Upstream generates gigabytes of C, installs a full Clang/LLVM compiler toolchain, decrypts the 14 GB base NCA, writes a 3.6 GB `romfs_patch.bin`, extracts 98 fighter NROs, and compiles for 30 minutes to several hours. This fork ships the runtime pre-built, reads both your base game and 13.0.5 update **in place** via `romfs.crypt`, loads fighter NROs on demand from memory, and finishes setup in under a minute.
+  Upstream generates gigabytes of C, installs a full Clang/LLVM compiler toolchain, decrypts the 14 GB base NCA, writes a 3.6 GB `romfs_patch.bin`, extracts 98 fighter NROs, and compiles for 30 minutes to several hours. This fork ships the runtime pre-built, reads both your base game and 13.0.5 update **in place** via `romfs.crypt`, loads fighter NROs on demand from memory, and sets itself up in seconds.
 - **~18× faster rollback saves & ~24× faster rollback loads — built into the JIT.**
   Dragoon instruments guest writes directly into a 256-byte mark table (`dragoon_marks`), eliminating OS page-protection faults (`GetWriteWatch` / `userfaultfd`) and working identically on Linux and Windows. In measured rollback fights ([docs/DRAGOON.md#rollback](docs/DRAGOON.md#rollback)):
   - **Save:** **0.15 ms** vs **2.8 ms** upstream (~18× faster)
@@ -33,7 +33,7 @@ See [docs/DRAGOON.md](docs/DRAGOON.md) for architecture details, full benchmark 
 Requires x86-64 with **AVX2**, a **Vulkan** driver, Ubuntu 22.04 or newer, and your own copy of the game (13.0.5) plus `prod.keys` / `title.keys`. Nothing is compiled or installed system-wide.
 
 1. Make `OpenSmash-x86_64.AppImage` executable and launch it. It unpacks into `~/.local/share/OpenSmash` (`OPENSMASH_HOME` overrides the location) and opens the launcher.
-2. Confirm your game and keys folders (yuzu, forks, and Ryujinx folders — including Flatpak installs — are auto-detected; firmware is optional for Switch system fonts) and click **Set up**.
+2. If your game and keys are in an emulator's folders (yuzu, its forks, Ryujinx, Flatpak installs too), the launcher finds them and sets itself up. Otherwise choose the two folders. (Firmware, for the Switch's own fonts, is optional and in the settings.)
 3. Click **Play Now**.
 
 The game is read directly from your own `.nsp`/`.xci`/`.nca` files while playing, so leave them where they are (if you move them, the launcher guides you back to setup). Updates are checked and applied automatically from [GitHub Releases](https://github.com/AlephZeroChill/osu-dragoon/releases) in **Settings → Update** (with SHA-256 verification), or by running a newer AppImage; your saves, mods, and settings stay intact.

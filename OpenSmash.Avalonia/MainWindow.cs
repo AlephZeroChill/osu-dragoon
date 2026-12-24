@@ -41,6 +41,7 @@ public sealed partial class MainWindow : Window
         ScalingChanged+=(_,_)=>{if(!_moving)Dispatcher.UIThread.Post(FitToScreen);};
         if(OperatingSystem.IsWindows())Win32Properties.AddWndProcHookCallback(this,KeepAspectWhileSizing);
         else Resized+=(_,e)=>{if(e.Reason==WindowResizeReason.User)Dispatcher.UIThread.Post(KeepAspect);};
+        if(enableBackgroundActions)Surface.FoldersChosen+=()=>_=ScanFolders();   // (MainWindow.Setup.cs)
         if(enableBackgroundActions)Surface.RegionChangedRequested+=()=>_=RegionChanged();   // (MainWindow.Discord.cs)
         if(enableBackgroundActions)Surface.MarketplaceMessage+=async message=>await MarketplaceMessage(message);
         Surface.InputRequested+=answer=> {if(_shaderPriority!=null){_shaderPriority.TrySetResult(answer);return;}try{_installerInput?.WriteLine(answer);}catch(IOException error){Surface.Alert("INPUT FAILED",error.Message);} };
@@ -168,6 +169,7 @@ public sealed partial class MainWindow : Window
                 case "clear:firmware":Surface.SetFolder("firmware","");break;
                 case "act:check" when Surface.IsInstaller:await CheckFiles();break;
                 case "act:install":case "act:resume":await Install();break;
+                case "act:shortcut":Surface.Alert(Shortcuts.Label,Shortcuts.Add(RequireProject().Root));break;
                 case "act:stop":Surface.Confirm(_project?.IsFinished==true?"STOP SETUP?":"STOP THE BUILD?","Nothing that finished is lost. You can resume from this screen.",()=>_installerCancel?.Cancel());break;
                 case "act:logs":
                     string log=RequireProject().PathIn("build","logs");Directory.CreateDirectory(log);Commands.OpenPath(log);break;
@@ -215,6 +217,7 @@ public sealed partial class MainWindow : Window
 
     async Task CheckFiles()
     {
+        if(_project?.IsFinished==true){await ScanFolders();return;}   // (MainWindow.Setup.cs)
         if(Surface.OperationRunning||Surface.IsInstalling)return;
         if(!Surface.CheckFolders()){Surface.Alert("FIX THESE FOLDERS","Choose your game files and keys. Firmware can be left empty.");return;}
         Surface.SetOperationLabel("CHECKING GAME FILES");Surface.OperationRunning=true;
@@ -234,9 +237,10 @@ public sealed partial class MainWindow : Window
     {
         if(Surface.IsInstalling)return;
         var p=RequireProject();
+        if(p.IsFinished){await SetUp(p);return;}   // (MainWindow.Setup.cs)
         if(!Surface.CheckFolders()){Surface.Alert("FIX THESE FOLDERS","Choose your game files and keys. The line under each folder says what is missing.");return;}
-        if(Surface.Username==""){Surface.Alert("TYPE A USERNAME",p.IsFinished?"Type a username first. Other players see it online.":"Type a username before the build can start.");return;}
-        if(p.Platform==DesktopPlatform.Windows&&!p.IsFinished&&!Surface.AcceptLicense){Surface.Alert("LICENSE TERMS","Accept Microsoft's license terms in Options before installing the compiler, or install the build tools yourself first.");return;}
+        if(Surface.Username==""){Surface.Alert("TYPE A USERNAME","Type a username before the build can start.");return;}
+        if(p.Platform==DesktopPlatform.Windows&&!Surface.AcceptLicense){Surface.Alert("LICENSE TERMS","Accept Microsoft's license terms in Options before installing the compiler, or install the build tools yourself first.");return;}
         var options=new Commands.InstallOptions(Surface.GameFolder,Surface.KeysFolder,Surface.FirmwareFolder,Surface.Username,Surface.Jobs,
             Surface.Shortcuts,Surface.Firewall,Surface.Shaders,Surface.Updates,Surface.AcceptLicense);
         Directory.CreateDirectory(p.PathIn("build","logs"));
@@ -247,8 +251,7 @@ public sealed partial class MainWindow : Window
                 logPath:p.PathIn("build","logs","installer_window.log"),inputReady:writer=>_installerInput=writer,
                 environment:Commands.GuiEnvironment(p,options.Shortcuts,options.Firewall));
             // (macOS: Metal makes its own shaders as it plays, ShadersDone; tools/shader_aot.py has nothing to do there.)
-            // (a finished program: made in the background once the launcher is open, AskShaders)
-            if(exit==0&&p.IsBuilt&&options.Shaders&&!p.IsFinished&&p.Platform!=DesktopPlatform.Windows&&p.Platform!=DesktopPlatform.MacOS)
+            if(exit==0&&p.IsBuilt&&options.Shaders&&p.Platform!=DesktopPlatform.Windows&&p.Platform!=DesktopPlatform.MacOS)
             {
                 _installerInput=null;_shaderPriority=new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
                 Surface.ReceiveInstallLine("SHADER_PRIORITY?");string priority=await _shaderPriority.Task.WaitAsync(_installerCancel.Token);_shaderPriority=null;
@@ -257,7 +260,7 @@ public sealed partial class MainWindow : Window
                     line=>Dispatcher.UIThread.Post(()=>Surface.ReceiveInstallLine(line)),_installerCancel.Token,logPath:p.PathIn("build","logs","shader_window.log"));
             }
         }
-        catch(OperationCanceledException){exit=130;Surface.ReceiveInstallLine((p.IsFinished?"Setup":"Build")+" stopped. Completed work is kept; press Resume to continue.");}
+        catch(OperationCanceledException){exit=130;Surface.ReceiveInstallLine("Build stopped. Completed work is kept; press Resume to continue.");}
         catch(Exception error){Surface.ReceiveInstallLine("ERROR: "+error.Message);}
         finally{_shaderPriority=null;_installerInput=null;_installerCancel.Dispose();_installerCancel=null;Surface.EndInstall(exit);if(exit!=0&&exit!=130&&!_closeAfterInstall)ReportInstallStop(p,exit);Surface.SetProject(p);if(_closeAfterInstall)Close();}
     }

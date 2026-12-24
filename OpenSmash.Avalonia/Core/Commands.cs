@@ -42,6 +42,7 @@ public static class Commands
     public sealed record InstallOptions(string Game,string Keys,string Firmware,string Name,int Jobs,
         bool Shortcuts=true,bool Firewall=true,bool Shaders=true,bool Updates=true,bool AcceptLicense=true);
 
+    /// <summary>the installer that builds the game (a finished program needs none: MainWindow.Setup.cs)</summary>
     public static Command Install(Project p,InstallOptions options)
     {
         if(p.Platform==DesktopPlatform.Windows)
@@ -49,17 +50,10 @@ public static class Commands
             var args=new List<string>{"-NoProfile","-ExecutionPolicy","Bypass","-File",p.Installer,
                 "-NoWizard","-Game",options.Game,"-Keys",options.Keys,"-OnlineName",options.Name,"-Jobs",options.Jobs.ToString()};
             if(options.Firmware=="")args.Add("-NoFirmware");else args.AddRange(["-Firmware",options.Firmware]);
-            if(options.Shortcuts)args.Add("-Shortcut");if(!p.IsFinished&&options.Firewall)args.Add("-Firewall");
-            if(!p.IsFinished&&options.Shaders)args.Add("-Shaders");
-            if(p.IsFinished||!options.Updates)args.Add("-NoUpdate");if(!p.IsFinished&&options.AcceptLicense)args.Add("-AcceptLicense");
+            if(options.Shortcuts)args.Add("-Shortcut");if(options.Firewall)args.Add("-Firewall");
+            if(options.Shaders)args.Add("-Shaders");
+            if(!options.Updates)args.Add("-NoUpdate");if(options.AcceptLicense)args.Add("-AcceptLicense");
             return new("powershell.exe",args,p.Root);
-        }
-        if(p.Platform==DesktopPlatform.Linux&&p.IsFinished)
-        {
-            var direct=new List<string>{"-u",p.PathIn("tools","linux","install_linux.py"),
-                "--yes","--game",options.Game,"--keys",options.Keys,"--online-name",options.Name};
-            if(options.Firmware=="")direct.Add("--no-firmware");else direct.AddRange(["--firmware",options.Firmware]);
-            return new(p.Python,direct,p.Root);
         }
         var unix=new List<string>{p.Platform==DesktopPlatform.MacOS?p.PathIn("tools","mac","install.sh"):p.PathIn("tools","linux","install.sh"),
             "--yes","--game",options.Game,"--keys",options.Keys,"--online-name",options.Name,"--jobs",options.Jobs.ToString()};
@@ -70,13 +64,9 @@ public static class Commands
     }
     public static IReadOnlyDictionary<string,string> GuiEnvironment(Project p,bool shortcuts=false,bool firewall=false)
     {
-        var values=new Dictionary<string,string>{{"SSBU_GUI_INSTALL","1"},{"SSBU_GUI_SHORTCUTS",shortcuts?"1":"0"}};
-        if(!p.IsFinished)
-        {
-            values["SSBU_GUI_FIREWALL"]=firewall?"1":"0";
-            string askpass=p.PathIn("tools","linux","askpass.sh");
-            if(p.Platform==DesktopPlatform.Linux&&File.Exists(askpass))values["SUDO_ASKPASS"]=askpass;
-        }
+        var values=new Dictionary<string,string>{{"SSBU_GUI_INSTALL","1"},{"SSBU_GUI_SHORTCUTS",shortcuts?"1":"0"},{"SSBU_GUI_FIREWALL",firewall?"1":"0"}};
+        string askpass=p.PathIn("tools","linux","askpass.sh");
+        if(p.Platform==DesktopPlatform.Linux&&File.Exists(askpass))values["SUDO_ASKPASS"]=askpass;
         return values;
     }
     public static readonly string[] ClearedGameVariables = ["SSBU_NET_BACKEND", "SSBU_DATA_ROOT", "SSBU_INPUT", "SSBU_RENDERER",

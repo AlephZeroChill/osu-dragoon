@@ -381,69 +381,57 @@ class SystemTests(unittest.TestCase):
 
 
 class FinishedTests(unittest.TestCase):
-    """Setup where the program came in a package (set_up_finished): what of the installer's steps it runs."""
+    """Setup where the program came in a package (set_up_finished): the launcher's own, --setup."""
 
-    def set_up(self, vulkan=True, update_only=False, files=None):
+    def set_up(self, *argv, code=0):
         ran, out = [], io.StringIO()
-        steps = {n: (lambda *_a, n=n, **_k: ran.append(n)) for n in ('step_check_pc', 'step_python', 'step_launchers', 'step_packages',
-                                                                    'step_parts', 'step_update', 'step_opensmash_launcher')}
-        def failing_files(_a):
-            ran.append('step_files')
-            if files:
-                raise il.Stop(files)
-        with unittest.mock.patch.multiple(il, **steps, step_files=failing_files, vulkan_ready=lambda: vulkan, venv_python=lambda: sys.executable,
-                                          step_build=lambda _a, _f: ran.append('step_build') or True), contextlib.redirect_stdout(out):
-            code = il.set_up_finished(types.SimpleNamespace(update_only=update_only))
-        return code, ran, out.getvalue()
+        def run(command, cwd=None):
+            ran.append(command)
+            return types.SimpleNamespace(returncode=code)
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in 'ssbu', 'dragoon.txt', 'shipped.txt':
+                os.makedirs(os.path.join(tmp, 'build-linux'), exist_ok=True)
+                open(os.path.join(tmp, 'build-linux', name), 'w').close()
+            def never(*_a, **_k):
+                raise AssertionError('a step of the build')
+            with unittest.mock.patch.object(il, 'ROOT', tmp), unittest.mock.patch.object(il.subprocess, 'run', run), \
+                    unittest.mock.patch.object(il, 'step_check_pc', never), unittest.mock.patch.object(il, 'step_update', never), \
+                    contextlib.redirect_stdout(out):
+                got = il.main(list(argv))
+            name = os.path.join(tmp, 'online_name.txt')
+            self.name = open(name).read() if os.path.isfile(name) else None
+        return got, [[a.replace(tmp, 'ROOT') for a in c] for c in ran], out.getvalue()
 
-    def test_only_the_players_files_are_read(self):
-        code, ran, _said = self.set_up()
-        self.assertEqual((code, ran), (0, ['step_check_pc', 'step_files', 'step_launchers', 'step_build']))
+    def test_the_launcher_does_it(self):
+        there = ['ROOT/OpenSmash-Launcher', '--setup', '--project', 'ROOT']
+        self.assertEqual(self.set_up('--yes')[:2], (0, [there]))
+        self.assertIsNone(self.name)
+        got = self.set_up('--yes', '--game', '/my/game', '--keys', '/my/keys', '--no-firmware', '--online-name', 'Me', code=1)
+        self.assertEqual(got[:2], (1, [there + ['--game', '/my/game', '--keys', '/my/keys']]))
+        self.assertEqual(self.name, 'Me\n')
+        self.assertEqual(self.set_up('--firmware', '/fw')[1], [there + ['--firmware', '/fw']])
 
-    def test_what_stops_it_is_said(self):
-        code, ran, said = self.set_up(vulkan=False)
-        self.assertEqual((code, ran), (1, ['step_check_pc']))
-        self.assertIn('ERROR: No Vulkan driver', said)
-        code, ran, said = self.set_up(files='no keys there')
-        self.assertEqual((code, ran[-1]), (1, 'step_files'))
-        self.assertIn('ERROR: no keys there', said)
+    def test_a_dry_run_only_says_it(self):
+        code, ran, said = self.set_up('--dry-run')
+        self.assertEqual((code, ran), (0, []))
+        self.assertIn('--setup', said)
 
     def test_an_update_is_a_new_appimage(self):
-        code, ran, said = self.set_up(update_only=True)
+        code, ran, said = self.set_up('--update-only')
         self.assertEqual((code, ran), (0, []))
         self.assertIn('AppImage', said)
 
-    def test_shortcuts_env_and_single_launcher_entry(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            xdg = os.path.join(tmp, 'xdg')
-            a = types.SimpleNamespace(dry_run=False)
-            with unittest.mock.patch.object(il, 'finished', lambda: True), \
-                    unittest.mock.patch.object(il, 'ROOT', tmp), \
-                    unittest.mock.patch.dict(os.environ, {'XDG_DATA_HOME': xdg, 'SSBU_GUI_SHORTCUTS': '0'}), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                il.step_launchers(a)
-            self.assertFalse(os.path.exists(os.path.join(xdg, 'applications')))
-            with unittest.mock.patch.object(il, 'finished', lambda: True), \
-                    unittest.mock.patch.object(il, 'ROOT', tmp), \
-                    unittest.mock.patch.dict(os.environ, {'XDG_DATA_HOME': xdg, 'SSBU_GUI_SHORTCUTS': '1'}), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                il.step_launchers(a)
-            apps = os.listdir(os.path.join(xdg, 'applications'))
-            self.assertEqual(apps, ['opensmash-launcher.desktop'])
 
-    def test_finished_skips_duplicate_game_scan(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            game, keys = os.path.join(tmp, 'game'), os.path.join(tmp, 'keys')
-            os.makedirs(game), os.makedirs(keys)
-            open(os.path.join(keys, 'prod.keys'), 'w').close()
-            a = types.SimpleNamespace(game=game, keys=keys, firmware='', online_name='P1', yes=True, dry_run=False)
-            with unittest.mock.patch.object(il, 'finished', lambda: True), \
-                    unittest.mock.patch.object(il, 'ROOT', tmp), \
-                    unittest.mock.patch.object(il, 'scan_game', side_effect=AssertionError('scanned twice')), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                out = il.step_files(a)
-            self.assertEqual(out['game'], os.path.abspath(game))
-            self.assertEqual(out['keys'], os.path.abspath(keys))
+class ShortcutTests(unittest.TestCase):
+    def test_none_when_the_launcher_says_so(self):
+        for wanted, expected in ('0', None), ('1', ['opensmash-launcher.desktop', 'opensmash.desktop']):
+            with self.subTest(wanted=wanted), tempfile.TemporaryDirectory() as tmp:
+                with unittest.mock.patch.object(il, 'ROOT', tmp), unittest.mock.patch.object(il, 'step_opensmash_launcher', lambda _a: None), \
+                        unittest.mock.patch.dict(os.environ, {'XDG_DATA_HOME': tmp, 'SSBU_GUI_SHORTCUTS': wanted}), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    il.step_launchers(types.SimpleNamespace(dry_run=False))
+                apps = os.path.join(tmp, 'applications')
+                self.assertEqual(sorted(os.listdir(apps)) if os.path.isdir(apps) else None, expected)
 
 
 class PartsTests(unittest.TestCase):

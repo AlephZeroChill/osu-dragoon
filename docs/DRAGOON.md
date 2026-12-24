@@ -8,7 +8,7 @@ Upstream OpenSmash translates the game's ARM64 code into C and compiles it ahead
 
 | | Static recompilation (upstream) | Dragoon JIT |
 | :--- | :--- | :--- |
-| Setup & build | Generates and compiles gigabytes of C (30 min – hours, ~60 GB) | Pre-built runtime; indexes game files in place (< 1 min, ~1 GB) |
+| Setup & build | Generates and compiles gigabytes of C (30 min – hours, ~60 GB) | Pre-built runtime; the launcher finds the game files and reads them in place (seconds) |
 | Function hooks | Immediate, except inlined call sites require a rebuild | Immediate |
 | Inline hooks & code patches | Logged in `dump/skyline/`, active after rebuild + restart | Immediate |
 | Dynamic / fighter NROs | Extracted to `dump/nro/` and recompiled ahead of time | Loaded directly from guest memory on `nn::ro::LoadModule` |
@@ -18,15 +18,19 @@ Upstream OpenSmash translates the game's ARM64 code into C and compiles it ahead
 
 ## Linux AppImage
 
-The pre-built Linux package (`OpenSmash-x86_64.AppImage`, ~95 MB) bundles the Dragoon runtime (`build-linux/ssbu`), the Vulkan shader translator (`libssbu_glslang.so`), `shaderaot`, SDL2 (with libusb for GameCube adapters), DXVK fallback libraries, the Avalonia launcher, and an isolated Python environment. Nothing is compiled or installed system-wide.
+The pre-built Linux package (`OpenSmash-x86_64.AppImage`, ~95 MB) bundles the Dragoon runtime (`build-linux/ssbu`), the Vulkan shader translator (`libssbu_glslang.so`), `shaderaot`, SDL2 (with libusb for GameCube adapters), DXVK fallback libraries, the Avalonia launcher, and an isolated Python environment (for mods and HDR, and for unpacking the AppImage). Nothing is compiled or installed system-wide.
 
 **Requirements:** x86-64 CPU with **AVX2**, a **Vulkan** driver, Ubuntu 22.04+ (glibc 2.35+), and your own copy of *Super Smash Bros. Ultimate* **13.0.5** with `prod.keys` and `title.keys`.
 
 1. Make `OpenSmash-x86_64.AppImage` executable and run it. It unpacks into `~/.local/share/OpenSmash` (`OPENSMASH_HOME` overrides the path) and opens the launcher.
-2. Confirm your game files and keys folders (yuzu, forks, and Ryujinx paths — including Flatpak installs — are auto-detected) and click **Set up**. Modding plugins are fetched lazily only if you enable mods or HDR.
+2. If your game and keys are in an emulator's folders (yuzu, its forks, Ryujinx, Flatpak installs too), the launcher finds them and sets itself up. Otherwise choose the two folders. Modding plugins are fetched only if you enable mods or HDR.
 3. Click **Play Now**.
 
-Game data (`.nsp`/`.xci`/`.nca`) and the 13.0.5 BKTR update patch are read **in place** via `romfs.crypt` (~1 GB total used in the OpenSmash folder). Leave your source game files where they are; if you move them, re-run setup.
+Game data (`.nsp`/`.xci`/`.nca`) and the 13.0.5 BKTR update patch are read **in place** via `romfs.crypt`. Leave your source game files where they are; if you move them, re-run setup.
+
+### What setup does
+
+The launcher does it itself ([`OpenSmash.Core/GameFiles/`](../OpenSmash.Core/GameFiles)), with no Python, PowerShell or installer: it reads the packages' headers, copies the game's program into `dump/exefs`, takes the fonts from the firmware if you chose one, writes the map of the game's data with its update (`dump/modules/romfs.cfg`), and lists your DLC (`aoc.cfg`). The game reads its own program when it starts ([`runtime/dragoon_modules.c`](../runtime/dragoon_modules.c)). Without a window: `OpenSmash-Launcher --setup --game <folder> --keys <folder> [--firmware <folder>]`.
 
 ### Updating & removing
 - **Automatic updates:** **Settings → Update** checks [GitHub Releases](https://github.com/AlephZeroChill/osu-dragoon/releases), verifies the SHA-256 digest, and updates the installation in place (`--update-only`) while preserving saves, mods, and settings.
@@ -71,7 +75,7 @@ Subsequent builds remember the last mode (`dragoon.txt` beside `ssbu`). Pass `--
 
 Manual two-step build:
 ```bash
-python3 tools/dragoon.py dump/exefs
+python3 tools/dragoon.py dump/exefs              # modding plugins, if any
 python3 tools/linux/build_linux.py --dragoon     # Linux
 python3 tools/dragoon.py --windows               # Windows
 ```

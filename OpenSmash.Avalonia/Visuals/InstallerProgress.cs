@@ -2,6 +2,7 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Globalization;
+using OpenSmash.Core.GameFiles;
 namespace OpenSmash.Visuals;
 public sealed partial class ClassicSurface
 {
@@ -118,7 +119,7 @@ public sealed partial class ClassicSurface
         static double EstForFinished(string title)
         {
             string t = title.ToLowerInvariant();
-            return t.Contains("code") ? 4 : t.Contains("update") ? 2 : t.Contains("font") ? 1.5 : 0.5;
+            return t.Contains("update") ? 4 : t.Contains("program") ? 2 : 0.5;
         }
 
         static double EstFor(string title)
@@ -150,7 +151,7 @@ public sealed partial class ClassicSurface
             if (_steps.Count == 0 || _fallbackN != n)
             {
                 _steps.Clear(); _fallbackN = n;
-                for (int k = 1; k <= n; k++) AddStep("s" + k, "step " + k, Finished ? 4 : 30);
+                for (int k = 1; k <= n; k++) AddStep("s" + k, Finished && n == GameSetup.Steps.Length ? GameSetup.Steps[k - 1] : "step " + k, Finished ? 4 : 30);
             }
             for (int k = 0; k < i - 1; k++)
                 if (_steps[k].State is "wait" or "run") SetStepState(_steps[k], "done", null, "");

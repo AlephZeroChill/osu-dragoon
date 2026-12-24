@@ -3,7 +3,7 @@
 
 Usage: made_up_game.py [--out <dir>] [--libraries <dir>] [--dragoon <dir>] [--lua <dir>] [--recompile <dir>]
   --out        where it goes: <out>/exefs/{main,subsdk0,sdk}, <out>/nro/ and, for the runtime with Dragoon,
-               <out>/modules/ (default: build-linux-dragoon/game)
+               <out>/modules/, <out>/patches/ and <out>/tables/ (default: build-linux-dragoon/game)
   --libraries  an ARM64 Linux system's files (default: deps/aarch64): LLVM's libunwind, libc++abi, libc++ and
                compiler-rt with their headers, and musl's static C library. docs/DRAGOON.md says where from.
   --dragoon    Dragoon's folder, for its small programs (default: ../dragoon)
@@ -59,19 +59,44 @@ def segments(elf):
     return parts
 
 
-def nso(elf, out, build_id):
+def lz4(data):
+    """The data as an LZ4 block: each match is the last place where the same four bytes were."""
+    out, last, at, start = bytearray(), {}, 0, 0
+
+    def length(n):
+        return b"" if n < 15 else b"\xff" * ((n - 15) // 255) + bytes([(n - 15) % 255])
+
+    def add(literal, match=None, back=0):
+        out.append(min(len(literal), 15) << 4 | (min(match, 15) if match is not None else 0))
+        out.extend(length(len(literal)) + literal + (back.to_bytes(2, "little") + length(match) if match is not None else b""))
+    while at + 12 < len(data):
+        key = data[at:at + 4]
+        before, last[key] = last.get(key), at
+        if before is None or at - before > 0xFFFF:
+            at += 1
+            continue
+        end = at + 4
+        while end < len(data) - 5 and data[end] == data[before + end - at]:
+            end += 1
+        add(data[start:at], end - at - 4, at - before)
+        at = start = end
+    add(data[start:])
+    return bytes(out)
+
+
+def nso(elf, out, build_id, packed=False):
     parts = segments(elf)
     head = bytearray(0x100)
-    struct.pack_into("<4sIII", head, 0, b"NSO0", 0, 0, 0)
-    at = len(head)
+    struct.pack_into("<4sIII", head, 0, b"NSO0", 0, 0, 7 if packed else 0)
+    at, stored = len(head), [lz4(bytes(data)) if packed else data for _addr, data, _mem in parts]
     for i, (addr, data, _mem) in enumerate(parts):
         struct.pack_into("<III", head, 0x10 + i * 0x10, at, addr, len(data))
-        struct.pack_into("<I", head, 0x60 + i * 4, len(data))
-        at += len(data)
+        struct.pack_into("<I", head, 0x60 + i * 4, len(stored[i]))
+        at += len(stored[i])
     struct.pack_into("<I", head, 0x3C, parts[2][2] - len(parts[2][1]))
     head[0x40:0x60] = bytes.fromhex(build_id).ljust(32, b"\0")
     with open(out, "wb") as f:
-        f.write(bytes(head) + b"".join(d for _a, d, _m in parts))
+        f.write(bytes(head) + b"".join(stored))
 
 
 def nro(elf, out, build_id):
@@ -215,14 +240,21 @@ def main():
     for module in ("sdk", "subsdk0", "main"):
         extra = [f"--defsym=fixed_at={FINALIZE_FIBER:#x}", *(f"--undefined={n}" for n in needed), "--start-group", *archives, "--end-group"]
         elf = link(module, objects[module], *(extra if module == "sdk" else []))
-        nso(elf, os.path.join(out, "exefs", module), ends[module])
+        nso(elf, os.path.join(out, "exefs", module), ends[module], packed=module != "main")   # (main: a test changes its code)
     recomp = fit_the_tools()
     at = {name: int(a, 16) for a, _kind, name in map(str.split, run("llvm-nm", "--defined-only", os.path.join(work, "main.elf")).splitlines())}
     recomp.CODE_PATCHES = {MAIN_ID: [(at["patched_one"], 0x52800020, [0x52800040], "mov w0, #2"),
                                      (at["patched_more"], 0x7100201F, [0x12000800, 0x7100201F], "and w0, w0, #7 before cmp w0, #8")]}
+    os.makedirs(os.path.join(out, "patches"), exist_ok=True)
+    with open(os.path.join(out, "patches", "main.txt"), "w", newline="\n") as f:   # (the program has the real game's built in)
+        f.writelines(f"{off:x} {was:x} {' '.join(f'{w:x}' for w in words)} switched\n" for off, was, words, _what in recomp.CODE_PATCHES[MAIN_ID])
     import dragoon
     # (one at a time: in this process, which has the made-up game's own hooks)
     dragoon.prepare(os.path.join(out, "exefs"), os.path.join(out, "modules"), os.path.join(out, "nro"), jobs=1)
+    # What the tools find in the game's program, to compare what the runtime finds with it (tests/dragoon/tables.c).
+    os.makedirs(os.path.join(out, "tables"), exist_ok=True)
+    for module in dragoon.BOOT:
+        dragoon.write_module(os.path.join(out, "exefs", module), module, os.path.join(out, "tables"), 0, {module: recomp.MODULES[module]}, os.path.join(out, "nro"))
     print(f"wrote {os.path.relpath(out)}")
     if "--recompile" in sys.argv:
         recompile(recomp, out, arg("--recompile", ""))

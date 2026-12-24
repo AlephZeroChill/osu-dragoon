@@ -147,6 +147,19 @@ class ScanTests(unittest.TestCase):
                 programs, _ = shader_aot.find_programs(arc, modules=paths)
         self.assertEqual([(stage, len(blob), sorted(pairs)) for stage, blob, pairs in programs], [(0, 0xE0, []), (1, 0x1D0, [0])])
 
+    def test_the_games_own_executables(self):
+        """A program with Dragoon has no images of them: the game's own files are read."""
+        import nso
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            for folder, name in ('exefs', 'main'), ('exefs', 'sdk'), ('modules', 'sdk.reloc.bin'):
+                (Path(d) / 'dump' / folder).mkdir(parents=True, exist_ok=True)
+                (Path(d) / 'dump' / folder / name).write_bytes(b'as it is')
+            paths = shader_aot.module_images(d)
+            self.assertEqual([Path(p).name for p in paths], ['main', 'sdk.reloc.bin'])
+            with mock.patch.object(nso, 'Module', lambda path: types.SimpleNamespace(image=bytearray(b'unpacked ' + Path(path).name.encode()))):
+                self.assertEqual([shader_aot.read_module(p) for p in paths], [b'unpacked main', b'as it is'])
+
     def test_hdr_files_are_included_when_present(self):
         import tempfile
         with tempfile.TemporaryDirectory() as d:
