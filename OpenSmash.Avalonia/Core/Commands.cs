@@ -49,9 +49,9 @@ public static class Commands
             var args=new List<string>{"-NoProfile","-ExecutionPolicy","Bypass","-File",p.Installer,
                 "-NoWizard","-Game",options.Game,"-Keys",options.Keys,"-OnlineName",options.Name,"-Jobs",options.Jobs.ToString()};
             if(options.Firmware=="")args.Add("-NoFirmware");else args.AddRange(["-Firmware",options.Firmware]);
-            if(options.Shortcuts)args.Add("-Shortcut");if(options.Firewall)args.Add("-Firewall");
+            if(options.Shortcuts)args.Add("-Shortcut");if(!p.IsFinished&&options.Firewall)args.Add("-Firewall");
             if(!p.IsFinished&&options.Shaders)args.Add("-Shaders");
-            if(p.IsFinished||!options.Updates)args.Add("-NoUpdate");if(options.AcceptLicense)args.Add("-AcceptLicense");
+            if(p.IsFinished||!options.Updates)args.Add("-NoUpdate");if(!p.IsFinished&&options.AcceptLicense)args.Add("-AcceptLicense");
             return new("powershell.exe",args,p.Root);
         }
         if(p.Platform==DesktopPlatform.Linux&&p.IsFinished)

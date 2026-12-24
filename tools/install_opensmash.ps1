@@ -1245,13 +1245,14 @@ function Step-Update {
 
 # ---- step 2: the PC ---------------------------------------------------------------------------------
 function Step-CheckPc {
-    Write-Step '[2/10] Check this PC'
+    $shipped = Test-ShippedDragoon
+    Write-Step $(if ($shipped) { 'Check this PC' } else { '[2/10] Check this PC' })
     $os = Get-CimInstance Win32_OperatingSystem
     $build = [int]$os.BuildNumber
     Write-Info "$($os.Caption) ($($os.Version), $($os.OSArchitecture))"
     if ($os.OSArchitecture -notmatch '64') { throw 'OpenSmash needs 64-bit Windows; this Windows is not 64-bit.' }
     if ([version]$os.Version -lt [version]'10.0') { throw 'OpenSmash needs Windows 10 or 11.' }
-    if ((Get-SmartAppControlState) -eq 1) { Write-Warn $SmartAppControlAdvice }   # (0.6.2, U1: said before 40 minutes of build)
+    if (-not $shipped -and (Get-SmartAppControlState) -eq 1) { Write-Warn $SmartAppControlAdvice }   # (0.6.2, U1: said before 40 minutes of build)
 
     $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
     $name = ($cpu.Name -replace '\s+', ' ').Trim()
@@ -1265,32 +1266,34 @@ function Step-CheckPc {
     if ($sse42 -eq $false) {
         throw "The processor ($name) has no SSE4.2, which the game needs at the least (x86-64-v2: Intel processors since 2008, AMD since 2011): OpenSmash cannot run on it."
     }
-    $byName = $null -eq $avx2
-    if ($byName) { $avx2 = Test-Avx2ByName $name }
-    # What the build chooses (tools\isa.py) when SSBU_ISA is not set: what SSBU_ISA chose for the last build (build\isa.txt
-    # says 'told') on a processor with AVX2 or one it cannot ask; else by Windows' answer. Where Windows cannot be asked
-    # (before build 19041), nor can the build: avx2 when the name says AVX2 (the build is told so, and build\isa.txt keeps
-    # it), else what the last build was for (an older version's: avx2), else x86-64-v2.
-    $last = $null
-    if (-not $env:SSBU_ISA) { $last = Get-BuildIsa (Join-Path $Root 'build') }
-    $has = if ($avx2 -eq $true) { 'has AVX2' } elseif ($avx2 -eq $false) { 'has no AVX2' } else { 'whether it has AVX2 is unknown' }
-    if ($last -and $last.Told -and ($byName -or $avx2 -eq $true)) {
-        Write-Info "$name - $($has): the game stays built for $($last.Target), as SSBU_ISA chose for the last build (build\isa.txt; SSBU_ISA=auto chooses by the processor)"
-    } elseif ($avx2 -eq $true) {
-        Write-Info "$name - has AVX2"
-        if ($byName -and -not $env:SSBU_ISA) {
-            $env:SSBU_ISA = 'avx2'
-            Write-Info 'the game is built for AVX2 (SSBU_ISA=avx2): Windows cannot be asked, the name says'
-        }
-    } elseif ($byName -and $last) {
-        $other = if ($last.Target -eq 'avx2') { 'if the game then says the processor lacks AVX2, build it with SSBU_ISA=x86-64-v2' } else { 'SSBU_ISA=avx2 builds for AVX2' }
-        Write-Info "$name - $($has): the game stays built for $($last.Target), as it was (Windows cannot be asked; $($other): docs\BUILDING.md)"
-    } elseif ($avx2 -eq $false) { Write-Info "$name - has no AVX2: the game is built for older processors (x86-64-v2), expected to be slower" }
-    else { Write-Warn "$name - whether it has AVX2 is unknown: the game is built for older processors (x86-64-v2), expected to be slower (with AVX2: docs\BUILDING.md, SSBU_ISA)" }
+    if ($shipped) {
+        Write-Info "$name"
+    } else {
+        $byName = $null -eq $avx2
+        if ($byName) { $avx2 = Test-Avx2ByName $name }
+        $last = $null
+        if (-not $env:SSBU_ISA) { $last = Get-BuildIsa (Join-Path $Root 'build') }
+        $has = if ($avx2 -eq $true) { 'has AVX2' } elseif ($avx2 -eq $false) { 'has no AVX2' } else { 'whether it has AVX2 is unknown' }
+        if ($last -and $last.Told -and ($byName -or $avx2 -eq $true)) {
+            Write-Info "$name - $($has): the game stays built for $($last.Target), as SSBU_ISA chose for the last build (build\isa.txt; SSBU_ISA=auto chooses by the processor)"
+        } elseif ($avx2 -eq $true) {
+            Write-Info "$name - has AVX2"
+            if ($byName -and -not $env:SSBU_ISA) {
+                $env:SSBU_ISA = 'avx2'
+                Write-Info 'the game is built for AVX2 (SSBU_ISA=avx2): Windows cannot be asked, the name says'
+            }
+        } elseif ($byName -and $last) {
+            $other = if ($last.Target -eq 'avx2') { 'if the game then says the processor lacks AVX2, build it with SSBU_ISA=x86-64-v2' } else { 'SSBU_ISA=avx2 builds for AVX2' }
+            Write-Info "$name - $($has): the game stays built for $($last.Target), as it was (Windows cannot be asked; $($other): docs\BUILDING.md)"
+        } elseif ($avx2 -eq $false) { Write-Info "$name - has no AVX2: the game is built for older processors (x86-64-v2), expected to be slower" }
+        else { Write-Warn "$name - whether it has AVX2 is unknown: the game is built for older processors (x86-64-v2), expected to be slower (with AVX2: docs\BUILDING.md, SSBU_ISA)" }
+    }
 
     $ramGb = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
-    if ($ramGb -lt $MinRamGb) { throw "This PC has $ramGb GB of RAM; OpenSmash needs at least $MinRamGb GB (8 GB is the least that is comfortable to build with, 16 GB is comfortable)." }
-    if ($ramGb -lt $LowRamGb) {
+    if ($ramGb -lt $MinRamGb) { throw "This PC has $ramGb GB of RAM; OpenSmash needs at least $MinRamGb GB." }
+    if ($shipped) {
+        Write-Info "$ramGb GB of RAM"
+    } elseif ($ramGb -lt $LowRamGb) {
         # Low memory: one compile at a time (each can take 1-2 GB), so the build fits; slower, but it finishes.
         if (-not $Jobs) { $script:Jobs = 1 }
         Write-Warn "$ramGb GB of RAM: less than $LowRamGb GB. The game is built one file at a time (several hours) - close other programs while it builds, and keep Windows' page file on (the default). The game itself uses about 4 GB in a match."
@@ -1299,6 +1302,8 @@ function Step-CheckPc {
     $drive = [IO.Path]::GetPathRoot($Root)
     $psDrive = $null
     if ($drive -match '^[A-Za-z]:') { $psDrive = Get-PSDrive -Name $drive.Substring(0, 1) -ErrorAction SilentlyContinue }
+    $baseDiskNeed = if ($shipped) { 1 } else { $NeedDiskGb }
+    $whatNeed = if ($shipped) { 'setup' } else { 'the build' }
     if ($psDrive -and $null -ne $psDrive.Free) {
         $free = $psDrive.Free / 1GB
         $held = @{ dump = 0.0; build = 0.0 }
@@ -1306,25 +1311,25 @@ function Step-CheckPc {
             $p = Join-Path $Root $d
             if (Test-Path -LiteralPath $p) { $held[$d] = (Get-FolderBytes $p) / 1GB }
         }
-        $need = Get-DiskNeedGb $NeedDiskGb ($held.dump + $held.build)
-        if ($BuildAfterUpdate -and $env:SSBU_UPDATE_DISK_FULL -ne '1') {   # (SSBU_UPDATE_DISK_FULL=1: the setup's figure, as 0.5.7)
+        $need = Get-DiskNeedGb $baseDiskNeed ($held.dump + $held.build)
+        if ($BuildAfterUpdate -and -not $shipped -and $env:SSBU_UPDATE_DISK_FULL -ne '1') {   # (SSBU_UPDATE_DISK_FULL=1: the setup's figure, as 0.5.7)
             $need = Get-UpdateDiskNeedGb $NeedDiskGb $held.dump $held.build (Test-GamePrepared $Root)
         }
         if ($BuildAfterUpdate -and $free -lt $need -and -not $DryRun) {
             $back = Remove-UpdateLeftovers $Root   # (0.6.2: what earlier updates left, before the space is weighed)
             if ($back -gt 0.05) { $free += $back; Write-Info ("{0:N1} GB left by earlier updates removed" -f $back) }
         }
-        Write-Info ("{0:N1} GB free on {1}, {2:N1} GB still needed for the build" -f $free, $drive, $need)
+        Write-Info ("{0:N1} GB free on {1}, {2:N1} GB still needed for {3}" -f $free, $drive, $need, $whatNeed)
         $verdict = if ($free -ge $need) { 'ok' } else { 'stop' }
         # (0.6.2, U5) the update's build: a small shortfall warns (SSBU_UPDATE_DISK_STRICT=1: stops, as 0.6.1)
-        if ($BuildAfterUpdate -and $env:SSBU_UPDATE_DISK_STRICT -ne '1') { $verdict = Get-UpdateDiskVerdict $free $need }
+        if ($BuildAfterUpdate -and -not $shipped -and $env:SSBU_UPDATE_DISK_STRICT -ne '1') { $verdict = Get-UpdateDiskVerdict $free $need }
         if ($verdict -eq 'warn') {
             Write-Warn ("only {0:N1} GB are free on {1}, a little less than the {2:N1} GB asked: the build goes on, since most of the game's objects already here are only replaced. If it stops for want of space, free {3:N1} GB and press Update again." -f $free, $drive, $need, [Math]::Max(0.1, $need - $free))
         } elseif ($verdict -eq 'stop') {
-            throw ("Only {0:N1} GB are free on {1}, and the build still needs {2:N1} GB there: free at least {3:N1} GB more, or move OpenSmash to a drive with room." -f $free, $drive, $need, [Math]::Max(0.1, $need - $free))
+            throw ("Only {0:N1} GB are free on {1}, and {2} still needs {3:N1} GB there: free at least {4:N1} GB more, or move OpenSmash to a drive with room." -f $free, $drive, $whatNeed, $need, [Math]::Max(0.1, $need - $free))
         }
     } else {
-        Write-Warn "the free space on $drive could not be read; the build needs about $NeedDiskGb GB"
+        Write-Warn "the free space on $drive could not be read; $whatNeed needs about $baseDiskNeed GB"
     }
     $gpu = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) | Select-Object -First 1
     if ($gpu) { Write-Info "graphics: $gpu (needs DirectX 11 and an up-to-date driver)" }
@@ -1390,10 +1395,28 @@ function Test-PythonPackages {
 }
 
 function Step-Python {
-    Write-Step '[3/10] Python'
+    $shipped = Test-ShippedDragoon
+    Write-Step $(if ($shipped) { 'Python' } else { '[3/10] Python' })
     # The tools' packages go into a Python of OpenSmash's own (deps\venv, as on Linux and macOS), not into one
     # installed on the PC: pip there can need administrator rights, and the launcher could later pick another.
     $found = Find-OwnPython
+    if ($found) {
+        $Script:Python = $found.Command
+        if (Test-PythonPackages) {
+            Write-Info "Python $($found.Version): $($found.Command -join ' ') (ready)"
+            if (-not $DryRun) {
+                $exe = (Get-PythonOutput @('-c', 'import sys; print(sys.executable)')).Output.Trim()
+                if ($exe -and (Test-Path -LiteralPath $exe)) {
+                    $buildDir = Join-Path $Root 'build'
+                    New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
+                    [IO.File]::WriteAllText((Join-Path $buildDir 'python_path.txt'), $exe)
+                }
+            }
+            if (-not $DryRun -and (Get-PythonOutput @('-c', 'import py7zr')).Code -eq 0) {
+                return
+            }
+        }
+    }
     if (-not $found) {
         $base = Find-VenvBase
         if ($base -and $DryRun) { Write-Would "make deps\venv from Python $($base.Version) ($($base.Exe)) and install requirements.txt there"; return }
@@ -1950,7 +1973,7 @@ function Read-Answers {
 }
 
 function Step-GameFiles {
-    Write-Step '[7/10] Your game files'
+    Write-Step $(if (Test-ShippedDragoon) { 'Your game files' } else { '[7/10] Your game files' })
     $detected = Get-DetectedFolders
     if ($Game) { $detected.Game = $Game }
     if ($Keys) { $detected.Keys = $Keys }
@@ -2019,7 +2042,7 @@ function Test-ShippedDragoon {
 
 function Step-Extras {
     param([hashtable]$Answers)
-    Write-Step '[8/10] Shortcut and firewall'
+    Write-Step $(if (Test-ShippedDragoon) { 'Shortcut' } else { '[8/10] Shortcut and firewall' })
     # OpenSmash-Launcher (the launcher) and OpenSmash-Ultimate (--play: the game without the launcher), both with
     # OpenSmash's icon; an older OpenSmash / Play SSBU shortcut on the desktop to this folder's exe is replaced.
     $desk = Get-DesktopFolder
@@ -2391,13 +2414,7 @@ function Main {
             return 1
         }
         $shipped = Test-ShippedDragoon
-        if ($shipped) {
-            Write-Step '[1/10] Check package'
-            Write-Info 'using bundled OSUDragoon build'
-            $updated = $false
-        } else {
-            $updated = Step-Update
-        }
+        $updated = if ($shipped) { $false } else { Step-Update }
         if ($UpdateOnly) {
             # the launcher only asked for the files: do not run the rest of setup.
             $swapped = Update-LauncherExe
@@ -2418,14 +2435,7 @@ function Main {
         Step-CheckPc
         Step-Python
         if (-not $Script:Python) { Write-Host ''; Write-Host '(dry run) the later steps need Python; stopping here' -ForegroundColor DarkGray; return 0 }
-        if ($shipped) {
-            Write-Step '[4/10] Runtime'
-            Write-Info 'bundled (Dragoon)'
-            Write-Step '[5/10] SDL3 (controllers)'
-            Write-Info 'bundled'
-            Write-Step '[6/10] Music and movie codecs'
-            Write-Info 'bundled'
-        } else {
+        if (-not $shipped) {
             Step-Compiler
             Step-Sdl3
             Step-Codecs
@@ -2434,8 +2444,6 @@ function Main {
         Step-Extras $answers
         $built = Step-Build $answers
         if ($shipped) {
-            Write-Step '[10/10] Shaders'
-            Write-Info 'optional (run Prepare Shaders anytime from Settings)'
             Write-Host ''
             Write-Host 'Done. Start the game from the launcher, or the shortcut on the desktop.' -ForegroundColor Green
             return 0

@@ -33,9 +33,9 @@ static class FinishedSetupChecks
         Directory.CreateDirectory(Path.Combine(home, "build"));
         foreach (string name in new[] { "ssbu.exe", "dragoon.txt", "shipped.txt" }) File.WriteAllText(Path.Combine(home, "build", name), "fixture");
         Check(winProj.IsFinished, "Windows shipped project detected via build/shipped.txt");
-        var winInst = Commands.Install(winProj, new Commands.InstallOptions(files, files, "", "Player", 4, Shortcuts: true, Firewall: true, Shaders: true, Updates: true));
-        Check(winInst.Arguments.Contains("-NoUpdate") && !winInst.Arguments.Contains("-Shaders"),
-            "shipped Windows install passes -NoUpdate and omits -Shaders");
+        var winInst = Commands.Install(winProj, new Commands.InstallOptions(files, files, "", "Player", 4, Shortcuts: true, Firewall: true, Shaders: true, Updates: true, AcceptLicense: true));
+        Check(winInst.Arguments.Contains("-NoUpdate") && !winInst.Arguments.Contains("-Shaders") && !winInst.Arguments.Contains("-Firewall") && !winInst.Arguments.Contains("-AcceptLicense"),
+            "shipped Windows install passes -NoUpdate and omits -Shaders, -Firewall, and -AcceptLicense");
 
         var window = new MainWindow([], home, enableBackgroundActions: false); window.Show();
         var surface = window.Surface; surface.FrozenTime = 10;
