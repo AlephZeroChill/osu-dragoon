@@ -13,6 +13,6 @@ void discord_note_room(int in_room, int players, int max_players, uint32_t host_
 
 /* (OpenSmash mastery points) GET /mastery/me with the account's lobby ticket on each region's official lobby (a test
  * lobby's alone with net_region_override), summed into *out (discord_mastery_add); blocking, a few seconds at most.
- * 1: one lobby answered at least. Rich Presence's thread and the results' tag (hle_mastery_tag.c) ask it; with or
- * without Discord. 0 off Windows. */
+ * 1: one lobby answered at least. Rich Presence's thread, the select panel, and the results' tag (hle_mastery_tag.c)
+ * ask it; with or without Discord. 0 on macOS. */
 int discord_mastery_fetch(DiscordMastery *out);

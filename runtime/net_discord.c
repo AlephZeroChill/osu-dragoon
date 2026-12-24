@@ -599,9 +599,46 @@ void discord_note_room(int in_room, int players, int max_players, uint32_t host_
 }
 
 #else   /* (Linux, macOS: the SDK has their libraries; loading them is for later) */
+#ifdef __linux__
+#include "net.h"
+#include "net_http.h"
+
+static int lobby_host_utf8(const char *lobby, char *host, size_t cap) {
+    snprintf(host, cap, "%s", lobby);
+    char *colon = strrchr(host, ':');
+    int port = colon ? atoi(colon + 1) : 0;
+    if (!colon || colon == host || port <= 0 || port > 65535) return 0;
+    *colon = 0;
+    return port;
+}
+#endif
 void discord_start(void) {}
 int discord_on(void) { return 0; }
 int discord_signed_in(void) { return 0; }
 void discord_note_room(int in_room, int players, int max_players, uint32_t host_ip) { (void)in_room; (void)players; (void)max_players; (void)host_ip; }
-int discord_mastery_fetch(DiscordMastery *out) { memset(out, 0, sizeof *out); return 0; }   /* (no mastery data off Windows: no rollback) */
+int discord_mastery_fetch(DiscordMastery *out) {
+    memset(out, 0, sizeof *out);
+#ifdef __linux__
+    char ticket[400], head[640], one[256];
+    if (!net_configured() || !discord_lobby_ticket(ticket, sizeof ticket)) return 0;
+    snprintf(head, sizeof head, "X-OpenSmash-Ticket: %s\r\n", ticket);
+    static const NetRegion regions[NET_REGION_COUNT] = {NET_REGION_TABLE};
+    const char *lobbies[NET_REGION_COUNT];
+    int n = 0;
+    if (net_region_override(one, sizeof one)) lobbies[n++] = one;
+    else for (int i = 0; i < NET_REGION_COUNT; i++) lobbies[n++] = regions[i].lobby;
+    for (int i = 0; i < n; i++) {
+        char host[256];
+        int port = lobby_host_utf8(lobbies[i], host, sizeof host);
+        unsigned long status = 0;
+        char *json = port ? net_http_request(host, port, "GET", "/mastery/me", head, NULL, 256 * 1024, &status) : NULL;
+        if (status != 200) { free(json); json = NULL; }
+        if (json && !discord_mastery_add(json, out)) fprintf(stderr, "[discord] %s's /mastery/me: not an answer as known\n", lobbies[i]);
+        free(json);
+    }
+    return out->answers > 0;
+#else
+    return 0;
+#endif
+}
 #endif

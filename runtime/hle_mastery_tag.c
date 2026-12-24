@@ -38,7 +38,7 @@ int mastery_tag_on(void) {
     return on;
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
 static SRWLOCK tag_lock = SRWLOCK_INIT;
 static struct {
     int pending;                 /* a match's end said who and what (pending until the points before are here) */
@@ -109,7 +109,7 @@ static int tag_now(MasteryTag *t) {
     ReleaseSRWLockShared(&tag_lock);
     return t->ready;
 }
-#else   /* (Linux, macOS: no rollback, so no match read and no mastery data: the game's own numbers) */
+#else   /* (macOS: no rollback, so no match read and no mastery data: the game's own numbers) */
 void mastery_tag_match_start(void) {}
 void mastery_tag_match_over(const MatchPlayed *m) { (void)m; }
 static int tag_now(MasteryTag *t) { memset(t, 0, sizeof *t); return 0; }

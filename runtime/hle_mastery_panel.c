@@ -38,7 +38,7 @@ static int panel_on(void) {
     return on;
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
 static SRWLOCK panel_lock = SRWLOCK_INIT;
 static DiscordMastery panel_points;     /* (the last answer, under panel_lock) */
 static int panel_have;                  /* an answer is here */
@@ -82,7 +82,7 @@ static int panel_points_of(u64 chara, long long *out) {
     ReleaseSRWLockShared(&panel_lock);
     return ok;
 }
-#else   /* (Linux, macOS: no mastery data; the rows show ---) */
+#else   /* (macOS: no mastery data; the rows show ---) */
 static void panel_ask(void) {}
 static int panel_points_of(u64 chara, long long *out) { (void)chara; (void)out; return 0; }
 #endif

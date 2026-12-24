@@ -125,10 +125,14 @@ size_t results_match_data(const MatchPlayed *m, char *out, size_t cap) {
     return (size_t)n;
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
 #include <windows.h>
+#ifdef _WIN32
 #include <winhttp.h>
 #pragma comment(lib, "winhttp.lib")
+#else
+#include "net_http.h"
+#endif
 
 int account_nsa_hex(char out[17]);   /* (hle_env.c) */
 const char *net_relay_address(void);           /* (net.h, net_relay.c) */
@@ -139,14 +143,20 @@ const char *net_official_lobby(void);
 #define MATCH_TRIES 6
 
 static HANDLE wake;
+#ifdef _WIN32
 static wchar_t lobby_host[256];   /* (the results' thread's alone) the lobby a report goes to now */
 static INTERNET_PORT lobby_port;
+#else
+static char lobby_host[256];      /* (the results' thread's alone) the lobby a report goes to now */
+static int lobby_port;
+#endif
 static int lobby_fixed;           /* SSBU_RESULTS_LOBBY named it: lobby_host:lobby_port always */
 static SRWLOCK match_lock = SRWLOCK_INIT;
 static MatchPlayed match_q[MATCH_QUEUE];
 static int match_n;
 
 static int lobby_official;        /* (the results' thread's alone) lobby_host is an official lobby: the ticket may go there */
+#ifdef _WIN32
 static char *http(const wchar_t *verb, const wchar_t *path, const char *headers, const char *body, DWORD *status) {
     HINTERNET s = WinHttpOpen(L"OpenSmash", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0), c = NULL, r = NULL;
     char *buf = NULL;
@@ -174,6 +184,14 @@ static char *http(const wchar_t *verb, const wchar_t *path, const char *headers,
     WinHttpCloseHandle(s);
     return buf;
 }
+#else
+static char *http(const char *verb, const char *path, const char *headers, const char *body, DWORD *status) {
+    unsigned long st = 0;
+    char *buf = net_http_request(lobby_host, lobby_port, verb, path, headers, body, 256 * 1024, &st);
+    *status = (DWORD)st;
+    return buf;
+}
+#endif
 
 static void json_string(char *out, size_t cap, const char *s) {   /* a JSON string, quotes included */
     size_t n = 0;
@@ -205,10 +223,14 @@ static int send_match(const char *nsa, const char *player, const MatchPlayed *m)
         json_string(at, sizeof body - (size_t)(at - body) - 2, data);
         strcat(body, "}");
         DWORD status;
+#ifdef _WIN32
         char *answer = http(L"POST", L"/match/played", head, body, &status);
+#else
+        char *answer = http("POST", "/match/played", head, body, &status);
+#endif
         int unknown = status == 403 && answer && strstr(answer, "unknown player");
         fprintf(stderr, "[results] match played (%s)%s: the lobby answered HTTP %lu%s%s\n", data, strstr(head, "Ticket") ? " with the account's ticket" : "",
-                status, answer ? ": " : "", answer ? answer : "");
+                (unsigned long)status, answer ? ": " : "", answer ? answer : "");
         free(answer);
         if (unknown) continue;   /* (once more, with the NSA id that makes the player known there) */
         return status != 0 && status < 500;   /* (taken, already counted, refused, or a lobby without the count: 404) */
@@ -224,8 +246,13 @@ static int set_lobby(const char *where, int default_port) {
     int port = colon ? atoi(colon + 1) : default_port;
     if (colon == host || !host[0] || port <= 0 || port > 65535) return 0;
     if (colon) *colon = 0;
+#ifdef _WIN32
     if (!MultiByteToWideChar(CP_UTF8, 0, host, -1, lobby_host, 256)) return 0;
     lobby_port = (INTERNET_PORT)port;
+#else
+    snprintf(lobby_host, sizeof lobby_host, "%s", host);
+    lobby_port = port;
+#endif
     return 1;
 }
 /* (no SSBU_RESULTS_LOBBY) the official lobby the game plays on now, into lobby_host and lobby_port: 1 when there is
