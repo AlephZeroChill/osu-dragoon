@@ -31,6 +31,9 @@ static int nkeys;
 static int mode;                    /* the window's mode now (DISPLAY_*) */
 static int cursor_hidden;
 static Uint64 mouse_moved_at;
+static CRITICAL_SECTION title_lock;
+static char title_pending[256];
+static volatile LONG title_dirty;
 
 void gfx_hotkey(int n);   /* (gpu_d3d11.c) F1 + n was pressed */
 
@@ -176,6 +179,7 @@ static int unseen(void) {
 }
 
 int rt_window_init(void) {
+    InitializeCriticalSection(&title_lock);
     const char *warm_only = getenv("SSBU_VK_WARM_ONLY");
     if (warm_only && !strcmp(warm_only, "1")) return 1;
     video_hints();
@@ -275,6 +279,13 @@ void rt_window_loop(int every, void (*status)(void)) {
         if (window && asked >= 0) set_mode(asked);
         int ww, wh;
         if (window && display_take_window_size(&ww, &wh) && mode == DISPLAY_WINDOWED) follow_shape(ww, wh);
+        if (window && InterlockedExchange(&title_dirty, 0)) {
+            char buf[256];
+            EnterCriticalSection(&title_lock);
+            snprintf(buf, sizeof buf, "%s", title_pending);
+            LeaveCriticalSection(&title_lock);
+            SDL_SetWindowTitle(window, buf[0] ? buf : "Super Smash Bros. Ultimate (native)");
+        }
         if (window) idle_pointer(now);
         if (every > 0 && status && now - last >= (Uint64)every * 1000) {
             last = now;
@@ -283,10 +294,14 @@ void rt_window_loop(int every, void (*status)(void)) {
     }
 }
 
-/* (gpu_window.h; hle_rb_core.c's net waits) the window title: the wait, or the game's own */
+/* (gpu_window.h; hle_rb_core.c's net waits, gpu_display.c's loading notes) the window title, applied on the main thread */
 void gfx_set_status(const char *text) {
     if (!window) return;
-    SDL_SetWindowTitle(window, text && *text ? text : "Super Smash Bros. Ultimate (native)");
+    EnterCriticalSection(&title_lock);
+    if (text && *text) snprintf(title_pending, sizeof title_pending, "Super Smash Bros. Ultimate - %s", text);
+    else title_pending[0] = 0;
+    LeaveCriticalSection(&title_lock);
+    InterlockedExchange(&title_dirty, 1);
 }
 
 /* Vulkan surface helpers for runtime/gpu_vk.c and runtime/gpu_vulkan.c (supports X11 and Wayland). */

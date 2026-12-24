@@ -1270,6 +1270,9 @@ void display_speed_tick(void) {
 void display_loading_note(const char *note) {
 #ifdef _WIN32
     la_note(note);
+#elif defined(__linux__)
+    void gfx_set_status(const char *text);
+    gfx_set_status(note);
 #else
     (void)note;
 #endif

@@ -595,6 +595,18 @@ def main():
         return 0
     if a.by_game:
         os.environ["SSBU_AOT_BY_GAME"] = "1"
+    if LINUX and "SSBU_EXACT_F16" not in os.environ:
+        # AMD GPUs need exact f32tof16 SPIR-V (#353, g1052): match gpu_vk.c so the launcher builds what the game reads.
+        try:
+            import glob
+            vendors = set()
+            for p in glob.glob("/sys/class/drm/card*/device/vendor"):
+                with open(p, encoding="ascii") as vf:
+                    vendors.add(vf.read().strip().lower())
+            if "0x1002" in vendors and "0x10de" not in vendors:
+                os.environ["SSBU_EXACT_F16"] = "1"
+        except OSError:
+            pass
     if a.forget_stale:
         forget_stale_marker()
         return 0
@@ -1525,12 +1537,12 @@ def game_running(cache=None):
     game waits for the compile, with its progress on the loading screen."""
     if os.environ.get("SSBU_AOT_BY_GAME"):
         return False
+    if PREP and game_waits(PREP.cache):   # (a game waits for this very run, with its progress on the loading screen)
+        return False
     if sys.platform != "win32":
         if not LINUX:
             return False
         return game_holds_lock(cache or (PREP.cache if PREP else os.path.join(ROOT, "dump", "shadercache")))
-    if PREP and game_waits(PREP.cache):   # (a game waits for this very run, with its progress on the loading screen)
-        return False
     import ctypes
     k = ctypes.WinDLL("kernel32", use_last_error=True)
     k.OpenMutexW.restype = ctypes.c_void_p

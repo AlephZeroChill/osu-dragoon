@@ -26,9 +26,12 @@ public sealed partial class MainWindow
         string source=File.ReadAllText(header),text=File.ReadAllText(marker);
         var version=Regex.Match(source,@"#define SHADER_CACHE_VERSION (\d+)");
         if(!version.Success||!Regex.IsMatch(text,@"\bversion "+version.Groups[1].Value+@"\b"))return false;
-        // An older SPIR-V version's files have other names (#330), so only this version's "spirv g<version>." counts.
+        // An older SPIR-V version's files have other names (#330), so only this version's "spirv g<version>." (or its exact-f16 sibling) counts.
         var spv=Regex.Match(source,@"#define SHADER_CACHE_SPV_VERSION \(SHADER_CACHE_VERSION \* 100 \+ (\d+)\)");
-        string want=spv.Success?"\nspirv g"+(int.Parse(version.Groups[1].Value)*100+int.Parse(spv.Groups[1].Value))+".":"\nspirv ";
+        var exact=Regex.Match(source,@"#define SHADER_CACHE_SPV_EXACT_F16 (\d+)");
+        int spvVer=spv.Success?int.Parse(version.Groups[1].Value)*100+int.Parse(spv.Groups[1].Value):0;
+        string want=spv.Success?"\nspirv g"+spvVer+".":"\nspirv ";
+        string? wantExact=spv.Success&&exact.Success?"\nspirv g"+(spvVer+int.Parse(exact.Groups[1].Value))+".":null;
         string renderer=Surface.GetSetting("renderer");
         // Auto may fall back from Vulkan to Direct3D 11: its programs must be this DXBC revision's too (#567),
         // so only an explicit Vulkan asks for the SPIR-V alone.
@@ -37,7 +40,7 @@ public sealed partial class MainWindow
             ||File.Exists(p.PathIn("build-linux","lib","libssbu_glslang.so"));
         if(renderer!="direct3d11"&&hasGlslang)
         {
-            if(!text.Contains(want))return false;
+            if(!text.Contains(want)&&(wantExact==null||!text.Contains(wantExact)))return false;
             if(renderer=="vulkan")return true;
         }
         var dxbc=Regex.Match(source,@"#define SHADER_CACHE_DXBC_VERSION \(SHADER_CACHE_VERSION \* 100 \+ (\d+)\)");

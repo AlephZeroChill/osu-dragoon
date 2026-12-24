@@ -214,3 +214,23 @@ int main(void) {{
             self.assertEqual(r.returncode, 0, r.stderr)
             r = subprocess.run([exe], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, f'exit {r.returncode}')
+
+    def test_game_waits_unpauses_linux_shader_aot(self):
+        import fcntl
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import shader_aot
+        with tempfile.TemporaryDirectory(prefix='aot_locks_') as d:
+            game_fd = os.open(os.path.join(d, shader_aot.GAME_LOCK), os.O_RDWR | os.O_CREAT, 0o644)
+            waits_fd = os.open(os.path.join(d, shader_aot.GAME_WAITS), os.O_RDWR | os.O_CREAT, 0o644)
+            try:
+                fcntl.flock(game_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                with patch.object(shader_aot, 'PREP', SimpleNamespace(cache=d)):
+                    # Game running without waiting -> shader_aot pauses
+                    self.assertTrue(shader_aot.game_running(d))
+                    # Game holds game_waits.lock -> shader_aot must NOT pause (prevents deadlock)
+                    fcntl.flock(waits_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.assertFalse(shader_aot.game_running(d))
+            finally:
+                os.close(waits_fd)
+                os.close(game_fd)
