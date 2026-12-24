@@ -45,6 +45,7 @@ public sealed class Project
         _ => PathIn("build-linux", "ssbu")
     };
     public bool IsBuilt => File.Exists(GameExecutable);
+    public bool IsDragoon => File.Exists(Path.Combine(Path.GetDirectoryName(GameExecutable)!, "dragoon.txt"));
 
     // Mirrors runtime/config_folder.h, including the lobby file's migration exception.
     public string ConfigFile(string name) => ConfigFile(Root, name);

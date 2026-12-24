@@ -416,7 +416,7 @@ static int hex40(const char *t)
 static void load_version(void)
 {
     first_line("version.txt", version, sizeof version);
-    /* the recomp's sources: tools/source_version.txt "<commit> <date>" (a release ZIP and the updater write it); in a git
+    /* the OpenSmash sources: tools/source_version.txt "<commit> <date>" (a release ZIP and the updater write it); in a git
      * checkout (still "$Format..."), .git/HEAD's commit, or its branch's */
     char line[128];
     first_line("tools/source_version.txt", line, sizeof line);
@@ -1570,7 +1570,7 @@ static void build(void)
         }
         r = add(R_NONE, K_INFO, W_NONE, "Game version", "The game version this folder has (version.txt).");
         snprintf(r->value, sizeof r->value, "%s", version[0] ? version : "unknown (no version.txt)");
-        r = add(R_NONE, K_INFO, W_NONE, "OpenSmash (recomp)", "The OpenSmash commit this folder's sources are at, and its date (tools/source_version.txt).");
+        r = add(R_NONE, K_INFO, W_NONE, "OpenSmash", "The OpenSmash commit this folder's sources are at, and its date (tools/source_version.txt).");
         snprintf(r->value, sizeof r->value, "%s", source_version[0] ? source_version : "unknown");
         r = add(R_NONE, K_INFO, W_NONE, "Launcher", "The version of the OpenSmash launcher that started the game.");
         snprintf(r->value, sizeof r->value, "%s", launcher_version[0] ? launcher_version : "not started from the launcher");

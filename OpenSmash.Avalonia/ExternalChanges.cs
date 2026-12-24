@@ -55,7 +55,7 @@ public sealed partial class MainWindow
         if(!forPlay&&added.Length>0)return true;
         if(vanilla&&!full)return true;
         var waiting=vanilla?new List<string>():Surface.WaitingPlugins.ToList();
-        string why=full?PluginUpdateWhy(waiting,buildReason):PluginRefreshWhy(waiting,Surface.PluginRefreshReason);
+        string why=full?PluginUpdateWhy(waiting,buildReason,RequireProject().IsDragoon):PluginRefreshWhy(waiting,Surface.PluginRefreshReason,RequireProject().IsDragoon);
         if(why.Length==0){_dismissedPluginState="";return true;}
         string state=PluginPromptState();
         if(!forPlay&&!force&&_dismissedPluginState==state)return true;
@@ -75,7 +75,7 @@ public sealed partial class MainWindow
     {
         bool full=Surface.PluginBuildReason.Length>0;
         var waiting=Surface.WaitingPlugins.ToList();
-        string why=full?PluginUpdateWhy(waiting,Surface.PluginBuildReason):PluginRefreshWhy(waiting,Surface.PluginRefreshReason);
+        string why=full?PluginUpdateWhy(waiting,Surface.PluginBuildReason,RequireProject().IsDragoon):PluginRefreshWhy(waiting,Surface.PluginRefreshReason,RequireProject().IsDragoon);
         return RequireProject().Root+"\n"+full+"\n"+Surface.PluginBuildReason+"\n"+Surface.PluginRefreshReason+"\n"+why;
     }
     async Task AddPluginFiles()

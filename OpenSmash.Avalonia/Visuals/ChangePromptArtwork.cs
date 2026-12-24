@@ -55,25 +55,30 @@ public sealed partial class ClassicSurface
             }
             float pad = 32 * s;
             int count = _newMods.Count;
-            bool build = _newMods.Any(n => !ModHasPlugin(n));
+            bool build = _newMods.Any(n => ModHasPlugin(n));
+            bool dragoon = Project?.IsDragoon == true;
             ArtworkTheme.Label(g, count == 1 ? "NEW MOD FOUND" : "NEW MODS FOUND", FD(32 * s), A(ArtworkTheme.Text), mx + pad, my + 34 * s, 30 * s, 0.32f * s);
             string names = string.Join(", ", _newMods.Take(4));
             if (count > 4) names += $" and {count - 4} more";
-            string body = count == 1
-                ? $"{names} was dropped straight into the mods folder, so OpenSmash has not built its plugin yet."
-                : $"{names} were dropped straight into the mods folder, so OpenSmash has not built their plugins yet.";
-            body += " This must be done now: leaving it unbuilt breaks the rest of your mods.";
+            string body;
             if (build)
-                body += count == 1
-                    ? " Build the plugin now so the game loads it. Only the plugin is built, not the whole game."
-                    : " Build the plugins now so the game loads them. Only the plugins are built, not the whole game.";
+            {
+                string verb = dragoon ? "prepared" : "built";
+                body = count == 1
+                    ? $"{names} was dropped straight into the mods folder, so OpenSmash has not {verb} its plugin yet. This must be done now: leaving it un{verb} breaks the rest of your mods. {(dragoon ? "Prepare the plugin now so the game loads it. Only the plugin is prepared, not the whole game." : "Build the plugin now so the game loads it. Only the plugin is built, not the whole game.")}"
+                    : $"{names} were dropped straight into the mods folder, so OpenSmash has not {verb} their plugins yet. This must be done now: leaving them un{verb} breaks the rest of your mods. {(dragoon ? "Prepare the plugins now so the game loads them. Only the plugins are prepared, not the whole game." : "Build the plugins now so the game loads them. Only the plugins are built, not the whole game.")}";
+            }
             else
-                body += count == 1 ? " Add it now so the game loads it." : " Add them now so the game loads them.";
+            {
+                body = count == 1
+                    ? $"{names} was dropped straight into the mods folder, so OpenSmash has not added it yet. Add it now so the game loads it."
+                    : $"{names} were dropped straight into the mods folder, so OpenSmash has not added them yet. Add them now so the game loads them.";
+            }
             ArtworkTheme.DrawWrapped(g, body, FB(15 * s), A(ArtworkTheme.Muted), mx + pad, my + 84 * s, mw - pad * 2, 130 * s);
             float bh = 46 * s, by = my + mh - bh - 28 * s;
             float wBuild = 260 * s;
             float xBuild = mx + (mw - wBuild) / 2;
-            ArtworkTheme.ButtonAnimated(g, build ? "BUILD PLUGIN" : "ADD MOD", xBuild, by, wBuild, bh, s, true, Hov("newmods:build", _hover == "newmods:build"), true, 13 * s, _alpha, press: Press("newmods:build"));
+            ArtworkTheme.ButtonAnimated(g, build ? (dragoon ? "PREPARE PLUGIN" : "BUILD PLUGIN") : "ADD MOD", xBuild, by, wBuild, bh, s, true, Hov("newmods:build", _hover == "newmods:build"), true, 13 * s, _alpha, press: Press("newmods:build"));
             AddHit("newmods:build", xBuild, by, wBuild, bh);
             PopFade(g, st);
         }
@@ -95,8 +100,16 @@ public sealed partial class ClassicSurface
             }
             float pad = 32 * s;
             ArtworkTheme.Label(g, "REBUILD PLUGINS", FD(32 * s), A(ArtworkTheme.Text), mx + pad, my + 34 * s, 30 * s, 0.32f * s);
-            ArtworkTheme.DrawWrapped(g, "REFRESH PLUGIN rebuilds only the mod plugins' DLLs. The game program stays as it is. Use it when a moveset or plugin file changed.", FB(14.5f * s), A(ArtworkTheme.Muted), mx + pad, my + 84 * s, mw - pad * 2, 56 * s);
-            ArtworkTheme.DrawWrapped(g, "UPDATE PLUGINS rebuilds the plugins and relinks the game program too. Needed when a mod hooks a function, patches the game's code, or adds a community plugin.", FB(14.5f * s), A(ArtworkTheme.Muted), mx + pad, my + 148 * s, mw - pad * 2, 64 * s);
+            if (Project?.IsDragoon == true)
+            {
+                ArtworkTheme.DrawWrapped(g, "REFRESH PLUGIN prepares only the mod plugins' module tables. The game program stays as it is. Use it when a moveset or plugin file changed.", FB(14.5f * s), A(ArtworkTheme.Muted), mx + pad, my + 84 * s, mw - pad * 2, 56 * s);
+                ArtworkTheme.DrawWrapped(g, "UPDATE PLUGINS prepares the plugins and rebuilds the game program if the runtime or community plugins changed. Function hooks, inline hooks, and code patches work at once.", FB(14.5f * s), A(ArtworkTheme.Muted), mx + pad, my + 148 * s, mw - pad * 2, 64 * s);
+            }
+            else
+            {
+                ArtworkTheme.DrawWrapped(g, "REFRESH PLUGIN rebuilds only the mod plugins' DLLs. The game program stays as it is. Use it when a moveset or plugin file changed.", FB(14.5f * s), A(ArtworkTheme.Muted), mx + pad, my + 84 * s, mw - pad * 2, 56 * s);
+                ArtworkTheme.DrawWrapped(g, "UPDATE PLUGINS rebuilds the plugins and relinks the game program too. Needed when a mod hooks a function, patches the game's code, or adds a community plugin.", FB(14.5f * s), A(ArtworkTheme.Muted), mx + pad, my + 148 * s, mw - pad * 2, 64 * s);
+            }
             float bh = 46 * s, by = my + mh - bh - 28 * s, gap = 12 * s;
             float wUp = 190 * s, wRef = 190 * s, wCancel = 120 * s;
             float xUp = mx + mw - pad - wUp;

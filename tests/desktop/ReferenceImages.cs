@@ -29,7 +29,7 @@ static class ReferenceImages
             if(reference.StartsWith("settings")&&x>=828&&x<1024&&y>=202&&y<246)continue;
             // Update adds BUILD GAME + LAUNCHER at the left of the button row, moving CHECK FOR UPDATE beside it.
             if(reference=="settings-update"&&x>=136&&x<660&&y>=650&&y<712)continue;
-            // The versions line (LAUNCHER / RECOMP / GAME: OpenSmash.Core.VersionInfo) above it, in the card's empty space.
+            // The versions line (LAUNCHER / OPENSMASH / GAME: OpenSmash.Core.VersionInfo) above it, in the card's empty space.
             if(reference=="settings-update"&&x>=136&&x<900&&y>=580&&y<650)continue;   // (0.6.0: 18 px higher, off the buttons)
             // Windows appends the Advanced tab (rooms: RoomsArtwork.cs) after them.
             if(reference.StartsWith("settings")&&x>=1024&&x<1340&&y>=202&&y<246)continue;

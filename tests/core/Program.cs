@@ -472,7 +472,7 @@ static class Program
         {   // the versions the launchers and the game's Esc menu show (VersionInfo)
             string vr = Path.Combine(Path.GetTempPath(), "os-core-version-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(Path.Combine(vr, "tools"));
-            Check(VersionInfo.Line(vr) == "LAUNCHER 0.5.0-test   ·   RECOMP ?   ·   GAME ?", "versions unknown: " + VersionInfo.Line(vr));
+            Check(VersionInfo.Line(vr) == "LAUNCHER 0.5.0-test   ·   OPENSMASH ?   ·   GAME ?", "versions unknown: " + VersionInfo.Line(vr));
             File.WriteAllText(Path.Combine(vr, "tools", "source_version.txt"), "$Format:%H %cs$\n");
             Directory.CreateDirectory(Path.Combine(vr, ".git", "refs", "heads"));
             File.WriteAllText(Path.Combine(vr, ".git", "HEAD"), "ref: refs/heads/main\n");
@@ -480,7 +480,7 @@ static class Program
             Check(VersionInfo.Source(vr) == "abcdef0 (git, main)", "a git checkout's branch head: " + VersionInfo.Source(vr));
             File.WriteAllText(Path.Combine(vr, "tools", "source_version.txt"), "f3a7466e0123456789abcdef0123456789abcdef 2026-11-24\n");
             File.WriteAllText(Path.Combine(vr, "version.txt"), "13.0.5\n# game version\n");
-            Check(VersionInfo.Line(vr) == "LAUNCHER 0.5.0-test   ·   RECOMP f3a7466 2026-11-24   ·   GAME 13.0.5", "versions: " + VersionInfo.Line(vr));
+            Check(VersionInfo.Line(vr) == "LAUNCHER 0.5.0-test   ·   OPENSMASH f3a7466 2026-11-24   ·   GAME 13.0.5", "versions: " + VersionInfo.Line(vr));
             Directory.Delete(vr, true);
         }
 

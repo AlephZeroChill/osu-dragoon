@@ -1372,7 +1372,7 @@ def build(tree, jobs, log=print, again=True):
             src = os.path.join(exefs, mod) if mod in ("main", "subsdk0", "sdk") else os.path.join(tree, "dump", "nro", mod + ".nro")
             out = os.path.join(tree, "build", mod) if mod in ("main", "subsdk0", "sdk") else os.path.join(tree, "build", "nro", mod)
             recomp_stream(Paths(tree), log, "build", src, "--out", out, "--jobs", str(jobs))
-        log(f"linking the game once ({reason})")
+        log(f"{'preparing the game' if dragoon().built_with_it(tree) else 'linking the game once'} ({reason})")
         for cmd in link_commands(tree, jobs):
             log(" ".join(cmd))
             rc = run_logged(cmd, log, later=PROBE)
@@ -1428,11 +1428,12 @@ def plugin_refresh_reason(tree):
             for s in plugin_state(tree, n, mods.plugins(os.path.join(t.mods, n))):
                 if s["module"]:
                     if not s["built"]:
-                        return f"{n}'s plugin isn't translated yet"
+                        return f"{n}'s plugin isn't {'prepared' if is_dragoon else 'translated'} yet"
                 elif s["built"] is None:
-                    return f"{n}'s plugin isn't recompiled yet"
+                    return f"{n}'s plugin isn't {'prepared' if is_dragoon else 'recompiled'} yet"
     return None
 
+    is_dragoon = dragoon().built_with_it(tree)
 
 def needs_build(tree):
     """Why the game's program needs building again, or None: it's missing, a file that goes into it
