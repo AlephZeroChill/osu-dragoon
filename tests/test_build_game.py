@@ -165,6 +165,16 @@ class BuildStepsTests(unittest.TestCase):
                 self.ns['build'](self.args)
             self.assertIn('AVX2', str(e.exception))
 
+    def test_mods_read_the_game_from_where_it_is_now(self):
+        """The game's files were moved: tools/mods.py's copy of romfs.cfg follows, if there is one."""
+        vanilla = self.cfg.parent / 'romfs_vanilla.cfg'
+        self.ns.update(romfs_cfg_ok=lambda cfg: False, write_romfs_cfg=lambda *_: self.cfg.write_text('/new/game.nsp\n0\n'))
+        self.ns['build'](self.args)
+        self.assertFalse(vanilla.exists())
+        vanilla.write_text('/old/game.nsp\n0\n')
+        self.ns['build'](self.args)
+        self.assertEqual(vanilla.read_text(), '/new/game.nsp\n0\n')
+
     def test_compiler_downloaded_while_the_game_files_are_prepared(self):
         # no compiler: step 1 hands back the download, started once the packages are in (step 2),
         # running through the game-file steps, waited for at step 9 (also with --prepare-only)

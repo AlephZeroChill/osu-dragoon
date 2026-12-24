@@ -250,11 +250,18 @@ public sealed partial class MainWindow : Window
         catch(Exception error){Surface.ReceiveInstallLine("ERROR: "+error.Message);}
         finally{_shaderPriority=null;_installerInput=null;_installerCancel.Dispose();_installerCancel=null;Surface.EndInstall(exit);if(exit!=0&&exit!=130&&!_closeAfterInstall)ReportInstallStop(p,exit);Surface.SetProject(p);if(_closeAfterInstall)Close();}
     }
+    bool GameFilesMoved(Project p)
+    {
+        if(p.MovedGameFile is not string file)return false;
+        Surface.Confirm("YOUR GAME FILES HAVE MOVED",$"OpenSmash reads the game from {Path.GetFileName(file)}, and it is no longer in {Path.GetDirectoryName(file)}.\n\nConnect the drive it is on, or run the setup again with the folder it is in now.",
+            ()=>Surface.Navigate("setup"),"OPEN SETUP");
+        return true;
+    }
     async Task Play()
     {
         if(Surface.RoomGameRunning){Surface.Navigate("rooms");return;}   // rooms: the room session owns the game
         var p=RequireProject();if(!p.IsBuilt||Surface.GameRunning||Surface.IsInstalling||Surface.ModsRunning||Surface.OperationRunning)return;
-        if(_playPreflight||_checkingChanges||Surface.HasPrompt)return;
+        if(_playPreflight||_checkingChanges||Surface.HasPrompt||GameFilesMoved(p))return;
         bool withHdr=Surface.LaunchMode=="hdr";
         _playPreflight=true;
         try

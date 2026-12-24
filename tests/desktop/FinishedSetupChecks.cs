@@ -63,6 +63,20 @@ static class FinishedSetupChecks
         Check(p.IsBuilt, "ready once its modules and its data are there");
         Draw("done");
 
+        // the game is read from the player's own file: Play says so when that is gone, and leads back to the setup
+        string game = Path.Combine(files, "my game.nsp"); File.WriteAllText(game, "fixture");
+        File.WriteAllText(p.PathIn("dump", "modules", "romfs.cfg"), game + "\n123456\n");
+        Check(p.MovedGameFile == null, "the game's file is where it was");
+        File.Delete(game); surface.Navigate("home");
+        ((Task)typeof(MainWindow).GetMethod("Play", inside)!.Invoke(window, null)!).GetAwaiter().GetResult();
+        Check(surface.HasPrompt && !surface.GameRunning, "Play doesn't start without it");
+        Draw("moved");
+        surface.Activate("modal:no");
+        ((Task)typeof(MainWindow).GetMethod("CompileShaders", inside)!.Invoke(window, ["low"])!).GetAwaiter().GetResult();
+        Check(surface.HasPrompt, "nor are shaders prepared without it");
+        surface.Activate("modal:yes");
+        Check(surface.IsInstaller && !surface.HasPrompt, "it opens the setup");
+
         // it came as a package: GitHub's releases are the recompiled game's, and must not replace it
         var check = (Task)typeof(MainWindow).GetMethod("CheckUpdates", inside)!.Invoke(window, [true])!;
         Check(check.IsCompletedSuccessfully && (string)typeof(MainWindow).GetField("_updateStatus", inside)!.GetValue(window)! == "uptodate", "no update from the recompiled game's releases");

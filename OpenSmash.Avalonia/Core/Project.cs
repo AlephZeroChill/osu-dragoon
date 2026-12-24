@@ -46,6 +46,16 @@ public sealed class Project
     };
     public bool IsBuilt => File.Exists(GameExecutable)
         && (!IsFinished || File.Exists(PathIn("dump", "modules", "modules.txt")) && File.Exists(PathIn("dump", "modules", "romfs.cfg")));
+    /// <summary>One of the player's own files that the game's data is read from in place, when it isn't there any more.</summary>
+    public string? MovedGameFile
+    {
+        get
+        {
+            string cfg = PathIn("dump", "modules", "romfs.cfg");
+            return !File.Exists(cfg) ? null : File.ReadLines(cfg).Select(line => line.Trim())
+                .FirstOrDefault(line => line.Length > 2 && Path.IsPathRooted(line) && !File.Exists(line));   // (the others: a word, an offset)
+        }
+    }
     /// <summary>The program came finished in a package (tools/dragoon.py shipped): setup only reads the player's game
     /// files, and until it has, the game is not ready although its program is there.</summary>
     public bool IsFinished => IsDragoon && File.Exists(Path.Combine(Path.GetDirectoryName(GameExecutable)!, "shipped.txt"));

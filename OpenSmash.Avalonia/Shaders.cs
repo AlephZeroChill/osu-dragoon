@@ -54,7 +54,8 @@ public sealed partial class MainWindow
     {
         if(_shaderCancel!=null||_closed)return;
         if(_project?.IsBuilt!=true){Surface.Alert("BUILD THE GAME FIRST","Finish installing the game before compiling shaders.");return;}
-        var p=RequireProject();using var cancel=new CancellationTokenSource();_shaderCancel=cancel;Surface.ShaderActivity(true);
+        var p=RequireProject();if(GameFilesMoved(p))return;
+        using var cancel=new CancellationTokenSource();_shaderCancel=cancel;Surface.ShaderActivity(true);
         try
         {
             int exit=await ProcessRunner.Run(new Command(p.Python,[p.PathIn("tools","shader_aot.py"),"--priority",priority,..(ShadersCompiled()&&WarmPending()?new[]{"--warm-only"}:[])],p.Root),

@@ -1778,6 +1778,9 @@ def build(a):
         if os.path.exists(cfg):
             log(f"  {cfg} reads a file that is not there any more: setting it again")
         write_romfs_cfg(game, keys, the_program)
+        kept = os.path.join(MODULES, "romfs_vanilla.cfg")   # (tools/mods.py's copy, which names the files that are gone)
+        if os.path.exists(kept):
+            shutil.copyfile(cfg, kept)
     check_game_data(cfg, game or saved.get("game"))
 
     step("dlc")
@@ -1815,14 +1818,14 @@ def build(a):
         raise Failed(nro_repair.message(still))
     write_version()
 
-    exe = os.path.relpath(EXE, ROOT)
-    if MACOS:   # (the app the program is in)
-        exe = os.path.relpath(os.path.dirname(os.path.dirname(os.path.dirname(EXE))), ROOT)
     if ready_made:
         finish_setup(a, step)
         online_files(log)
         log("\nDone: the game is ready.")
         return
+    exe = os.path.relpath(EXE, ROOT)
+    if MACOS:   # (the app the program is in)
+        exe = os.path.relpath(os.path.dirname(os.path.dirname(os.path.dirname(EXE))), ROOT)
     step("build", f" ({exe})")
     if compiler:
         compiler.finish()

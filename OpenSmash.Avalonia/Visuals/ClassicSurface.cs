@@ -429,7 +429,7 @@ public sealed partial class ClassicSurface : Control
         UpdateNativeControls();InvalidateVisual();
     }
     public void Alert(string title,string message) { _modal=new Prompt{Title=title,Body=message};UpdateNativeControls();InvalidateVisual(); }
-    public void Confirm(string title,string message,Action yes) { _modal=new Prompt{Title=title,Body=message,Yes="YES",No="CANCEL",OnYes=yes};UpdateNativeControls();InvalidateVisual(); }
+    public void Confirm(string title,string message,Action yes,string label="YES") { _modal=new Prompt{Title=title,Body=message,Yes=label,No="CANCEL",OnYes=yes};UpdateNativeControls();InvalidateVisual(); }
     public void BeginInstall()
     {
         ResetSteps();_running=true;_succeeded=false;_jobStart=DateTime.Now;_view="build";IsInstaller=true;_log.Clear();_status=Finished?"Reading your game files…":"Working… this can take from 30 minutes to a few hours.";UpdateNativeControls();InvalidateVisual();
