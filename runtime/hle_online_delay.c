@@ -658,15 +658,15 @@ HLE_WRAP(71016d7730) {
          * Quickplay: 0 on both games, as it should) and main+0x52c51b6; the gathering's owner and host in the NEX store
          * are the arena's maker, as the game expects. While
          * rollback plays the fight its link hears the other game every frame and says when it is gone (net_gone_check),
-         * so the check is marked as already said (+0x3f), through the results to the step's own end (state 5 or 6:
-         * "over" is asked in the results, above), and put back then. SSBU_RB_QUIET_CHECK=1: left on.) */
+         * so the check is marked as already said (+0x3f), through the results and state 5's wind-down (main+0x16d7784
+         * still runs main+0x16cf320 in state 5; only state >= 6 skips it), and put back at state 6. SSBU_RB_QUIET_CHECK=1: left on.) */
         int rb_online_match_now(void);
         static int keep = -1, marked;
         static u64 marked_self;
         static u8 was;
         if (keep < 0) { const char *e = getenv("SSBU_RB_QUIET_CHECK"); keep = e && *e == '1'; }
         int now = rb_online_match_now() > 0;
-        if (marked && (state > 4 || self != marked_self || (state < 4 && !now))) {   /* (kept through the results: "over" is asked there, below the fight) */
+        if (marked && (state > 5 || self != marked_self || (state < 4 && !now))) {   /* (kept through state 5: main+0x16cf320 still runs there) */
             if (self == marked_self) st8(self + 0x3F, was);
             marked = 0;
             fprintf(stderr, "[net] online step: the game's quiet check back (state %u)\n", state);

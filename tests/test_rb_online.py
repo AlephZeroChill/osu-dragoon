@@ -161,6 +161,12 @@ class OnlineMatch(unittest.TestCase):
         self.assertIn('u32 slack = MS.limit / 16 > 600 ? MS.limit / 16 : 600;', core)
         self.assertIn('if (lf + slack >= MS.limit && (MS.stock_start == 0 || (read && alive >= 2))) timeout = 1;', core)
 
+    def test_quiet_check_kept_through_state_5(self):
+        # (state 4 and state 5 share main+0x16d7784 which calls main+0x16cf320; restoring +0x3F at state 5
+        # triggered the 31 s quiet check and queued Pia -989 0.02 s after the fight ended)
+        step = src('hle_online_delay.c')
+        self.assertIn('if (marked && (state > 5 || self != marked_self || (state < 4 && !now)))', step)
+
     def test_net_sim_on_the_relay_link(self):
         relay = src('hle_rb_relay.c')
         self.assertIn('getenv("SSBU_NET_SIM")', relay)
