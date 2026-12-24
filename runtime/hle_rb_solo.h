@@ -72,6 +72,9 @@ static struct {
     long long waits, waits_s, rolled, frames, refused; int deep_s, waiting;
     double t0, t_line, stood_t0, stood_ms; long long shown;   /* (stood_ms: how long it stood still in all) */
     volatile int trip[16];                   /* (ms, -1 not known: solo_ping_view) */
+    double trip_est[16];                     /* host-side smoothed RTT (ms, <= 0: unknown), immune to rollback rewinds */
+    double last_load_ms, wait_end_ms;        /* last rollback load, and last time SO.waiting cleared */
+    u32 sync_last_used; int sync_stale;      /* newest remote `used` seen by solo_sync, and frames since it moved */
     FILE *trace;                             /* (SSBU_RB_SOLO_TRACE: per-frame pace trace for replay) */
     int ab_sec, ab_mode, ab_seg;             /* (SSBU_RB_SOLO_AB: in-match ABBA toggle between patched and solo_sync) */
     u32 ab_t0; long long ab_rb0, ab_w0, ab_co0, ab_d11_0;
@@ -219,6 +222,7 @@ static int solo_idle_fight(void) {
     u64 self = solo_step_object();
     return !SO.saw_match && !online_gn_match_now() && (!self || ld8(self + 98) != 4);
 }
+static double solo_trip_raw(int station);
 static double solo_trip(int station);
 static int solo_delay_target(int set) {
     double trip = -1;
@@ -265,6 +269,12 @@ static int solo_begin(void) {
     /* the own delay: the menu's number, or 2; more where the round trip leaves more than 4 frames to guess (6 with the
      * menu's), the game's delay and a frame and a half to spare taken off (solo_pace) */
     u32 worst = ld32(self + 20); float trip; memcpy(&trip, &worst, 4);
+    for (int s = 0; s < 16; s++) SO.trip_est[s] = solo_trip_raw(s);
+    for (int i = 0; i < SO.n; i++) {
+        int s = SO.station[i];
+        if (s != SO.own_station && s >= 0 && s < 16 && SO.trip_est[s] <= 0 && trip > 0 && trip < 2000) SO.trip_est[s] = trip;
+    }
+    SO.last_load_ms = 0; SO.wait_end_ms = 0; SO.sync_last_used = 0; SO.sync_stale = 0;
     int set = online_delay_setting();
     const char *ev = getenv("SSBU_RB_OWN_DELAY");
     if (ev && *ev) set = *ev >= '0' && *ev <= '9' ? atoi(ev) : -1;
@@ -373,7 +383,7 @@ int rb_solo_release(Cpu *c, GuestFn *orig) {
     if (!(solo_live || SO.tail) || self != SO.self || !pc) return 0;
     u8 check = ld8(self + 56);
     u16 late = ld16(self + 0x40000 + 40624);
-    if (solo_live && solo_loaded) { solo_loaded = 0; solo_refill(self); }
+    if (solo_live && solo_loaded) { solo_loaded = 0; SO.last_load_ms = now_ms(); solo_refill(self); }
     st8(self + 56, 0);   /* (the frame's check is not known yet: solo_checks) */
     u16 want = (u16)(SO.base + solo_done + 2);
     for (int k = 0; k < 4; k++) {
@@ -444,7 +454,7 @@ int rb_solo_handler(Cpu *c) {
             c->x[0] = 0;
             return 1;
         }
-        if (SO.waiting) SO.stood_ms += now_ms() - SO.stood_t0;
+        if (SO.waiting) { double t = now_ms(); SO.stood_ms += t - SO.stood_t0; SO.wait_end_ms = t; }
         SO.waiting = 0;
         u32 low = net_remote_low();
         int deep = (int)(solo_done + 1 - low);
@@ -581,9 +591,32 @@ static void solo_checks(u64 self) {
  * This game's place against the others: how early its pads are there, in frames (SO.early). Less than SO_SPARE and what the
  * jitter asks for: a little faster. More, while the others' pads come too late here: a little slower, so that less is
  * guessed. After a change only pads sent since count (SO.mark). */
-static double solo_trip(int station) {
+static double solo_trip_raw(int station) {
     u32 w = ld32(SO.self + SO_STATION * (u64)station + 38748); float ms; memcpy(&ms, &w, 4);
     return ms > 0 && ms < 5000 ? ms : -1;
+}
+static double solo_trip(int station) {
+    if (station >= 0 && station < 16 && SO.trip_est[station] > 0) return SO.trip_est[station];
+    return solo_trip_raw(station);
+}
+/* (solo_frame, once a refresh) Track the lockstep's RTT on the host side so rollback rewinds or stalls collapsing +38748
+ * toward 0 do not break solo_sync's early estimate or turn the ping overlay into 0 ms. */
+static void solo_trip_update(void) {
+    double t = now_ms();
+    int no_wait = !SO.waiting && (SO.wait_end_ms == 0 || t - SO.wait_end_ms > 1000.0);
+    int clean = no_wait && (SO.last_load_ms == 0 || t - SO.last_load_ms > 1000.0);
+    for (int i = 0; i < SO.n; i++) {
+        int s = SO.station[i];
+        if (SO.nth[i] || s == SO.own_station || s < 0 || s >= 16 || rbn_gone_after(i)) continue;
+        double raw = solo_trip_raw(s);
+        if (raw <= 0) continue;
+        double est = SO.trip_est[s];
+        if (est <= 0) { SO.trip_est[s] = raw; continue; }
+        if (!no_wait) continue;
+        if (raw >= est) { SO.trip_est[s] = est + (raw - est) * (clean ? 0.05 : 0.02); continue; }
+        if (!clean) continue;   /* (a drop right after a rollback is almost always a rewound lockstep timestamp) */
+        SO.trip_est[s] = est + (raw - est) * (raw < est * 0.6 ? 0.01 : 0.05);
+    }
 }
 static void solo_look(u32 key) {
     double over = 1e9, raw = 1e9;
@@ -637,8 +670,17 @@ static int solo_sync_wanted(void) {
     return SO.ab_sec > 0 ? SO.ab_mode : on;
 }
 static void solo_sync(u32 key) {
-    double least = solo_sync_early(NULL, NULL);
+    u32 used = 0;
+    double least = solo_sync_early(&used, NULL);
     if (least > 1e8) return;
+    if (SO.waiting || (SO.wait_end_ms > 0 && now_ms() - SO.wait_end_ms < 500.0)) {
+        solo_ts_n = 0; SO.sync_last_used = used; SO.sync_stale = 0; return;
+    }
+    if (used == SO.sync_last_used) {
+        if (++SO.sync_stale >= 10) { solo_ts_n = 0; return; }   /* (peer stalled: don't throttle on a frozen `used`) */
+    } else {
+        SO.sync_last_used = used; SO.sync_stale = 0;
+    }
     static int env = -1, win; static double gain, target;
     if (env < 0) {
         const char *e = getenv("SSBU_RB_SOLO_TS");
@@ -757,6 +799,7 @@ static void solo_delay_poll(u32 key) {
 }
 /* (net_step) a frame shown is saved: the pace, a line a second, and an event of another thread that waits for real pads */
 static void solo_frame(u32 key) {
+    solo_trip_update();
     solo_delay_poll(key);
     solo_pace(key);
     SO.hold_io = io_on && io_want && !io_confirmed(key + 1);
@@ -767,7 +810,7 @@ static void solo_frame(u32 key) {
                 S.frames, key, now_ms() - SO.t_line, (i16)((u16)(SO.base + key + 1) - ld16(SO.self + 2)), SO.deep_s, net_rollbacks, SO.waits, SO.waits_s, SO.e, SO.early, SO.jitter, SO.here, SO.turn, SO.cmp_ok, SO.cmp_bad,
                 (long long)solo_packets_on, rb_save_count ? rb_save_parts[3] / (double)rb_save_count : 0.0, rb_load_count ? rb_load_parts[5] / (double)rb_load_count : 0.0);
         SO.waits_s = 0; SO.deep_s = 0; SO.t_line = now_ms();
-        for (int s = 0; s < 16; s++) SO.trip[s] = (int)(solo_trip(s) + 0.5);
+        for (int s = 0; s < 16; s++) { double tr = solo_trip(s); SO.trip[s] = tr > 0 ? (int)(tr + 0.5) : -1; }
         memset(rb_load_parts, 0, sizeof rb_load_parts); rb_load_count = 0;
         memset(rb_save_parts, 0, sizeof rb_save_parts); rb_save_count = 0; rb_save_gpu_pages = rb_save_gpu_overrun = 0; rb_gdef_saves = rb_gdef_inline = rb_gdef_pages = 0; rb_gdef_wait_ms = 0;
     }

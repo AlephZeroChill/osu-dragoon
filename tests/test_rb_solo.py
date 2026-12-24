@@ -96,6 +96,21 @@ class SoloTests(unittest.TestCase):
             totals.append(solo[0])
         self.assertLess(sum(totals) / len(totals), 180, f'mean rollbacks {sum(totals)/len(totals):.1f}: {totals}')
 
+    def test_corrupted_lockstep_rtt_does_not_throttle(self):
+        # Smash's in-memory lockstep RTT (+38748) can collapse to 16 ms or 0 ms across rollback loads;
+        # solo_trip_update() must keep the host-side RTT estimate so solo_sync doesn't falsely throttle
+        # to ~53 fps or show 0 ms on the ping overlay.
+        for bad_ms in ('16.67', '0'):
+            with self.subTest(bad_ms=bad_ms):
+                code, out, solo = self.run_one(60, 5, 0, 6, 2, 2, 'solo', seed=7, extra_env={'CORRUPT_TRIP': bad_ms})
+                self.assertEqual(code, 0, out)
+                self.assertEqual(solo[1], 0, out)
+                self.assertEqual(solo[2], 0, out)
+                self.assertGreater(solo[3], 99.5, out)
+                m = re.search(r'trip (-?\d+)', out)
+                self.assertIsNotNone(m, out)
+                self.assertGreater(int(m[1]), 90, out)
+
     def test_the_test_can_fail(self):
         for bug in ('packets', 'pads', 'checks', 'end'):
             with self.subTest(bug=bug):

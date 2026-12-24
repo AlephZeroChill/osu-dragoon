@@ -1520,7 +1520,10 @@ static void system_call(Cpu *c, u32 n) {
                 while (kwait(me, deadline)) {}
                 LeaveCriticalSection(&klock);
             } else sleep_ns(x[0]);
-        } else SwitchToThread();
+        } else {
+            if (rb_hold) { EnterCriticalSection(&klock); rb_park(me); LeaveCriticalSection(&klock); }
+            SwitchToThread();
+        }
         return;
     case 0x10:                                           /* GetCurrentProcessorNumber (see "priorities and cores") */
         x[0] = core_masks ? (u32)__atomic_load_n(&me->processor, __ATOMIC_RELAXED) : 0;

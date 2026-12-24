@@ -77,8 +77,11 @@ class OnlineMatch(unittest.TestCase):
         self.assertIn('if (c && kernel_rb_park_guest(NULL)) {', net)
         self.assertIn('kernel_rb_park_guest(c->thread);', net)
         self.assertIn('if (!kernel_rb_wake_hook) kernel_rb_wake_hook = net_wake;', net, 'a hold wakes the poll')
+        self.assertIn('net_park_if_held(c);', net, 'socket calls park on entry even when queued datagrams are ready')
         self.assertIn('if (kernel_rb_wake_hook) kernel_rb_wake_hook();', kernel)
         self.assertIn('int kernel_rb_park_guest(void *kthread) {', kernel)
+        self.assertIn('if (rb_hold) { EnterCriticalSection(&klock); rb_park(me); LeaveCriticalSection(&klock); }', kernel,
+                      'svcSleepThread(0) yields park during a hold')
 
     def test_sockets_through_a_load(self):
         net, online, state = src('hle_net.c'), src('hle_online.c'), src('hle_rb_state.c')

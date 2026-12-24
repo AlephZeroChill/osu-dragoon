@@ -343,17 +343,39 @@ static int hold(void *self, u32 *n) {
     if (rt_marks) mk_awake(1);
 #endif
     *n = others(self);
-    double t0 = now_ms();
+    double t0 = now_ms(), t_snap = 0;
     double limit = rb_park_quick_ms > 0 ? rb_park_quick_ms : park_limit_ms;
+    u64 slow_id[8]; u32 slow_n = 0;
     while (stopped_now(self) < *n) {
-        if (!woken && now_ms() - t0 > 0.03) { woken = 1; kernel_rb_wake_all(); }   /* (one that sleeps elsewhere: in the network's waits, or since before there were saves) */
-        if (now_ms() - t0 > limit) {
+        double dt = now_ms() - t0;
+        if (!woken && dt > 0.03) { woken = 1; kernel_rb_wake_all(); }   /* (one that sleeps elsewhere: in the network's waits, or since before there were saves) */
+        if (!slow_n && dt > 5.0 && rb_park_quick_ms <= 0) {
+            static void *kt[64]; static u64 id[64], entry[64]; static unsigned long tid[64];
+            u32 m = kernel_rb_list(self, kt, id, entry, tid, 64);
+            for (u32 i = 0; i < m && slow_n < 8; i++) {
+                int parked = 0;
+                for (LONG r = 0; r < nrecs; r++) if (recs[r]->kthread == kt[i] && (recs[r]->stopped || recs[r]->in_park)) { parked = 1; break; }
+                if (!parked) slow_id[slow_n++] = id[i];
+            }
+            t_snap = dt;
+        }
+        if (dt > limit) {
             if (rb_park_quick_ms <= 0) fprintf(stderr, "[rb] hold: %u of %u threads parked within %.0f ms: not now\n", stopped_now(self), *n, limit);
             if (limit >= 50 || hold_report_short) hold_report(self);
             release();
             return 0;
         }
         SwitchToThread();
+    }
+    if (slow_n) {
+        static double last_slow;
+        double now = now_ms();
+        if (now - last_slow > 2000.0) {
+            last_slow = now;
+            char list[128] = ""; size_t k = 0;
+            for (u32 i = 0; i < slow_n && k < sizeof list - 16; i++) k += (size_t)snprintf(list + k, sizeof list - k, "%s#%llu", i ? ", " : "", slow_id[i]);
+            fprintf(stderr, "[rb] slow hold: %.1f ms (at %.1f ms still running: %s)\n", now - t0, t_snap, list);
+        }
     }
 #ifdef SSBU_DRAGOON
     if (rt_marks) mk_early_end();

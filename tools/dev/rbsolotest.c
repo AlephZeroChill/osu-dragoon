@@ -235,6 +235,13 @@ static void net_rollback(Cpu *c, u64 frame, u32 key, u32 m) {
     memcpy(M, &kept[best].m, sizeof *M);
     for (int i = 0; i < KEPT; i++) if (kept[i].key > kept[best].key) kept[i].live = 0;
     solo_done = kept[best].key; solo_loaded = 1; rb_fast = (int)(key - solo_done); net_rollbacks++; net_depth[rb_fast & 15]++; loads++;
+    {   /* (CORRUPT_TRIP=<ms>: simulate Smash's lockstep RTT at +38748 collapsing on a rollback load) */
+        const char *ct = getenv("CORRUPT_TRIP");
+        if (ct && *ct) {
+            float ms = (float)atof(ct);
+            for (int s = 1; s < games; s++) memcpy(at_(SELF + 16344ull * (u64)s + 38748, 4), &ms, 4);
+        }
+    }
     longjmp(back, 1);
 }
 static int fight_flag(void) { u32 f = ld32(TOY + 8); return f >= GO && !ld32(TOY + 12); }
@@ -329,8 +336,8 @@ int main(int argc, char **argv) {
     if (!lockstep_only && dropped) { printf("%s: FAILED: the others dropped %ld packets numbered as older ones\n", mode, dropped); return 1; }
     double speed = t_over > t_go ? (fight_len - 300) * 1000.0 / 60 / (t_over - t_go) * 100 : 0;
     long theirs = 0; for (int i = 1; i < games; i++) theirs += fight_waits[i];
-    printf("%s: frames run %u %u, first different %u, checks alike %lld different %lld, rollbacks %ld, stood still %ld, the others %ld, speed %.2f %%, own delay %d, packets dropped %ld, deep6plus %lld\n",
-           mode, ran[0], ran[1], bad, SO.cmp_ok, SO.cmp_bad, loads, fight_waits[0], theirs, speed, SO.e, dropped, net_depth[6] + net_depth[7] + net_depth[8]);
+    printf("%s: frames run %u %u, first different %u, checks alike %lld different %lld, rollbacks %ld, stood still %ld, the others %ld, speed %.2f %%, own delay %d, packets dropped %ld, deep6plus %lld, trip %d\n",
+           mode, ran[0], ran[1], bad, SO.cmp_ok, SO.cmp_bad, loads, fight_waits[0], theirs, speed, SO.e, dropped, net_depth[6] + net_depth[7] + net_depth[8], SO.trip[1]);
     if (ran[0] < TOTAL || ran[1] < TOTAL) { puts("FAILED: the games did not get to the end"); return 1; }
     if (bad) { puts("FAILED: the games went apart"); return 1; }
     if (!lockstep_only && (SO.cmp_bad || SO.cmp_ok < 1000)) { puts("FAILED: the checks"); return 1; }

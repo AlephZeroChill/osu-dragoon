@@ -1096,7 +1096,23 @@ static void do_connect(Cpu *c, i32 fd, u64 addr, u32 len) {
     if (err) fail(c, err); else c->x[0] = 0;
 }
 
+int kernel_rb_park_guest(void *kthread);
+void kernel_rb_pass(void *kthread);
+extern void (*kernel_rb_wake_hook)(void);
+/* (rollback, SSBU_RB) Park on entry to socket calls too, before taking `lock`: after a load in one-sided rollback
+ * net_rb_load() puts back every datagram received since the save, so recvfrom()/poll() can return immediately for
+ * dozens of datagrams without hitting wait_activity(), holding up the next save's hold() for 10-50 ms. */
+static void net_park_if_held(Cpu *c) {
+    if (!kernel_rb_wake_hook) kernel_rb_wake_hook = net_wake;
+    if (c && kernel_rb_park_guest(NULL)) {
+        kernel_rb_pass(c->thread);
+        kernel_rb_park_guest(c->thread);
+        kernel_rb_pass(c->thread);
+    }
+}
+
 static void do_sendto(Cpu *c, i32 fd, u64 buf, u64 len, i32 flags, u64 addr, u32 alen) {
+    net_park_if_held(c);
     u32 dst = 0;
     u16 dport = 0;
     char t[16];
@@ -1144,9 +1160,6 @@ static void do_sendto(Cpu *c, i32 fd, u64 buf, u64 len, i32 flags, u64 addr, u32
 /* (rollback, SSBU_RB) A guest thread waiting here parks during a savestate's hold as in the kernel's own waits
  * (kernel_rb_park_guest): Online mode's NEX thread waits in poll() nearly always, and a hold that waited for its
  * poll's timeout took ~95 ms a save. Its callers look at their wait again after any return. */
-int kernel_rb_park_guest(void *kthread);
-void kernel_rb_pass(void *kthread);
-extern void (*kernel_rb_wake_hook)(void);
 static int wait_activity(Cpu *c, u64 deadline) {
     if (!kernel_rb_wake_hook) kernel_rb_wake_hook = net_wake;
     if (c && kernel_rb_park_guest(NULL)) {   /* (a hold now: park, without the lock) */
@@ -1171,6 +1184,7 @@ static int wait_activity(Cpu *c, u64 deadline) {
 
 void rb_guest_writing(void *p, u64 n);   /* (hle_rb_state.c) */
 static void do_recvfrom(Cpu *c, i32 fd, u64 buf, u64 len, i32 flags, u64 addr, u64 alen_p) {
+    net_park_if_held(c);
     rb_guest_writing(G2V(buf), len);
     if (is_stream(fd)) {
         AcquireSRWLockShared(&lock);
@@ -1220,6 +1234,7 @@ static void do_recvfrom(Cpu *c, i32 fd, u64 buf, u64 len, i32 flags, u64 addr, u
 }
 
 static void do_poll(Cpu *c, u64 fds, u64 nfds, i32 timeout) {
+    net_park_if_held(c);
     u64 deadline = timeout < 0 ? ~0ull : rt_now_ns() / 1000000 + (u64)timeout;
     u32 ready;
     AcquireSRWLockExclusive(&lock);
