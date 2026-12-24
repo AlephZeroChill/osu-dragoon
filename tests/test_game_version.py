@@ -89,6 +89,7 @@ class BuildIdTests(unittest.TestCase):
         want = gv.MAIN_BUILD_ID
         copies = {
             'runtime/host.c': r'#define REQUIRED_MAIN_BUILD "([0-9A-F]+)"',
+            'OpenSmash.Core/GameFiles/GameVersion.cs': r'MainBuildId = "([0-9A-F]+)"',
             'tools/unlock_all.py': r'LAYOUTS = \{\s*"([0-9A-F]+)"',
             'tools/Unlock-All-Fighters.ps1': r"\$knownLayouts = @\{\s*'([0-9A-F]+)'",
             'tools/mac/boottest/main/g_module.c': r'relocs, 4, "([0-9A-F]+)"',

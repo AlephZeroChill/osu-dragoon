@@ -70,6 +70,10 @@ void (*rt_crash_module_hook)(const char *module);
  * the NROs the game loads through nn::ro. */
 static const RtModule *modules[MAX_MODULES] = {&rt_module_main, &rt_module_subsdk0, &rt_module_sdk};
 static u32 module_count = BOOT_MODULES;
+#ifdef SSBU_DRAGOON
+static u8 *boot_image[BOOT_MODULES];   /* (of the game's program, until they are mapped) */
+static u64 boot_image_size[BOOT_MODULES];
+#endif
 static GuestFn **code[MAX_MODULES];               /* per module, indexed by (address - base) / 4 */
 
 /* Dispatch: which module covers each 16 MB of the module area (module index + 1). */
@@ -1946,7 +1950,7 @@ int kernel_rb_switch(void);                 /* (kernel.c: SSBU_RB, rollback netp
 void rb_mem_note(u64 at, u64 size);         /* (kernel.c: memory a rollback savestate copies whole) */
 
 /* Map module m's image at its guest address and make its code reachable. With src_image non-NULL,
- * the raw NRO image is copied from memory and its R_AARCH64_RELATIVE relocations applied in place
+ * the module's image is copied from memory and its R_AARCH64_RELATIVE relocations applied in place
  * instead of reading <dir>/<name>.reloc.bin from disk. */
 static void map_module(u32 m, const char *dir, const u8 *src_image, u64 src_size) {
     const RtModule *mod = modules[m];
@@ -2108,7 +2112,13 @@ static void load(const char *dir) {
     by_host = malloc(sizeof *by_host * by_host_cap);
 
     for (u32 m = 0; m < module_count; m++) {
+#ifdef SSBU_DRAGOON
+        map_module(m, dir, boot_image[m], boot_image_size[m]);
+        free(boot_image[m]);
+        boot_image[m] = NULL;
+#else
         map_module(m, dir, NULL, 0);
+#endif
         publish_exports(m);
     }
     /* a hookable function's own code (hookable.h): the module's table holds only what calls it
@@ -2771,31 +2781,39 @@ static int game_open(int quiet) {
 #endif
 
 #ifdef SSBU_DRAGOON
-/* The modules' tables, from the files beside their images: main, subsdk0, sdk, then the NROs in modules.txt's order
- * (tools/dragoon.py). 0 if they cannot be used, said why. */
+/* The modules' tables: the game's program from exefs/ beside dir, and the modding plugins that dir's modules.txt lists, if
+ * any (tools/dragoon.py writes it and a file for each). 0 if they cannot be used, said why. */
 static int game_open(const char *dir) {
     static RtModule *const boot[] = {&rt_module_main, &rt_module_subsdk0, &rt_module_sdk};
     char path[1100], line[128], why[512];
+    const u64 start = rt_now_ns();
+    dragoon_start(dir);
+    snprintf(path, sizeof path, "%s/../exefs", dir);
+    for (u32 m = 0; m < BOOT_MODULES; m++) {
+        const RtModule *mod = dragoon_boot_module(path, m, &boot_image[m], &boot_image_size[m], why, sizeof why);
+        if (!mod) {
+            fprintf(stderr, "[boot] cannot use module %u of the game's program in %s: %s. Set the game up again.\n", m, path, why);
+            return 0;
+        }
+        *boot[m] = *mod;
+    }
+    const u64 read = rt_now_ns();
     snprintf(path, sizeof path, "%s/modules.txt", dir);
     FILE *f = fopen(path, "r");
-    if (!f) { fprintf(stderr, "[boot] no %s: run tools/dragoon.py first (docs/DRAGOON.md)\n", path); return 0; }
-    dragoon_start(dir);
-    u32 n = 0;
-    for (; fgets(line, sizeof line, f); n++) {
+    while (f && fgets(line, sizeof line, f)) {
         line[strcspn(line, "\r\n")] = 0;
+        if (!*line || !strcmp(line, "main") || !strcmp(line, "subsdk0") || !strcmp(line, "sdk")) continue;   /* (an older one's) */
         snprintf(path, sizeof path, "%s/%s.module.bin", dir, line);
         const RtModule *mod = dragoon_module(path, why, sizeof why);
-        if (!mod || n >= BOOT_MODULES + sizeof game_nros / sizeof *game_nros) {
+        if (!mod || game_nro_count >= sizeof game_nros / sizeof *game_nros) {
             fprintf(stderr, "[boot] cannot use %s: %s\n", path, mod ? "too many modules" : why);
             fclose(f);
             return 0;
         }
-        if (n < BOOT_MODULES) *boot[n] = *mod;
-        else game_nros[game_nro_count++] = mod;
+        game_nros[game_nro_count++] = mod;
     }
-    fclose(f);
-    if (n < BOOT_MODULES) { fprintf(stderr, "[boot] %s/modules.txt lacks main, subsdk0 or sdk\n", dir); return 0; }
-    fprintf(stderr, "[boot] Dragoon runs the game's code: %u modules\n", n);
+    if (f) fclose(f);
+    fprintf(stderr, "[boot] Dragoon runs the game's code: its program, read in %.0f ms, and %u plugins\n", (double)(read - start) / 1e6, game_nro_count);
     return 1;
 }
 #endif

@@ -10,7 +10,7 @@ public sealed partial class MainWindow
     }
     async Task PrepareToolsPython(bool force)
     {
-        var p=RequireProject();if(p.Platform!=DesktopPlatform.Windows)return;
+        var p=RequireProject();if(p.Platform!=DesktopPlatform.Windows||p.IsFinished)return;   // (a finished package brings its own)
         string script=p.Installer;
         if(!File.Exists(script)||!File.ReadAllText(script).Contains("[switch]$PythonOnly"))return;
         string own=p.PathIn("deps","venv","Scripts","python.exe");

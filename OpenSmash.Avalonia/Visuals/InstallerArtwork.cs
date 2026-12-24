@@ -60,7 +60,7 @@ public sealed partial class ClassicSurface
             else
             {
                 using var f = ArtworkTheme.Body(13 * s, true);
-                w = Math.Max(124 * s, g.MeasureString(label, f).Width + 34 * s);
+                w = Math.Max(124 * s, g.MeasureString(label, f).Width + 52 * s);
                 h = 36 * s;
                 y += 5 * s;
             }
@@ -76,11 +76,8 @@ public sealed partial class ClassicSurface
             float leftW = right - left - rightW - gap;
             float rx = left + leftW + gap;
 
-            if (Finished)
-                PaintHeader(g, W, Installed ? "GAME FILES" : "FIRST-TIME SETUP", Installed ? "UPDATE GAME FILES" : "CHOOSE YOUR FILES",
-                    Installed ? "Add new DLC (.nsp) to your game folder, then click Set up."
-                        : "Select the folder containing your game, 13.0.5 update, and DLC. Detected folders are pre-filled.");
-            else if (Installed)
+            if (Finished) { PaintSetupFinished(g, W, left, leftW, rx, rightW); return; }
+            if (Installed)
                 PaintHeader(g, W, "GAME FILES", "REBUILD GAME",
                     "Add new DLC (.nsp) to your game folder, then click Rebuild.");
             else
@@ -98,12 +95,10 @@ public sealed partial class ClassicSurface
                 ArtworkTheme.DrawText(g, "Username", f, ArtworkTheme.Text, left + 4 * s, nameY, 108 * s, 36 * s);
             // The native username control is arranged at these same coordinates by ClassicSurface.
 
-            if (Finished) PaintSetupFinished(g, rx, rightW);
-            else PaintSetupOptions(g, rx, rightW);
+            PaintSetupOptions(g, rx, rightW);
 
             float ay = 574 * s;
             string label = _failedBefore ? "RESUME"
-                : Finished ? "SET UP"
                 : _succeeded && _jobKind == "install" && !_jobDry ? "BUILD AGAIN"
                 : Installed ? "REBUILD"
                 : "SET UP AND BUILD";
@@ -113,27 +108,42 @@ public sealed partial class ClassicSurface
             if (Installed) ActionButton(g, "act:home", "BACK", ax, ay, false);
         }
 
-        // Where the program came finished (tools/dragoon.py shipped): there is nothing to choose about a build.
-        void PaintSetupFinished(Graphics g, float rx, float rightW)
+        // Where the program came finished (tools/dragoon.py shipped): the game's folder and the keys', and the setup starts by
+        // itself (MainWindow.Setup.cs). Opened again from the settings, it has the firmware as well, and a button.
+        void PaintSetupFinished(Graphics g, int W, float left, float leftW, float rx, float rightW)
         {
-            float s = _s, y = 158 * s, tw = rightW - 32 * s;
-            SectionLabel(g, "WHAT HAPPENS", rx, 138 * s);
-            ArtworkTheme.Card(g, rx, y, rightW, 392 * s, 10 * s, s);
-            y += 16 * s;
+            float s = _s, y = 158 * s;
+            PaintHeader(g, W, Installed ? "GAME FILES" : "FIRST-TIME SETUP", Installed ? "YOUR GAME FILES" : "CHOOSE YOUR FILES",
+                Installed ? "Put new DLC into your game folder and set up again, or choose other files."
+                    : "Two folders of your own, and the game is ready in a moment.");
+            SectionLabel(g, "YOUR FILES", left, 138 * s);
+            float row = (Installed ? 124 : 150) * s;
+            y = PaintPathRow(g, "game", "GAME FILES", "The game (.nsp or .xci), its 13.0.5 update and your DLC, in one folder", _gamePath, _gameStatus, _gameOk, left, y, leftW, row);
+            y = PaintPathRow(g, "keys", "KEYS", "prod.keys of your console; title.keys for games from the eShop", _keysPath, _keysStatus, _keysOk, left, y, leftW, row);
+            if (Installed) PaintPathRow(g, "firmware", "FIRMWARE (OPTIONAL)", "Your console's firmware (.nca), for its own fonts with all of Asia's characters", _fwPath, _fwStatus, _fwOk, left, y, leftW, row);
+
+            SectionLabel(g, "GOOD TO KNOW", rx, 138 * s);
+            float ty = 158 * s, tw = rightW - 32 * s;
+            ArtworkTheme.Card(g, rx, ty, rightW, 292 * s, 10 * s, s);
+            ty += 16 * s;
             void Part(string title, string text, float h)
             {
                 using (var f = ArtworkTheme.Display(16 * s))
-                    ArtworkTheme.Label(g, title, f, ArtworkTheme.Text, rx + 16 * s, y, 18 * s, 0.16f * s);
+                    ArtworkTheme.Label(g, title, f, ArtworkTheme.Text, rx + 16 * s, ty, 18 * s, 0.16f * s);
                 using (var f = ArtworkTheme.Body(13 * s))
-                    ArtworkTheme.DrawWrapped(g, text, f, ArtworkTheme.Muted, rx + 16 * s, y + 24 * s, tw, h * s);
-                y += (h + 40) * s;
+                    ArtworkTheme.DrawWrapped(g, text, f, ArtworkTheme.Muted, rx + 16 * s, ty + 24 * s, tw, h * s);
+                ty += (h + 40) * s;
             }
-            Part("FAST SETUP", "Reads your game files and indexes the 13.0.5 update in place. Takes under a minute.", 54);
-            Part("KEEP GAME FILES IN PLACE", "Game data is read directly from your existing folder (~1 GB used here). If you move it later, re-run setup.", 72);
-            Part("SHADERS", "New effects compile asynchronously on first use. The launcher can pre-compile the rest in the background.", 54);
-            string shortcutLabel = Project?.Platform == OpenSmash.Core.DesktopPlatform.Linux ? "Add OpenSmash to your applications menu" : "Make a desktop shortcut";
-            string shortcutTip = Project?.Platform == OpenSmash.Core.DesktopPlatform.Linux ? "Adds OpenSmash Launcher to your applications menu." : "A desktop shortcut that starts OpenSmash.";
-            PaintOption(g, "opt:shortcuts", shortcutLabel, _optShortcuts, rx, y, rightW, 36 * s, shortcutTip);
+            Part("KEEP YOUR FILES WHERE THEY ARE", "OpenSmash plays from them and copies almost nothing. If you move them later, choose the folder again.", 54);
+            Part("FROM AN EMULATOR", "Folders of yuzu, its successors and Ryujinx are found by themselves, with an update and DLC installed there.", 54);
+            Part("YOUR NAME ONLINE", "One is picked for you. Change it in the settings.", 36);
+
+            float ax = left, ay = 574 * s;
+            bool ready = _gameOk == true && _keysOk == true && _fwOk == true;
+            ax = ActionButton(g, "act:install", Installed ? "SET UP AGAIN" : "SET UP", ax, ay, primary: true, enabled: ready);
+            if (Installed) ax = ActionButton(g, "act:home", "BACK", ax, ay, false);
+            ax = ActionButton(g, "act:logs", "OPEN LOGS", ax, ay, false);
+            if (Installed && OpenSmash.Core.Shortcuts.Available) ActionButton(g, "act:shortcut", OpenSmash.Core.Shortcuts.Label, ax, ay, false);
         }
 
         void PaintSetupOptions(Graphics g, float rx, float rightW)
@@ -171,9 +181,9 @@ public sealed partial class ClassicSurface
             else using (var f = ArtworkTheme.Body(12.5f * s)) ArtworkTheme.DrawWrapped(g, "The platform installer checks and installs the build dependencies. System authorization is handled by your desktop; completed work is kept if setup stops.", f, ArtworkTheme.Muted, rx + 16 * s, oy + 70 * s, rightW - 32 * s, 68 * s);
         }
 
-        float PaintPathRow(Graphics g, string id, string title, string hint, string path, string status, bool? ok, float x, float y, float w)
+        float PaintPathRow(Graphics g, string id, string title, string hint, string path, string status, bool? ok, float x, float y, float w, float height = 0)
         {
-            float s = _s, h = 112 * s, gap = 8 * s;
+            float s = _s, h = height > 0 ? height : 112 * s, gap = 8 * s;
             ArtworkTheme.Card(g, x, y, w, h - gap, 10 * s, s);
             bool hot = _hover == "pick:" + id || _hover == "clear:" + id;
             if (hot) RowWash(g, x, y, w, h - gap, 22);
@@ -197,7 +207,7 @@ public sealed partial class ClassicSurface
             Color sc = ok == true ? ArtworkTheme.Ready : ok == false ? ArtworkTheme.Bad : ArtworkTheme.Dim;
             StatusMark(g, sc, x + 16 * s, y + 84 * s);
             using (var f = ArtworkTheme.Body(11.5f * s))
-                ArtworkTheme.DrawWrapped(g, status, f, sc, x + 30 * s, y + 72 * s, w - 44 * s, 30 * s);
+                ArtworkTheme.DrawWrapped(g, status, f, sc, x + 30 * s, y + 72 * s, w - 44 * s, h - 82 * s);
             return y + h;
         }
 
@@ -245,6 +255,7 @@ public sealed partial class ClassicSurface
                    : Finished ? "Reading game files and indexing update…"
                    : "Building game modules. Progress is saved if you close this window.")
                 : _succeeded ? _status
+                : Finished ? "Nothing is lost. Fix what is said below and try again, or choose other files."
                 : "Completed steps are saved. Fix the error below and click Resume.";
             PaintHeader(g, W, "FIRST-TIME SETUP", title, sub);
 
@@ -348,7 +359,7 @@ public sealed partial class ClassicSurface
                 using (var f = ArtworkTheme.Display(17 * s))
                     ArtworkTheme.DrawText(g, "SETUP FAILED", f, ArtworkTheme.Bad, rx + 20 * s, ey + 10 * s, rw - 40 * s, 22 * s);
                 using (var f = ArtworkTheme.Body(13 * s, true))
-                    ArtworkTheme.DrawWrapped(g, _errMsg, f, ArtworkTheme.Text, rx + 20 * s, ey + 36 * s, rw - 40 * s, 34 * s);
+                    ArtworkTheme.DrawWrapped(g, _errMsg.StartsWith("ERROR: ") ? _errMsg[7..] : _errMsg, f, ArtworkTheme.Text, rx + 20 * s, ey + 36 * s, rw - 40 * s, (_errHint == "" ? 64 : 34) * s);
                 using (var f = ArtworkTheme.Body(12.5f * s))
                     ArtworkTheme.DrawWrapped(g, _errHint, f, ArtworkTheme.Muted, rx + 20 * s, ey + 70 * s, rw - 40 * s, 30 * s);
                 logLabelY = 374 * s;
@@ -387,6 +398,7 @@ public sealed partial class ClassicSurface
                     {
                         ax = ActionButton(g, "act:play_now", "PLAY NOW", ax, ay, true);
                         ax = ActionButton(g, "act:continue", "CONTINUE", ax, ay, false);
+                        if (Finished && OpenSmash.Core.Shortcuts.Available) ax = ActionButton(g, "act:shortcut", OpenSmash.Core.Shortcuts.Label, ax, ay, false);
                     }
                     else
                         ax = ActionButton(g, "act:continue", "CLOSE", ax, ay, true);
@@ -397,7 +409,7 @@ public sealed partial class ClassicSurface
             }
             else
             {
-                ax = ActionButton(g, "act:resume", _jobKind == "install" ? "RESUME" : "RETRY", ax, ay, true);
+                ax = ActionButton(g, "act:resume", Finished ? "TRY AGAIN" : _jobKind == "install" ? "RESUME" : "RETRY", ax, ay, true);
                 if (_jobKind != "bootstrap") ax = ActionButton(g, "act:back", "BACK TO FILES", ax, ay, false);
                 if (_errAction == "msvc") ax = ActionButton(g, "act:msvc", "INSTALL BUILD TOOLS", ax, ay, false);
                 ActionButton(g, "act:logs", "OPEN LOGS", ax, ay, false);

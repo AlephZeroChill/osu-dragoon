@@ -1202,6 +1202,7 @@ static class Program
         FileChecks();
         BuildCommitChecks();
         CompleteSaveChecks.Run(Check);   // (0.6.0: the complete save, CompleteSaveChecks.cs)
+        GameFilesChecks.Run(Check);   // (the setup of a finished package: GameFilesChecks.cs)
         HdrQueueChecks.Run(Check);   // (0.6.0: the HDR card's Quickplay line, HdrQueueChecks.cs)
 
         // (OPENSMASH_RESUME_AFTER_SWAP) a launcher started by the one it replaced in the middle of an Update goes on with it,

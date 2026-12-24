@@ -172,10 +172,20 @@ MODULES = ("main", "sdk", "subsdk0")
 
 
 def module_images(tree):
-    """The game's executables as loaded (<tree>/dump/modules/<name>.reloc.bin) that are there: some
-    programs are built into main (the menus', the title's, the screen's own passes)."""
-    paths = [os.path.join(tree, "dump", "modules", name + ".reloc.bin") for name in MODULES]
-    return [p for p in paths if os.path.isfile(p)]
+    """The game's executables that are there: some programs are built into main (the menus', the title's, the
+    screen's own passes). As loaded (<tree>/dump/modules/<name>.reloc.bin), or where the program has Dragoon, which
+    needs no such files, the game's own (<tree>/dump/exefs/<name>: read_module)."""
+    places = [[os.path.join(tree, "dump", "modules", name + ".reloc.bin"), os.path.join(tree, "dump", "exefs", name)] for name in MODULES]
+    return [there[0] for there in ([p for p in ways if os.path.isfile(p)] for ways in places) if there]
+
+
+def read_module(path):
+    """An executable of the game as loaded."""
+    if not path.endswith(".reloc.bin"):
+        import nso
+        return bytes(nso.Module(path).image)
+    with open(path, "rb") as f:
+        return f.read()
 
 
 def find_programs(arc, read_errors=None, pause=0.5, modules=(), progress=None, extra_files=()):
@@ -212,8 +222,7 @@ def find_programs(arc, read_errors=None, pause=0.5, modules=(), progress=None, e
     if progress:
         progress("reading", 0, total)
     for path in mods:
-        with open(path, "rb") as f:
-            add_file(programs, ids, f.read(), 16, 0)
+        add_file(programs, ids, read_module(path), 16, 0)
         tick()
     for ext, (off, stored, size, flags) in boxes:
         try:

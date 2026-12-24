@@ -330,16 +330,16 @@ public sealed partial class MainWindow
                     $"Update package ran, but the installed version is still {got} instead of {rel.Tag}.");
             }
 
-            // Re-prepare the 3 boot modules only if the new runtime changed its HLE/wrap table (runtime_id).
+            // (the game's own program needs nothing: the runtime reads it as it starts. Plugins were prepared for the old one)
             string exefs = p.PathIn("dump", "exefs");
-            if (Directory.Exists(exefs) && File.Exists(p.PathIn("dump", "modules", "main.module.bin")))
+            if (Directory.Exists(exefs) && p.HasPreparedPlugins)
             {
                 int stale = await ProcessRunner.Run(new Command(p.Python, ["-c",
                     "import sys; sys.path.insert(0, 'tools'); import dragoon; sys.exit(0 if dragoon.for_another_program('.') else 1)"], p.Root),
                     _ => { }, CancellationToken.None);
                 if (stale == 0)
                 {
-                    Surface.SetOperationLabel("UPDATING BOOT MODULES");
+                    Surface.SetOperationLabel("UPDATING PLUGINS");
                     await RunUpdateStep(new Command(p.Python, [p.PathIn("tools", "dragoon.py"), exefs,
                         "--out", p.PathIn("dump", "modules"), "--nro", p.PathIn("dump", "nro")], p.Root), "dragoon_update.log");
                 }

@@ -10,9 +10,9 @@ that fails, saying why. A step whose result is already there is skipped, so runn
 carries on where it stopped. --check does the first step only (the installer uses it);
 --prepare-only all but the last.
 
-Where the program came finished, with Dragoon in it (tools/dragoon.py shipped), nothing is compiled: steps 1, 2 and 9 are
-left out, and the last ones are the standard plugins and the game's code as Dragoon reads it. With Dragoon the game's data
-is read from the game's own file (SSBU_DATA_IN_PLACE), which must stay where it is.
+With Dragoon (docs/DRAGOON.md) the game's data is read from the game's own file (SSBU_DATA_IN_PLACE), which must stay where
+it is. Where the program came finished, in a package, this isn't used: the launcher reads the game files itself
+(OpenSmash.Core/GameFiles).
 
 The game must be version 13.0.5 (tools/game_version.py): step 4 checks the program, step 6 the
 game data, and anything else stops with what to do. A folder set up from another version before
@@ -1621,58 +1621,21 @@ def with_dragoon(a):
     return not MACOS and (dragoon.built_with_it(ROOT) if asked is None else asked)
 
 
-def finished(a):
-    """Whether the program came finished, with Dragoon in it, so that only the game's files are to be read."""
-    import dragoon
-    return dragoon.shipped(ROOT) and getattr(a, "dragoon", None) is not False
-
-
-# What build says as it goes: "[n/N] title". The launcher shows these as the steps of its setup.
-STEPS = {"tools": "Check the tools", "packages": "Install the Python packages", "folders": "Your folders",
-         "program": "Copy the game's program (dump\\exefs)",
-         "fonts": "The fonts: your firmware's (dump\\fonts), or the open ones without it",
-         "data": "Connect your game data (dump\\modules\\romfs.cfg)", "dlc": "Turn on your DLC (dump\\modules\\aoc.cfg)",
-         "fighters": "Take out the fighters (dump\\nro)", "build": "Build the game"}
-STEPS_FINISHED = {"folders": "Your game files", "program": "The game's program", "fonts": "The fonts",
-                  "data": "The game's data and its update", "dlc": "Your DLC", "code": "The game's code"}
-
-
-def finish_setup(a, step):
-    """The last step where the program came finished: every module as Dragoon reads it. Modding plugins are fetched
-    later if the player turns on a mod or installs HDR (Dragoon needs no recompile when they are added)."""
-    import dragoon
-    step("code")
-    if getattr(a, "prepare_only", False):
-        log("  not now (--prepare-only)")
-        return
-    for command in dragoon.commands(ROOT, a.jobs or os.cpu_count() or 4):
-        run(command, "The game's code could not be read (see above).")
-
-
 def build(a):
-    ready_made, compiler, jit = finished(a), None, True
-    titles = STEPS_FINISHED if ready_made else STEPS
+    import dragoon
+    if dragoon.shipped(ROOT) and getattr(a, "dragoon", None) is not False:
+        raise Failed("OpenSmash came finished here, so there is nothing to build. Open the OpenSmash launcher: it reads your "
+                     "game files.")
+    log("[1/9] Check the tools")
+    compiler = check_tools()   # (a CompilerDownload when there is no compiler yet: it downloads during steps 3-8)
+    jit = with_dragoon(a)
+    if jit:
+        check_dragoon()
 
-    def step(which, more=""):
-        n = list(titles).index(which) + 1
-        log(("" if n == 1 else "\n") + f"[{n}/{len(titles)}] {shown(titles[which])}{more}")
-    if ready_made:
-        import isa
-        if isa.target(os.path.dirname(EXE))[0] != "avx2":
-            raise Failed("This PC's processor has no AVX2, which OpenSmash needs (Intel since 2013, AMD since 2015).")
-        bundled_venv = os.path.abspath(os.path.join(ROOT, "deps", "venv")) + os.sep
-        if not os.path.abspath(sys.executable).startswith(bundled_venv) and missing_packages(os.path.join(ROOT, "requirements.txt")):
-            install_packages()
-    else:
-        step("tools")
-        compiler = check_tools()   # (a CompilerDownload when there is no compiler yet: it downloads during steps 3-8)
-        jit = with_dragoon(a)
-        if jit:
-            check_dragoon()
-        step("packages")
-        install_packages()
-        if compiler:   # (after the packages: unpacking LLVM needs zstandard before Python 3.14)
-            compiler.start()
+    log("\n[2/9] Install the Python packages")
+    install_packages()
+    if compiler:   # (after the packages: unpacking LLVM needs zstandard before Python 3.14)
+        compiler.start()
     if jit:   # (no copy of the game's data, 14 GB: read where it is)
         os.environ.setdefault("SSBU_DATA_IN_PLACE", "1")
 
@@ -1681,7 +1644,7 @@ def build(a):
     relocate_cfgs()   # (a moved or copied folder: its cfgs name dump/modules by the old path - SSBU_RELOCATE_CFG)
     exefs_done = not old and not [n for n in EXEFS_FILES if not os.path.isfile(os.path.join(EXEFS, n))]
     romfs_done = not old and romfs_cfg_ok(cfg)
-    step("folders")
+    log("\n[3/9] Your folders")
     os.makedirs(DUMP, exist_ok=True)
     saved = load_saved()
     game = keys = firmware = fonts_from = None
@@ -1736,7 +1699,7 @@ def build(a):
     if old:
         upgrade_old_folder(old, game, the_program()[2], keys)
 
-    step("program")
+    log(shown("\n[4/9] Copy the game's program (dump\\exefs)"))
     if exefs_done:
         if game:
             check_same_game(the_program()[2])
@@ -1749,7 +1712,7 @@ def build(a):
         extract_exefs(the_program()[2], keys)
         check_program(the_program()[2], game)
 
-    step("fonts")
+    log(shown("\n[5/9] The fonts: your firmware's (dump\\fonts), or the open ones without it"))
     if fonts_from is None:
         log("  already done")
     elif fonts_from == "open":
@@ -1776,7 +1739,7 @@ def build(a):
     if fonts_from in ("game", "firmware") and os.path.exists(FONTS + ".none"):   # (the firmware's now, not the open ones)
         os.remove(FONTS + ".none")
 
-    step("data")
+    log(shown("\n[6/9] Connect your game data (dump\\modules\\romfs.cfg)"))
     if romfs_done:
         log("  already done")
     else:
@@ -1788,7 +1751,7 @@ def build(a):
             shutil.copyfile(cfg, kept)
     check_game_data(cfg, game or saved.get("game"))
 
-    step("dlc")
+    log(shown("\n[7/9] Turn on your DLC (dump\\modules\\aoc.cfg)"))
     # (DLC added to the game folder after the first build was never seen: with a game folder named, its DLC is
     # read again - only the packages' headers and metadata, quick - unless it has none: then an aoc.cfg made
     # by hand from another folder stays)
@@ -1825,28 +1788,21 @@ def build(a):
                 + (["--merge"] if again else []),
                 f"Could not read the DLC in {dlc} (see above).")
 
-    if not ready_made:
-        step("fighters")
-        run([sys.executable, os.path.join("tools", "arc.py"), "nro"],
-            "Could not read the fighters from the game data (see above). Check that the game data from step 6 is "
-            "the game's, with your update applied.")
-        # (0.6.2, BFDDE6B5) fighters bases.txt lists whose file is gone: taken out again; a plugin copy gone: its row removed
-        import nro_repair
-        still = nro_repair.fix(ROOT, log=log)
-        if still:
-            raise Failed(nro_repair.message(still))
+    log(shown("\n[8/9] Take out the fighters (dump\\nro)"))
+    run([sys.executable, os.path.join("tools", "arc.py"), "nro"],
+        "Could not read the fighters from the game data (see above). Check that the game data from step 6 is "
+        "the game's, with your update applied.")
+    # (0.6.2, BFDDE6B5) fighters bases.txt lists whose file is gone: taken out again; a plugin copy gone: its row removed
+    import nro_repair
+    still = nro_repair.fix(ROOT, log=log)
+    if still:
+        raise Failed(nro_repair.message(still))
     write_version()
 
-    if ready_made:
-        finish_setup(a, step)
-        if not LINUX:   # (Linux has no Discord SDK and the desktop launcher uses Account, not discord.txt)
-            online_files(log)
-        log("\nDone: the game is ready.")
-        return
     exe = os.path.relpath(EXE, ROOT)
     if MACOS:   # (the app the program is in)
         exe = os.path.relpath(os.path.dirname(os.path.dirname(os.path.dirname(EXE))), ROOT)
-    step("build", f" ({exe})")
+    log(f"\n[9/9] Build the game ({exe})")
     if compiler:
         compiler.finish()
     if a.prepare_only:
@@ -1883,8 +1839,8 @@ def build(a):
         elif jit:
             import dragoon
             modules, program = dragoon.commands(ROOT, jobs)
-            log("  the game's modules, for Dragoon:")
-            run(modules, "The game's code could not be read (see above).")
+            log("  the modules in dump/nro, for Dragoon:")
+            run(modules, "A module could not be read (see above).")
             log("  the program:")
             run(program, "The build failed (see above).")
         else:
@@ -1939,8 +1895,8 @@ def build_linux_program(jobs, dll=False, gen_jobs=None, jit=False):
     if jit:
         import dragoon
         modules, program = dragoon.commands(ROOT, jobs)
-        log("  the game's modules, for Dragoon:")
-        run(modules, "The game's code could not be read (see above).")
+        log("  the modules in dump/nro, for Dragoon:")
+        run(modules, "A module could not be read (see above).")
     else:
         log("  the first build takes one to a few hours, later ones minutes unless the compiler, its flags or "
             "runtime/recomp.h changed; if it stops, run this again to carry on")

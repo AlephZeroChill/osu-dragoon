@@ -85,14 +85,15 @@ NOT_NEEDED = ["include", "share", "lib/pkgconfig", "lib/libpython3.so", "lib/lib
               "lib/itcl*", "lib/thread*", "bin/idle*", "bin/pip*", "bin/py7zr", "bin/pydoc*", "bin/*-config",
               "lib/python3.14/**/__pycache__", *(f"lib/python3.14/{n}" for n in ("ensurepip", "idlelib", "pydoc_data", "test", "tkinter", "turtledemo", "config-*",
                                                 "lib-dynload/_tkinter*", "site-packages/pip*"))]
-# Build-only paths pruned from the unpacked runtime folder (complete source stays in source.tar.zst in the AppImage).
+# Build-only paths pruned from the unpacked runtime folder (complete source stays in source.tar.zst in the AppImage),
+# with the installers, which build the game: here the launcher does the setup
 BUILD_ONLY = [
     "ssbu-recomp", "tests", "OpenSmash.Avalonia", "OpenSmash.Launcher", "OpenSmash.Core", ".github",
     "third_party/dragoon", "third_party/opus", "third_party/libvpx", "third_party/enet", "third_party/vulkan-headers",
-    "Build Launcher Windows.bat", "Build Launcher macOS.command", "Build Launcher Linux.sh",
-    "Install OpenSmash.command", "Install WindowSmash.command", "OpenSmash Launcher.command",
-    "Play SSBU.command", "Mods.command", "recomplauncher.json", "recomplauncher-prepare.cmd",
+    "Build Launcher Linux.sh", "recomplauncher.json", "install-opensmash.sh", "install-windowsmash.sh",
+    "tools/dev", "tools/mac",
 ]
+OTHER_SYSTEMS = (".bat", ".cmd", ".command", ".ps1")
 GLIBC = (2, 35)
 DRAGOON = os.path.join("third_party", "dragoon")   # (its source, in the package)
 DESKTOP = """[Desktop Entry]
@@ -293,6 +294,9 @@ def prune_runtime(tree):
             shutil.rmtree(path)
         elif os.path.lexists(path):
             os.remove(path)
+    for path in list(files_of(tree)):
+        if path.endswith(OTHER_SYSTEMS) and not path.startswith("deps" + os.sep):
+            os.remove(os.path.join(tree, path))
     docs = os.path.join(tree, "docs")
     if os.path.isdir(docs):
         for name in os.listdir(docs):

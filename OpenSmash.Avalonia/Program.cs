@@ -23,10 +23,27 @@ internal static class Program
             Environment.ExitCode=Core.OnlinePass.WriteForStartAsync(root,Console.WriteLine).GetAwaiter().GetResult();
             return;
         }
+        // (no window) --setup [--project <folder>] [--game <folder>] [--keys <folder>] [--firmware <folder>]: the setup of a
+        // finished package; folders that are not named are those of the last time
+        if(args.Contains("--setup")) { Environment.ExitCode=SetUp(args); return; }
         Arguments = args;
         LauncherCrash.Install();   // (v0.5.5: the launcher's own crashes written and reported; MainWindow.SetupReports.cs)
         AppBuilder.Configure<App>().UsePlatformDetect().WithInterFont().LogToTrace()
             .StartWithClassicDesktopLifetime(args);
+    }
+
+    static int SetUp(string[] args)
+    {
+        string? Named(string option){int at=Array.IndexOf(args,option);return at>=0&&at+1<args.Length?args[at+1]:null;}
+        try
+        {
+            var project=new Core.Project(Named("--project")??Core.Project.AtLauncherLocation(AppContext.BaseDirectory)??Environment.CurrentDirectory,Core.Project.CurrentPlatform);
+            if(!project.IsFinished){Console.WriteLine("ERROR: this OpenSmash is one to build: use its installer");return 2;}
+            var last=Core.GameFiles.GameSetup.SavedFolders(project.Root);
+            Core.GameFiles.GameSetup.RunLogged(project.Root,new(Named("--game")??last.GetValueOrDefault("game",""),Named("--keys")??last.GetValueOrDefault("keys",""),Named("--firmware")),Console.WriteLine);
+            return 0;
+        }
+        catch(Exception error) when(error is Core.GameFiles.GameFilesException or IOException or UnauthorizedAccessException or ArgumentException){Console.WriteLine("ERROR: "+error.Message);return 1;}
     }
 }
 

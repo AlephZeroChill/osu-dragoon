@@ -20,6 +20,8 @@ public sealed partial class ClassicSurface : Control
     public event Action<PointerPressedEventArgs>? DragRequested;
     public event Action<WindowEdge,PointerPressedEventArgs>? ResizeRequested;
     public event Action<string>? InputRequested;
+    /// <summary>a folder of game files was chosen or found (MainWindow.Setup.cs looks into it)</summary>
+    public event Action? FoldersChosen;
     public bool IsInstaller { get; private set; } = true;
     public bool IsInstalling => _running;
     public bool GameRunning { get; set; }
@@ -229,7 +231,7 @@ public sealed partial class ClassicSurface : Control
     public void SetFolder(string kind,string path)
     {
         switch(kind) { case "game":_gamePath=path;break;case "keys":_keysPath=path;break;case "firmware":_fwPath=path;break; }
-        CheckFolders();
+        CheckFolders();FoldersChosen?.Invoke();
     }
     static bool HasNca(string path)
     {
@@ -325,25 +327,46 @@ public sealed partial class ClassicSurface : Control
             foreach(string fw in new[]{Path.Combine(dir,"nand","system","Contents","registered"),Path.Combine(dir,"bis","system","Contents","registered")}) if(_fwPath==""&&HasNca(fw))_fwPath=fw;
         }
         if(_keysPath==""&&File.Exists(Path.Combine(home,".switch","prod.keys")))_keysPath=Path.Combine(home,".switch");
+        if(Finished&&_fwPath!=""&&!HasNca(_fwPath))_fwPath="";   // (gone since: the first setup does not even show it)
         string online=Project.ConfigFile("online_name.txt");
         if(File.Exists(online))_username.Text=File.ReadAllText(online).Trim();
         else if(string.IsNullOrWhiteSpace(_username.Text))_username.Text="Player"+Random.Shared.Next(1000,10000);
-        CheckFolders();
+        CheckFolders();FoldersChosen?.Invoke();
     }
     public bool CheckFolders()
     {
+        if(Finished)return CheckChosenFolders();
         _gameOk=Directory.Exists(_gamePath);_keysOk=File.Exists(Path.Combine(_keysPath,"prod.keys"));_fwOk=_fwPath==""||HasNca(_fwPath);
         _gameStatus=_gameOk==true?"Game folder selected — Check files verifies the dump":"Choose the folder containing your own dumped game";
         _keysStatus=_keysOk==true?"prod.keys found":"prod.keys was not found in this folder";
         _fwStatus=_fwPath==""?"Optional: open-source fonts will be used":_fwOk==true?"Firmware folder selected":Directory.Exists(_fwPath)?"No .nca files found in this folder":"Folder not found";
-        _status=Finished?"Choose your files, then Set up."
-            :Installed?"Check the folders, then Rebuild. Steps already done are skipped.":"Choose your files, type a username, then Set up and build.";
+        _status=Installed?"Check the folders, then Rebuild. Steps already done are skipped.":"Choose your files, type a username, then Set up and build.";
         InvalidateVisual();return _gameOk==true&&_keysOk==true&&_fwOk==true;
+    }
+    /// <summary>a finished program's setup: whether there is something to look into (ShowScan says what was found)</summary>
+    bool CheckChosenFolders()
+    {
+        bool game=Directory.Exists(_gamePath);
+        _gameOk=game?null:_gamePath==""?null:false;_keysOk=File.Exists(Path.Combine(_keysPath,"prod.keys"))?true:_keysPath==""?null:false;_fwOk=_fwPath==""||HasNca(_fwPath);
+        _gameStatus=game?_keysOk==true?"Looking at your game files…":"Choose the keys as well: the game files cannot be read without them.":_gamePath==""?"Not chosen yet":"This folder is not there any more";
+        _keysStatus=_keysOk==true?File.Exists(Path.Combine(_keysPath,"title.keys"))?"prod.keys and title.keys found":"prod.keys found":_keysPath==""?"Not chosen yet":"There is no prod.keys in this folder";
+        _fwStatus=_fwPath==""?"None: OpenSmash's own fonts are used":_fwOk==true?"Firmware found: the console's fonts are used":"There are no .nca files in this folder";
+        _status=Installed?"Choose other files, or set up again after you added DLC.":game&&_keysOk==true?"Looking at your game files…":"Choose the two folders. The setup then starts by itself.";
+        _statusColor=ArtworkTheme.Muted;
+        InvalidateVisual();return game&&_keysOk==true&&_fwOk==true;
+    }
+    /// <summary>what is in the game folder; ok: null while it is looked at</summary>
+    public void ShowScan(string text,bool? ok)
+    {
+        _gameStatus=text;_gameOk=ok;
+        _status=ok==false?"Your game files need a look.":ok==true?"Your game files are fine.":text;
+        _statusColor=ok==false?ArtworkTheme.Bad:ArtworkTheme.Muted;
+        InvalidateVisual();
     }
     void UpdateNativeControls()
     {
         UpdateMarketplace();
-        _username.IsVisible=IsInstaller&&_view=="setup"&&!HasPrompt;
+        _username.IsVisible=IsInstaller&&_view=="setup"&&!HasPrompt&&!Finished;   // (a finished program's: in the settings)
         if(IsInstaller||_view!="settings"||HasPrompt)_settingEdit.IsVisible=false;
         UpdateRoomControls();   // rooms: RoomsArtwork.cs
         float s=(float)(Bounds.Height>0?Bounds.Height/720:1);
@@ -514,7 +537,7 @@ public sealed partial class ClassicSurface : Control
     public void Confirm(string title,string message,Action yes,string label="YES") { _modal=new Prompt{Title=title,Body=message,Yes=label,No="CANCEL",OnYes=yes};UpdateNativeControls();InvalidateVisual(); }
     public void BeginInstall()
     {
-        ResetSteps();_running=true;_succeeded=false;_jobStart=DateTime.Now;_view="build";IsInstaller=true;_log.Clear();_status=Finished?"Reading your game files…":"Working… this can take from 30 minutes to a few hours.";UpdateNativeControls();InvalidateVisual();
+        ResetSteps();_statusColor=ArtworkTheme.Muted;_running=true;_succeeded=false;_jobStart=DateTime.Now;_view="build";IsInstaller=true;_log.Clear();_status=Finished?"Reading your game files…":"Working… this can take from 30 minutes to a few hours.";UpdateNativeControls();InvalidateVisual();
     }
     public void ReceiveInstallLine(string line)
     {
@@ -529,7 +552,7 @@ public sealed partial class ClassicSurface : Control
         _modal=null;_running=false;_jobEnd=DateTime.Now;_succeeded=exit==0&&_doneOk!=false&&Installed;_failedBefore=!_succeeded;
         foreach(var step in _steps.Where(s=>s.State=="run"))SetStepState(step,_succeeded?"done":"fail",null,"");
         if(!_succeeded&&_errMsg=="")_errMsg=$"Setup stopped (exit {exit}). See the log, fix the problem, then resume.";
-        _status=_succeeded?(Finished?"The game is ready. Press Play Now to start, or Continue to open the launcher.":"The game is built. Press Play Now to start, or Continue to open the launcher."):_errMsg;InvalidateVisual();
+        _status=_succeeded?(Finished?"Keep your game files where they are: OpenSmash plays from them.":"The game is built. Press Play Now to start, or Continue to open the launcher."):_errMsg;_statusColor=_succeeded?ArtworkTheme.Muted:ArtworkTheme.Bad;InvalidateVisual();
     }
     public void BeginShaderStep()
     {

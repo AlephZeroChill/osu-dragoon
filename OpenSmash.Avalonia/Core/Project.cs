@@ -45,7 +45,7 @@ public sealed class Project
         _ => PathIn("build-linux", "ssbu")
     };
     public bool IsBuilt => File.Exists(GameExecutable)
-        && (!IsFinished || File.Exists(PathIn("dump", "modules", "modules.txt")) && File.Exists(PathIn("dump", "modules", "romfs.cfg")));
+        && (!IsFinished || File.Exists(PathIn("dump", "exefs", "main")) && File.Exists(PathIn("dump", "modules", "romfs.cfg")));
     /// <summary>One of the player's own files that the game's data is read from in place, when it isn't there any more.</summary>
     public string? MovedGameFile
     {
@@ -57,8 +57,17 @@ public sealed class Project
         }
     }
     /// <summary>The program came finished in a package (tools/dragoon.py shipped): setup only reads the player's game
-    /// files, and until it has, the game is not ready although its program is there.</summary>
+    /// files (OpenSmash.Core/GameFiles/GameSetup.cs), and until it has, the game is not ready although its program is there.</summary>
     public bool IsFinished => IsDragoon && File.Exists(Path.Combine(Path.GetDirectoryName(GameExecutable)!, "shipped.txt"));
+    /// <summary>Skyline plugins prepared for the program (tools/dragoon.py): they are to be made again for another one.</summary>
+    public bool HasPreparedPlugins
+    {
+        get
+        {
+            string list = PathIn("dump", "modules", "modules.txt");
+            return File.Exists(list) && File.ReadAllText(list).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Any(name => name is not ("main" or "subsdk0" or "sdk"));   // (those: an older version's)
+        }
+    }
     public bool IsDragoon => File.Exists(Path.Combine(Path.GetDirectoryName(GameExecutable)!, "dragoon.txt"));
 
     // Mirrors runtime/config_folder.h, including the lobby file's migration exception.

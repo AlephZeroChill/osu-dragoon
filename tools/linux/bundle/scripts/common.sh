@@ -23,6 +23,9 @@ ROMFS_FILES='@ROMFS_FILES@'
 ROMFS_MAP=dump/modules/romfs.layers
 SSBU_EXE=${SSBU_EXE:-./ssbu}
 SSBU_DEPS_HINT=${SSBU_DEPS_HINT:-bash install-deps.sh}
+if [ -n "$SSBU_GAME_DIR" ] && [ -f "$SSBU_GAME_DIR/build-linux/shipped.txt" ]; then
+    SSBU_DEPS_HINT="bash opensmash-launcher.sh"   # (the program came finished: the launcher does the setup)
+fi
 
 # romfs.cfg (runtime/hle_fs.c) for the files at the given paths
 romfs_cfg_text() {

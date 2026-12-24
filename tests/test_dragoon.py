@@ -90,9 +90,10 @@ class Starts:
 
     def modules(self, name):
         """A copy of the game's files for one test: the program writes into their folder."""
-        there = os.path.join(self.folder, name, "modules")
-        shutil.copytree(os.path.join(self.game, "modules"), there)
-        return there
+        there = os.path.join(self.folder, name)
+        for part in ("modules", "exefs", "patches"):
+            shutil.copytree(os.path.join(self.game, part), os.path.join(there, part))
+        return os.path.join(there, "modules")
 
     def start(self, modules, **settings):
         """(exit status, all it said, the game's own lines less its times, the numbers of its report)"""
@@ -130,14 +131,9 @@ class Starts:
     def test_dynamic_nro(self):
         """An NRO absent from modules.txt is parsed, relocated and run directly from guest memory on nn::ro::LoadModule."""
         modules = self.modules("dynamic-nro")
-        with open(os.path.join(modules, "modules.txt"), encoding="utf-8") as f:
-            boot = [line for line in f.read().splitlines() if line in dragoon.BOOT]
-        self.assertEqual(len(boot), 3)
-        with open(os.path.join(modules, "modules.txt"), "w", newline="\n") as f:
-            f.writelines(n + "\n" for n in boot)
-        for name in os.listdir(modules):
-            if name.startswith("extra."):
-                os.remove(os.path.join(modules, name))
+        self.assertEqual(sorted(os.listdir(modules)), ["modules.txt", "test.module.bin", "test.reloc.bin"])
+        shutil.rmtree(modules)
+        os.mkdir(modules)
         self.same(self.start(modules))
 
     def test_code_thrown_away(self):
@@ -162,13 +158,15 @@ class Starts:
     def test_a_crash(self):
         """The game reads address 11: the report has to find who did it, on the game's own stack."""
         modules = self.modules("crash")
-        name = os.path.join(modules, "main.reloc.bin")
+        name = os.path.join(os.path.dirname(modules), "exefs", "main")
         with open(name, "rb") as f:
-            image = f.read()
+            whole = f.read()
+        code, size = struct.unpack_from("<I", whole, 0x10)[0], struct.unpack_from("<I", whole, 0x18)[0]
+        image = whole[code:code + size]
         function = struct.pack("<4I", 0x7100201F, 0x1A9F27E1, 0x0B012000, 0xD65F03C0)   # patched_more, whose argument is 11
         self.assertEqual(image.count(function), 1)
         with open(name, "wb") as f:
-            f.write(image.replace(function, struct.pack("<I", 0xB9400000) + function[4:]))   # ldr w0, [x0]
+            f.write(whole.replace(function, struct.pack("<I", 0xB9400000) + function[4:]))   # ldr w0, [x0]
         status, said, lines, _report = self.start(modules)
         self.assertNotEqual(status, 0)
         self.assertTrue(self.expected[0] == lines[0] and not any(line.startswith("patches: ") for line in lines), said[-3000:])
@@ -184,7 +182,7 @@ class Starts:
 
     def test_files_of_another_program(self):
         modules = self.modules("other")
-        name = os.path.join(modules, "main.module.bin")
+        name = os.path.join(modules, "test.module.bin")
         with open(name, "r+b") as f:   # (the number that stands for the runtime's native functions)
             f.seek(8)
             f.write(b"\0" * 8)
@@ -192,6 +190,23 @@ class Starts:
         self.assertNotEqual(status, 0)
         self.assertEqual(lines, [])
         self.assertIn("tools/dragoon.py", said)
+
+    def test_a_broken_program(self):
+        """The game's own files cut off, not there, or not the game's: said so, and nothing runs."""
+        for name, change in (("cut", lambda data: data[:len(data) // 2]), ("other", lambda data: b"MZ" + data[2:]), ("gone", None)):
+            with self.subTest(name):
+                modules = self.modules("broken-" + name)
+                sdk = os.path.join(os.path.dirname(modules), "exefs", "sdk")
+                with open(sdk, "rb") as f:
+                    data = f.read()
+                os.remove(sdk)
+                if change:
+                    with open(sdk, "wb") as f:
+                        f.write(change(data))
+                status, said, lines, _report = self.start(modules)
+                self.assertNotEqual(status, 0)
+                self.assertEqual(lines, [])
+                self.assertIn("Set the game up again", said)
 
 
 @unittest.skipIf(not LINUX or missing(PROGRAM, *GAME), missing(PROGRAM, *GAME) or "Linux only")
@@ -235,6 +250,80 @@ class BackToTheRecompiledGame(unittest.TestCase):
         left = os.listdir(os.path.join(dump, "modules"))
         self.assertEqual([n for n in left if not n.endswith(".reloc.bin")], [])
         dragoon.make_way(tree)   # (nothing of Dragoon's is left: nothing to do)
+
+
+def module_file(path):
+    """A <name>.module.bin of tools/dragoon.py as the lines that tests/dragoon/tables.c prints, and as what is native where."""
+    with open(path, "rb") as f:
+        data = f.read()
+    _magic, _runtime, base, size, text, init, *counts = struct.unpack_from("<8sQQQQQ10I", data)
+    name, build_id, entries, exports, imports, relocs, natives, patches, strings, _zero = counts
+    at = struct.calcsize("<8sQQQQQ10I")
+
+    def rows(form, count):
+        nonlocal at
+        found = list(struct.iter_unpack(form, data[at:at + struct.calcsize(form) * count]))
+        at += struct.calcsize(form) * count
+        return found
+    parts = [rows(form, count) for form, count in (("<I", entries), ("<QII", exports), ("<II", imports), ("<QqII", relocs),
+                                                   ("<IIII", natives), ("<6I", patches))]
+    pool = data[at:at + strings]
+    string = lambda i: pool[i:pool.index(b"\0", i)].decode()
+    lines = [f"module {string(name)} {base:x} {size:x} {text:x} {init:x} {string(build_id)}"]
+    lines += [f"entry {a:x}" for a, in parts[0]] + [f"export {a:x} {string(n)}" for a, n, _zero in parts[1]]
+    lines += [f"import {weak} {string(n)}" for n, weak in parts[2]] + [f"reloc {off:x} {addend} {i}" for off, addend, i, _zero in parts[3]]
+    lines += [f"patch {off:x} {switched}" + "".join(f" {w:x}" for w in words[:n]) for off, switched, n, *words in parts[5]]
+    there = {}
+    for off, function, how, _zero in parts[4]:
+        function = re.sub(r"^hle_wrap_(_ZN2nn2os13GetSystemTickEv|nnosGetSystemTick)$", "tick", string(function))
+        there[base + off] = [*there.get(base + off, []), function] if how == dragoon.BY_NAME else [function]
+    return lines, there
+
+
+@unittest.skipIf(not LINUX or not shutil.which("clang") or missing(*GAME), missing(*GAME) or "needs Linux and clang")
+class Tables(unittest.TestCase):
+    """The runtime reads the game's program itself (runtime/dragoon_modules.c): it must find what tools/recomp.py finds."""
+    def test_against_the_tools(self):
+        import game_dll
+        import nso
+        game = made_up_game()
+        runtime = os.path.join(ROOT, "runtime")
+        names, addresses, exported = game_dll.runtime_functions(runtime)
+        # every native function there is, each doing nothing
+        text = ['#include "dragoon_run.h"\n#include "game_dll.h"\n#include "host.h"\n']
+        text += [f"void hle_{n}(Cpu *c) {{ (void)c; }}\n" for n in names]
+        text += [f"void hle_wrap_{a:x}(Cpu *c) {{ (void)c; }}\n" for a in addresses]
+        text += [f"void hle_wrap_{n}(Cpu *c, GuestFn *o) {{ (void)c; (void)o; }}\n" for n in exported]
+        text += ["const HleEntry hle_table[] = {\n", *(f'{{"{n}", hle_{n}}},\n' for n in names), "{0, 0}};\n",
+                 f"const u32 hle_count = {len(names)};\nvoid rt_unwind_jumpto(Cpu *c) {{ (void)c; }}\n"]
+        with tempfile.TemporaryDirectory(prefix="opensmash-dragoon-") as folder:
+            for name, what in (("natives.c", "".join(text)), ("funcs.c", game_dll.funcs_text(runtime)), ("generated.c", dragoon.runtime_text(runtime))):
+                with open(os.path.join(folder, name), "w", encoding="utf-8") as f:
+                    f.write(what)
+            # (for a runtime.h that shows Direct3D's types: only their names count here)
+            headers = [os.path.join(ROOT, "deps", "linux-toolchain", "dxvk-headers", "include", "native", "windows")]
+            program = os.path.join(folder, "tables")
+            r = subprocess.run(["clang", "-O1", "-w", "-mavx2", "-DSSBU_DRAGOON", "-I", "runtime", "-I", "runtime/linux/include",
+                                *(x for h in headers for x in ("-I", h)), "tests/dragoon/tables.c", "runtime/dragoon_modules.c",
+                                *(os.path.join(folder, n) for n in ("natives.c", "funcs.c", "generated.c")),
+                                "-Wl,--unresolved-symbols=ignore-all", "-o", program], cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+            r = subprocess.run([program, os.path.join(game, "exefs"), folder], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout[-1000:] + r.stderr[-1000:])
+            said = {}
+            for line in r.stdout.splitlines():
+                if line.startswith("module "):
+                    said[line.split()[1]] = now = []
+                now.append(line)
+            for module in dragoon.BOOT:
+                with self.subTest(module):
+                    lines, natives = module_file(os.path.join(game, "tables", module + ".module.bin"))
+                    self.assertEqual([x for x in said[module] if not x.startswith("native ")], lines)
+                    self.assertGreater(len(lines), 10)
+                    found = {int(x.split()[1], 16): x.split()[2:] for x in said[module] if x.startswith("native ")}
+                    self.assertEqual(found, natives)
+                    with open(os.path.join(folder, module + ".image"), "rb") as f:
+                        self.assertTrue(f.read() == bytes(nso.Module(os.path.join(game, "exefs", module)).image))
 
 
 LIBRARY = os.path.join(OUT, "dragoon", "release", "libdragoon_capi.a")
@@ -499,10 +588,12 @@ class Tools(unittest.TestCase):
                                   commit="a" * 40, tag="v0.1.0", repo="AlephZeroChill/osu-dragoon")
             self.assertTrue(dragoon.shipped(self.tree))
             self.assertEqual([c[1] for c in dragoon.commands(self.tree, 4)], [os.path.join(dragoon.TOOLS, "dragoon.py")])
-            # its modules: none yet, those of the program before it, its own
-            for runtime, wrong in (None, True), (0x1233, True), (0x1234, False):
+            # its plugins: none, one that isn't there, one for the program before it, its own
+            for runtime, wrong in (None, False), (0, True), (0x1233, True), (0x1234, False):
                 if runtime is not None:
-                    with open(os.path.join(self.tree, "dump", "modules", "main.module.bin"), "wb") as f:
+                    self.put("dump/modules/modules.txt", "main\nhdr\n")
+                if runtime:
+                    with open(os.path.join(self.tree, "dump", "modules", "hdr.module.bin"), "wb") as f:
                         f.write(struct.pack("<8sQ", dragoon.MAGIC, runtime) + b"more")
                 for reason in skyline.game_link_reason, skyline.needs_build:
                     with self.subTest(runtime=runtime, asked=reason.__name__):
@@ -536,8 +627,6 @@ class Tools(unittest.TestCase):
         self.put(f"build-linux/{dragoon.NOTE}", when=2000)
         with mock.patch.object(dragoon, "runtime_id", lambda runtime: 0x1234):
             dragoon.write_shipped(os.path.join(self.tree, "build-linux"), "runtime")
-            with open(os.path.join(self.tree, "dump", "modules", "main.module.bin"), "wb") as f:
-                f.write(struct.pack("<8sQ", dragoon.MAGIC, 0x1234) + b"more")
             self.assertFalse(skyline.need_standard_plugins(self.tree))
             self.assertIsNone(skyline.game_link_reason(self.tree))
             self.assertIsNone(skyline.needs_build(self.tree))
@@ -561,8 +650,6 @@ class Tools(unittest.TestCase):
                 mock.patch.object(dragoon, "runtime_id", lambda runtime: 0x1234), \
                 mock.patch.object(std_plugins, "PLUGINS", {}):
             dragoon.write_shipped(os.path.join(self.tree, "build"), "runtime")
-            with open(os.path.join(self.tree, "dump", "modules", "main.module.bin"), "wb") as f:
-                f.write(struct.pack("<8sQ", dragoon.MAGIC, 0x1234) + b"more")
             # Shipped Windows Dragoon runs dragoon.py only (never recomp.py or DLL compiler)
             cmds = skyline.link_commands(self.tree, 4)
             self.assertEqual([os.path.basename(c[1]) for c in cmds], ["dragoon.py"])
@@ -577,7 +664,8 @@ class Tools(unittest.TestCase):
                 self.assertEqual(skyline.plugin_state(self.tree, "hdr", ["plugin.nro"])[0]["built"], False)
                 self.assertIn("hdr's plugin isn't in the game", skyline.game_link_reason(self.tree, mods=True))
                 self.put("dump/modules/modules.txt", "main\nsubsdk0\nsdk\nhdr\n")
-                self.put("dump/modules/hdr.module.bin", when=2000)
+                with open(os.path.join(self.tree, "dump", "modules", "hdr.module.bin"), "wb") as f:
+                    f.write(struct.pack("<8sQ", dragoon.MAGIC, 0x1234) + b"more")
                 self.assertEqual(skyline.plugin_state(self.tree, "hdr", ["plugin.nro"])[0]["built"], True)
                 self.assertIsNone(skyline.game_link_reason(self.tree, mods=True))
 

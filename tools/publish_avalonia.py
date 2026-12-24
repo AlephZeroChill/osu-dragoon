@@ -60,6 +60,7 @@ def copy_notices(output):
     shutil.copy2(ROOT / "OpenSmash.Avalonia" / "Inter-LICENSE.txt", destination)
     shutil.copy2(ROOT / "OpenSmash.Avalonia" / "Assets" / "CascadiaMono-LICENSE.txt", destination)
     shutil.copy2(ROOT / "OpenSmash.Avalonia" / "Assets" / "README.md", destination / "Font-Versions.md")
+    shutil.copy2(ROOT / "OpenSmash.Core" / "ZstdSharp-LICENSE.txt", destination)
     packages = []
     for identity, metadata in assets["libraries"].items():
         if metadata.get("type") != "package":

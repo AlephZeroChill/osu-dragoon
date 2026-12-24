@@ -12,7 +12,7 @@ Quickest path from download to playing. Nothing in this repository or its releas
 - **CPU:** x86-64 with **AVX2** (for Dragoon JIT; SSE4.2-only CPUs and Apple Silicon require the static recompilation build in [BUILDING.md](BUILDING.md) / [MACOS.md](MACOS.md)).
 - **GPU:** Vulkan 1.1+ driver (AMD, NVIDIA, or Intel). Native Vulkan is used by default on Linux and Windows, with Direct3D 11 / DXVK fallback.
 - **OS:** Linux (Ubuntu 22.04 / glibc 2.35 or newer) or 64-bit Windows 10/11.
-- **Disk space:** ~1 GB for Dragoon setup (game files and the 13.0.5 update are read in place).
+- **Disk space:** ~1 GB free (game files and the 13.0.5 update are read in place).
 
 ## Linux (AppImage — Recommended)
 
@@ -24,9 +24,10 @@ Quickest path from download to playing. Nothing in this repository or its releas
    ```
    (If your system lacks FUSE, run with `APPIMAGE_EXTRACT_AND_RUN=1`.)
    It unpacks into `~/.local/share/OpenSmash` (`OPENSMASH_HOME` overrides this) and opens the launcher.
-3. Select your **Game files** folder and **Keys** folder (yuzu, forks, and Ryujinx directories — including Flatpak installs — are auto-detected), enter a display name, and click **Set up**.
-   - Setup indexes your game and 13.0.5 update in place in under a minute (~1 GB used).
-   - Leave your game files where they are; if you move them later, re-run setup from **Settings → Game**.
+3. If your game and keys are in an emulator's folders (yuzu, its forks, Ryujinx, Flatpak installs too), the launcher finds them and sets itself up. Otherwise choose your **Game files** folder and your **Keys** folder; setup starts by itself.
+   - Setup takes a few seconds. It reads your game and its 13.0.5 update where they are.
+   - Leave your game files there; if you move them later, set up again from **Settings → Game**.
+   - Your name for online play, and the optional firmware for your console's own fonts, are in the settings.
 4. Click **Play Now**.
 
 ## Building from source (Linux & Windows)

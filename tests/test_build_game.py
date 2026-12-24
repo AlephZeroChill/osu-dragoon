@@ -137,33 +137,14 @@ class BuildStepsTests(unittest.TestCase):
         self.assertEqual(call[call.index('--app') + 1], '01006A800016E000')
         self.assertTrue(any('arc.py' in ' '.join(c) for c in self.calls))   # and on to the fighters
 
-    def test_a_finished_program_needs_only_the_game_files(self):
-        """The program came in a package: no tools, nothing compiled, no modding plugins or fighter NRO extraction,
-        and the game's data read from its own file."""
+    def test_a_finished_program_is_not_built(self):
+        """The program came in a package: the launcher's setup reads the game files, and nothing here is touched."""
         import dragoon
-        import isa
-        def never(*_a, **_k):
-            raise AssertionError("not for a finished program")
-        self.args.prepare_only = False
-        self.ns.update(check_tools=never, install_packages=never, build_linux_program=never, build_is_current=never,
-                       plugins_first=never, missing_packages=lambda path: [],
-                       online_files=never if self.ns['LINUX'] else (lambda log: None), in_use=never)
-        with mock.patch.dict(os.environ), \
-                mock.patch.object(dragoon, 'shipped', lambda tree: True), \
-                mock.patch.object(isa, 'target', lambda out: ('avx2', '')):
-            os.environ.pop('SSBU_DATA_IN_PLACE', None)
-            self.calls.clear(), self.logged.clear()
-            self.ns['build'](self.args)
-            self.assertTrue(self.ns['data_in_place']())
-            steps = [m.strip() for m in self.logged if m.strip().startswith('[')]
-            self.assertEqual([m[:6].strip() for m in steps], [f'[{n}/6]' for n in range(1, 7)])
-            self.assertFalse([m for m in steps if 'compil' in m.lower() or 'build' in m.lower() or 'plugin' in m.lower() or 'fighter' in m.lower()])
-            self.assertFalse(any('arc.py' in ' '.join(c) for c in self.calls))
-            self.assertTrue(self.calls[-1][1].endswith('dragoon.py'), self.calls[-1])
-        with mock.patch.object(dragoon, 'shipped', lambda tree: True), mock.patch.object(isa, 'target', lambda out: ('x86-64-v2', '')):
+        with mock.patch.object(dragoon, 'shipped', lambda tree: True):
             with self.assertRaises(self.ns['Failed']) as e:
                 self.ns['build'](self.args)
-            self.assertIn('AVX2', str(e.exception))
+        self.assertIn('launcher', str(e.exception))
+        self.assertEqual(self.calls, [])
 
     def test_mods_read_the_game_from_where_it_is_now(self):
         """The game's files were moved: tools/mods.py's copy of romfs.cfg follows, if there is one."""

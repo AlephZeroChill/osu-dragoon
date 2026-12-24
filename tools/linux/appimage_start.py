@@ -119,24 +119,16 @@ def show(message):
             return
 
 
-def refresh_modules_if_stale(folder):
-    """If an updated AppImage changed its runtime HLE/wrap table (runtime_id), refresh dump/modules/*.module.bin."""
-    exefs = os.path.join(folder, "dump", "exefs")
-    main_mod = os.path.join(folder, "dump", "modules", "main.module.bin")
-    if not (os.path.isdir(exefs) and os.path.isfile(main_mod)):
+def refresh_plugins(folder):
+    """The modding plugins, prepared again where that was for the program of another version (tools/dragoon.py)."""
+    if not os.path.isfile(os.path.join(folder, "dump", "modules", "modules.txt")):   # (none, as in most folders)
         return
-    tools_dir = os.path.join(folder, "tools")
-    if tools_dir not in sys.path:
-        sys.path.insert(0, tools_dir)
-    import dragoon
-    if not dragoon.for_another_program(folder):
-        return
-    py = os.path.join(folder, "deps", "venv", "bin", "python")
-    if not os.path.isfile(py):
-        py = sys.executable
-    subprocess.run([py, os.path.join(tools_dir, "dragoon.py"), exefs,
-                    "--out", os.path.join(folder, "dump", "modules"),
-                    "--nro", os.path.join(folder, "dump", "nro")], cwd=folder, check=True)
+    tools = os.path.join(folder, "tools")
+    if subprocess.run([sys.executable, "-B", "-c", "import sys, dragoon; sys.exit(dragoon.for_another_program(sys.argv[1]))", folder],
+                      cwd=tools).returncode:
+        subprocess.run([sys.executable, "-B", os.path.join(tools, "dragoon.py"), os.path.join(folder, "dump", "exefs"),
+                        "--out", os.path.join(folder, "dump", "modules"), "--nro", os.path.join(folder, "dump", "nro")],
+                       cwd=folder, check=True)
 
 
 def main(argv=None):
@@ -145,7 +137,7 @@ def main(argv=None):
     folder = home()
     try:
         changed = install(PACKAGE, folder)
-        refresh_modules_if_stale(folder)
+        refresh_plugins(folder)
     except (OSError, SystemExit, subprocess.CalledProcessError) as e:
         msg = e.strerror if isinstance(e, OSError) and e.strerror else str(e)
         show(f"OpenSmash could not be put into {folder}: {msg}")

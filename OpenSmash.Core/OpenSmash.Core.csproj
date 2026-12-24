@@ -13,6 +13,8 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
+    <!-- (GameFiles: zstd for data.arc's file table and compressed packages; managed code, MIT) -->
+    <PackageReference Include="ZstdSharp.Port" Version="0.8.6" />
   </ItemGroup>
   <ItemGroup>
     <!-- the accounts service (Supabase URL and its publishable key): empty in the repository, filled by the release
