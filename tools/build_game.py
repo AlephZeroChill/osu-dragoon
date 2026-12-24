@@ -836,6 +836,7 @@ def find_program(game, keys):
     and DLC .nsp packages)."""
     import gamefiles
     result = gamefiles.scan(game, keys)
+    gamefiles.augment_from_emulators(result, keys)
     contents, unread = result["contents"], result["unread"]
     for line in gamefiles.summary(result):
         log(f"  {line}")
@@ -1810,11 +1811,15 @@ def build(a):
             import nca as _nca
             dlc_targets = [dlc]
             if dlc == game:
-                pkg_paths = list(dict.fromkeys(
-                    c["path"] for c in result["contents"]
-                    if c.get("kind") == "dlc" and c.get("app") == rec["app"] and c.get("path")))
-                if pkg_paths and all(p.lower().endswith(_nca.AOC_PACKAGES) and os.path.isfile(p) for p in pkg_paths):
-                    dlc_targets = pkg_paths
+                extra_dlc = [d for d in (result.get("dlc_folders") or []) if os.path.isdir(d)]
+                if extra_dlc:
+                    dlc_targets = extra_dlc
+                else:
+                    pkg_paths = list(dict.fromkeys(
+                        c["path"] for c in result["contents"]
+                        if c.get("kind") == "dlc" and c.get("app") == rec["app"] and c.get("path")))
+                    if pkg_paths and all(p.lower().endswith(_nca.AOC_PACKAGES) and os.path.isfile(p) for p in pkg_paths):
+                        dlc_targets = pkg_paths
             run([sys.executable, os.path.join("tools", "nca.py"), "aoc-cfg", *dlc_targets, "--keys", keys,
                  "--out", os.path.join("dump", "modules", "aoc.cfg"), "--app", f"{title & ~0xFFF:016X}"]
                 + (["--merge"] if again else []),

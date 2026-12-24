@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Http;
@@ -313,9 +314,34 @@ public sealed partial class MainWindow
         }
         await CheckDragoonUpdate();
         if (!_closed)
+        {
+            if (launcherReplaced && TryRestartUpdatedLauncher(p)) return;
             Surface.Alert("OPENSMASH UPDATED", launcherReplaced
                 ? $"Updated to {rel.Tag}. Your save, mods and settings were kept. Close and reopen the launcher to use the updated launcher."
                 : $"Updated to {rel.Tag}. Your save, mods and settings were kept.");
+        }
+    }
+
+    // A single-file .NET launcher re-opens its executable by path for lazy assembly loads (e.g. HarfBuzzSharp
+    // when opening Host / Join); once an update replaces that file on disk, staying in the old process can fail
+    // with FileNotFoundException, so start the updated launcher and close this window immediately.
+    bool TryRestartUpdatedLauncher(Project p)
+    {
+        string launcher = p.PathIn(p.Platform == DesktopPlatform.Windows ? "OpenSmash.Avalonia.exe" : "OpenSmash-Launcher");
+        if (!File.Exists(launcher)) return false;
+        try
+        {
+            var info = new Command(launcher, ["--project", p.Root], p.Root).StartInfo();
+            info.UseShellExecute = false;
+            using var started = Process.Start(info);
+            if (started == null) return false;
+            Close();
+            return true;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 
     static void ApplyDragoonZip(string zipPath, string root)
@@ -345,7 +371,18 @@ public sealed partial class MainWindow
             Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
             string tmp = dest + ".upd";
             entry.ExtractToFile(tmp, overwrite: true);
-            File.Move(tmp, dest, overwrite: true);
+            try
+            {
+                File.Move(tmp, dest, overwrite: true);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                // On Windows a running executable cannot be overwritten in place, but can be renamed aside.
+                string old = dest + ".old";
+                try { if (File.Exists(old)) File.Delete(old); } catch (Exception) { }
+                File.Move(dest, old, overwrite: true);
+                File.Move(tmp, dest, overwrite: true);
+            }
         }
     }
 }

@@ -335,5 +335,64 @@ class FolderTests(unittest.TestCase):
                              ('program', '0123456789abcdef0123456789abcdef.nca', 'Game.nsz', None))
 
 
+class EmulatorAugmentTests(unittest.TestCase):
+    def test_merges_13_0_5_update_and_dlc_from_emulator_registered_dir(self):
+        with tempfile.TemporaryDirectory(prefix='gamefiles-emu-') as tmp:
+            game_dir = os.path.join(tmp, 'roms')
+            reg_dir = os.path.join(tmp, 'yuzu', 'nand', 'user', 'Contents', 'registered')
+            os.makedirs(game_dir)
+            os.makedirs(reg_dir)
+            base = dict(record('base.nca', 'base', container='smash.xci'), path=os.path.join(game_dir, 'smash.xci'), version=0)
+            result = {'folder': game_dir, 'contents': [base], 'unread': []}
+            upd = dict(record('upd.nca', 'update', version=2031616), path=os.path.join(reg_dir, 'upd.nca'), romfs='patch', display_version='13.0.5')
+            dlc = dict(record('dlc.nca', 'dlc', type='data'), path=os.path.join(reg_dir, 'dlc.nca'))
+            saved = gamefiles._scan_registered_app
+            gamefiles._scan_registered_app = lambda folder, keys, app=APP: [upd, dlc] if folder == reg_dir else []
+            try:
+                gamefiles.augment_from_emulators(result, tmp, extra_dirs=[reg_dir])
+            finally:
+                gamefiles._scan_registered_app = saved
+            picked = gamefiles.pick_program(result['contents'])
+            self.assertEqual(picked['path'], os.path.join(reg_dir, 'upd.nca'))
+            self.assertEqual(gamefiles.base_program(result['contents'], picked)['path'], os.path.join(game_dir, 'smash.xci'))
+            self.assertIsNone(gamefiles.folder_problem(result, picked))
+            self.assertEqual(result['extra_folders'], [reg_dir])
+            self.assertEqual(result['dlc_folders'], [reg_dir])
+            self.assertTrue(any('emulator update/DLC folder:' in line for line in gamefiles.summary(result)))
+
+    def test_does_not_augment_without_base_game(self):
+        with tempfile.TemporaryDirectory(prefix='gamefiles-emu-empty-') as tmp:
+            game_dir = os.path.join(tmp, 'empty')
+            reg_dir = os.path.join(tmp, 'registered')
+            os.makedirs(game_dir)
+            os.makedirs(reg_dir)
+            result = {'folder': game_dir, 'contents': [], 'unread': []}
+            called = []
+            saved = gamefiles._scan_registered_app
+            gamefiles._scan_registered_app = lambda folder, keys, app=APP: called.append(folder) or []
+            try:
+                gamefiles.augment_from_emulators(result, tmp, extra_dirs=[reg_dir])
+            finally:
+                gamefiles._scan_registered_app = saved
+            self.assertEqual(called, [])
+            self.assertNotIn('extra_folders', result)
+
+    def test_emulator_registered_dirs_discovers_windows_and_respects_opt_out(self):
+        with tempfile.TemporaryDirectory(prefix='gamefiles-reg-') as tmp:
+            eden_reg = os.path.join(tmp, 'eden', 'nand', 'user', 'Contents', 'registered')
+            ryu_reg = os.path.join(tmp, 'Ryujinx', 'bis', 'user', 'Contents', 'registered')
+            os.makedirs(eden_reg)
+            os.makedirs(ryu_reg)
+            found = gamefiles.emulator_registered_dirs(environ={'APPDATA': tmp}, home=tmp)
+            self.assertEqual(found, [os.path.abspath(eden_reg), os.path.abspath(ryu_reg)])
+            portable_keys = os.path.join(tmp, 'portable_emu', 'keys')
+            portable_reg = os.path.join(tmp, 'portable_emu', 'nand', 'user', 'Contents', 'registered')
+            os.makedirs(portable_keys)
+            os.makedirs(portable_reg)
+            found_with_keys = gamefiles.emulator_registered_dirs(environ={'APPDATA': tmp}, home=tmp, keys=portable_keys)
+            self.assertEqual(found_with_keys[0], os.path.abspath(portable_reg))
+            self.assertEqual(gamefiles.emulator_registered_dirs(environ={'APPDATA': tmp, 'OPENSMASH_EMULATOR_REGISTERED': '0'}, home=tmp, keys=portable_keys), [])
+
+
 if __name__ == '__main__':
     unittest.main()

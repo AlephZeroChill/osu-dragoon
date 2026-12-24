@@ -34,6 +34,13 @@ static Uint64 mouse_moved_at;
 static CRITICAL_SECTION title_lock;
 static char title_pending[256];
 static volatile LONG title_dirty;
+static DWORD window_tid;
+static CRITICAL_SECTION clip_call_lock;
+static CRITICAL_SECTION clip_lock;
+static HANDLE clip_done;
+static char clip_pending[256];
+static volatile LONG clip_dirty;
+static int clip_ok;
 
 void gfx_hotkey(int n);   /* (gpu_d3d11.c) F1 + n was pressed */
 
@@ -179,7 +186,11 @@ static int unseen(void) {
 }
 
 int rt_window_init(void) {
+    window_tid = GetCurrentThreadId();
     InitializeCriticalSection(&title_lock);
+    InitializeCriticalSection(&clip_call_lock);
+    InitializeCriticalSection(&clip_lock);
+    clip_done = CreateEventA(NULL, FALSE, FALSE, NULL);
     const char *warm_only = getenv("SSBU_VK_WARM_ONLY");
     if (warm_only && !strcmp(warm_only, "1")) return 1;
     video_hints();
@@ -286,6 +297,18 @@ void rt_window_loop(int every, void (*status)(void)) {
             LeaveCriticalSection(&title_lock);
             SDL_SetWindowTitle(window, buf[0] ? buf : "Super Smash Bros. Ultimate");
         }
+        if (window && InterlockedExchange(&clip_dirty, 0)) {
+            char buf[256];
+            EnterCriticalSection(&clip_lock);
+            snprintf(buf, sizeof buf, "%s", clip_pending);
+            LeaveCriticalSection(&clip_lock);
+            int ok = SDL_SetClipboardText(buf) == 0;
+            if (!ok) fprintf(stderr, "[display] clipboard copy failed: %s\n", SDL_GetError());
+            EnterCriticalSection(&clip_lock);
+            clip_ok = ok;
+            if (clip_done) SetEvent(clip_done);
+            LeaveCriticalSection(&clip_lock);
+        }
         if (window) idle_pointer(now);
         if (every > 0 && status && now - last >= (Uint64)every * 1000) {
             last = now;
@@ -302,6 +325,36 @@ void gfx_set_status(const char *text) {
     else title_pending[0] = 0;
     LeaveCriticalSection(&title_lock);
     InterlockedExchange(&title_dirty, 1);
+}
+
+/* (gpu_display.c display_clipboard_copy) text onto the clipboard on SDL's video thread: 1 done, 0 failed */
+int rt_clipboard_copy(const char *text) {
+    if (!window || !text || !*text) return 0;
+    if (GetCurrentThreadId() == window_tid) {
+        int ok = SDL_SetClipboardText(text) == 0;
+        if (!ok) fprintf(stderr, "[display] clipboard copy failed: %s\n", SDL_GetError());
+        return ok;
+    }
+    if (!clip_done) return 0;
+    EnterCriticalSection(&clip_call_lock);
+    EnterCriticalSection(&clip_lock);
+    snprintf(clip_pending, sizeof clip_pending, "%s", text);
+    clip_ok = 0;
+    ResetEvent(clip_done);
+    LeaveCriticalSection(&clip_lock);
+    InterlockedExchange(&clip_dirty, 1);
+    SDL_Event wake;
+    memset(&wake, 0, sizeof wake);
+    wake.type = SDL_USEREVENT;
+    SDL_PushEvent(&wake);
+    int ok = 0;
+    if (WaitForSingleObject(clip_done, 500) == WAIT_OBJECT_0) {
+        EnterCriticalSection(&clip_lock);
+        ok = clip_ok;
+        LeaveCriticalSection(&clip_lock);
+    }
+    LeaveCriticalSection(&clip_call_lock);
+    return ok;
 }
 
 /* Vulkan surface helpers for runtime/gpu_vk.c and runtime/gpu_vulkan.c (supports X11 and Wayland). */

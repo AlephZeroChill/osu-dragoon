@@ -2391,7 +2391,13 @@ function Main {
             return 1
         }
         $shipped = Test-ShippedDragoon
-        $updated = if ($shipped) { $false } else { Step-Update }
+        if ($shipped) {
+            Write-Step '[1/10] Check package'
+            Write-Info 'using bundled OSUDragoon build'
+            $updated = $false
+        } else {
+            $updated = Step-Update
+        }
         if ($UpdateOnly) {
             # the launcher only asked for the files: do not run the rest of setup.
             $swapped = Update-LauncherExe
@@ -2412,7 +2418,14 @@ function Main {
         Step-CheckPc
         Step-Python
         if (-not $Script:Python) { Write-Host ''; Write-Host '(dry run) the later steps need Python; stopping here' -ForegroundColor DarkGray; return 0 }
-        if (-not $shipped) {
+        if ($shipped) {
+            Write-Step '[4/10] Runtime'
+            Write-Info 'bundled (Dragoon)'
+            Write-Step '[5/10] SDL3 (controllers)'
+            Write-Info 'bundled'
+            Write-Step '[6/10] Music and movie codecs'
+            Write-Info 'bundled'
+        } else {
             Step-Compiler
             Step-Sdl3
             Step-Codecs
@@ -2421,6 +2434,8 @@ function Main {
         Step-Extras $answers
         $built = Step-Build $answers
         if ($shipped) {
+            Write-Step '[10/10] Shaders'
+            Write-Info 'optional (run Prepare Shaders anytime from Settings)'
             Write-Host ''
             Write-Host 'Done. Start the game from the launcher, or the shortcut on the desktop.' -ForegroundColor Green
             return 0

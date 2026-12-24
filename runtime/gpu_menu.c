@@ -79,7 +79,7 @@ static void copy_room_code(void)
     if (!kind)
         toast_for("No room code yet", 4000);
     else if (!display_clipboard_copy(code))
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
         toast_for("Could not copy the room code: it is in netplay_address.txt", 8000);
 #else
         toast_for("Your room code is in netplay_address.txt", 8000);   /* (no clipboard here) */

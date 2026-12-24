@@ -1427,6 +1427,9 @@ int display_clipboard_copy(const char *text) {
     if (mem && !done) GlobalFree(mem);
     CloseClipboard();
     return done;
+#elif defined(__linux__)
+    int rt_clipboard_copy(const char *text);   /* (linux/window.c: SDL_SetClipboardText on the window thread) */
+    return text ? rt_clipboard_copy(text) : 0;
 #else
     (void)text;
     return 0;

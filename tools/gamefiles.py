@@ -265,6 +265,157 @@ def scan(folder, keys, depth=2, convert_nsz=True):   # (two levels: Game\Updates
     return {"folder": os.path.abspath(folder), "contents": contents, "unread": unread}
 
 
+def emulator_registered_dirs(environ=None, home=None, keys=None):
+    """Existing Switch emulator installed-content folders (where yuzu/eden/sudachi/citron/suyu and Ryujinx
+    store installed updates and DLC, separate from the user's base .nsp/.xci ROM folder). Checks sibling
+    folders of `keys` first so portable emulator installs (and whichever emulator's keys were picked) win."""
+    env = os.environ if environ is None else environ
+    if env.get("OPENSMASH_EMULATOR_REGISTERED", "").strip().lower() in ("0", "off", "false", "no"):
+        return []
+    user_home = os.path.expanduser("~") if home is None else home
+    candidates = []
+    if keys:
+        emu_root = os.path.dirname(os.path.abspath(keys))
+        candidates.extend([
+            os.path.join(emu_root, "nand", "user", "Contents", "registered"),
+            os.path.join(emu_root, "sdmc", "Nintendo", "Contents", "registered"),
+            os.path.join(emu_root, "bis", "user", "Contents", "registered"),
+            os.path.join(emu_root, "sdcard", "Nintendo", "Contents", "registered"),
+        ])
+    yuzu_forks = ("yuzu", "eden", "sudachi", "citron", "suyu")
+    if os.name == "nt" or (environ is not None and env.get("APPDATA")):
+        appdata = env.get("APPDATA", "")
+        if appdata:
+            for name in yuzu_forks:
+                candidates.append(os.path.join(appdata, name, "nand", "user", "Contents", "registered"))
+                candidates.append(os.path.join(appdata, name, "sdmc", "Nintendo", "Contents", "registered"))
+            candidates.append(os.path.join(appdata, "Ryujinx", "bis", "user", "Contents", "registered"))
+            candidates.append(os.path.join(appdata, "Ryujinx", "sdcard", "Nintendo", "Contents", "registered"))
+    elif sys.platform == "darwin":
+        app_sup = os.path.join(user_home, "Library", "Application Support")
+        for name in yuzu_forks:
+            candidates.append(os.path.join(app_sup, name, "nand", "user", "Contents", "registered"))
+            candidates.append(os.path.join(app_sup, name, "sdmc", "Nintendo", "Contents", "registered"))
+        candidates.append(os.path.join(app_sup, "Ryujinx", "bis", "user", "Contents", "registered"))
+        candidates.append(os.path.join(app_sup, "Ryujinx", "sdcard", "Nintendo", "Contents", "registered"))
+    else:
+        xdg_data = env.get("XDG_DATA_HOME") or os.path.join(user_home, ".local", "share")
+        xdg_cfg = env.get("XDG_CONFIG_HOME") or os.path.join(user_home, ".config")
+        for name in yuzu_forks:
+            candidates.append(os.path.join(xdg_data, name, "nand", "user", "Contents", "registered"))
+            candidates.append(os.path.join(xdg_data, name, "sdmc", "Nintendo", "Contents", "registered"))
+        candidates.append(os.path.join(xdg_cfg, "Ryujinx", "bis", "user", "Contents", "registered"))
+        candidates.append(os.path.join(xdg_cfg, "Ryujinx", "sdcard", "Nintendo", "Contents", "registered"))
+        # Flatpak emulator data/config folders
+        candidates.append(os.path.join(user_home, ".var", "app", "org.yuzu_emu.yuzu", "data", "yuzu", "nand", "user", "Contents", "registered"))
+        candidates.append(os.path.join(user_home, ".var", "app", "org.yuzu_emu.yuzu", "data", "yuzu", "sdmc", "Nintendo", "Contents", "registered"))
+        candidates.append(os.path.join(user_home, ".var", "app", "org.ryujinx.Ryujinx", "config", "Ryujinx", "bis", "user", "Contents", "registered"))
+        candidates.append(os.path.join(user_home, ".var", "app", "org.ryujinx.Ryujinx", "config", "Ryujinx", "sdcard", "Nintendo", "Contents", "registered"))
+    seen, out = set(), []
+    for d in candidates:
+        if not d or not os.path.isdir(d):
+            continue
+        key = os.path.normcase(os.path.abspath(d))
+        if key not in seen:
+            seen.add(key)
+            out.append(os.path.abspath(d))
+    return out
+
+
+def _scan_registered_app(folder, keys, app=APP_ID):
+    """Scan an emulator registered-content folder for `app`'s NCAs only (ignoring other games and unreadable NCAs)."""
+    ncas, _nsps = list_ncas(folder, depth=2, convert_nsz=False)
+    contents, metas = [], []
+    for path, name in ncas:
+        try:
+            nca = Nca(path, keys)
+        except (SystemExit, OSError, ValueError, struct.error):
+            continue
+        try:
+            if app_of(nca.title_id) != app:
+                continue
+            rec = describe_nca(nca, path, name, None)
+            if nca.content_type == 1:
+                info = cnmt_info(nca)
+                if info:
+                    title, version, mtype, ids = info
+                    rec["version"] = version
+                    rec["kind"] = META_KINDS.get(mtype, rec["kind"])
+                    metas.append((title, version, mtype, ids))
+            elif nca.content_type == 2:
+                info = nacp_info(nca)
+                if info:
+                    rec["game"], rec["display_version"] = info
+            contents.append(rec)
+        except (SystemExit, OSError, ValueError, struct.error):
+            continue
+        finally:
+            nca.f.close()
+    apply_metadata(contents, metas)
+    return contents
+
+
+def augment_from_emulators(result, keys, extra_dirs=None, app=APP_ID):
+    """When the user's game folder holds the base game (e.g. 1.0.0 .nsp/.xci) without the required 13.0.5
+    update and/or DLC, also check emulator NAND registered-content folders (where yuzu/eden/Ryujinx install
+    updates and DLC separately from ROM folders) and merge any matching 13.0.5 update or DLC records."""
+    contents = result["contents"]
+    has_base = any(c["type"] == "program" and int(c["app"], 16) == app and c["kind"] == "base" for c in contents)
+    if not has_base:
+        return result
+    need_update = not any(
+        c["type"] == "program" and int(c["app"], 16) == app and game_version.program_version(c) == game_version.REQUIRED
+        for c in contents
+    )
+    folder = result.get("folder") or ""
+    need_dlc = (
+        not any(c["kind"] == "dlc" and int(c["app"], 16) == app for c in contents)
+        and not (folder and os.path.isdir(os.path.join(folder, "dlc")))
+    )
+    if not need_update and not need_dlc:
+        return result
+    dirs = emulator_registered_dirs(keys=keys) if extra_dirs is None else list(extra_dirs)
+    folder_key = os.path.normcase(os.path.abspath(folder)) if folder else ""
+    extra_folders = list(result.get("extra_folders") or [])
+    dlc_folders = list(result.get("dlc_folders") or [])
+    for reg_dir in dirs:
+        if not reg_dir or not os.path.isdir(reg_dir):
+            continue
+        if folder_key and os.path.normcase(os.path.abspath(reg_dir)) == folder_key:
+            continue
+        cand = _scan_registered_app(reg_dir, keys, app=app)
+        used = False
+        if need_update:
+            req_updates = [
+                c for c in cand
+                if c["type"] == "program" and c["kind"] == "update"
+                and game_version.program_version(c) == game_version.REQUIRED
+            ]
+            if req_updates:
+                for c in cand:
+                    if c["kind"] == "update":
+                        contents.append(c)
+                need_update = False
+                used = True
+        if need_dlc:
+            dlcs = [c for c in cand if c["kind"] == "dlc"]
+            if dlcs:
+                contents.extend(dlcs)
+                need_dlc = False
+                used = True
+                if reg_dir not in dlc_folders:
+                    dlc_folders.append(reg_dir)
+        if used and reg_dir not in extra_folders:
+            extra_folders.append(reg_dir)
+        if not need_update and not need_dlc:
+            break
+    if extra_folders:
+        result["extra_folders"] = extra_folders
+    if dlc_folders:
+        result["dlc_folders"] = dlc_folders
+    return result
+
+
 # ---- pure: what to build from -------------------------------------------------------------------
 def pick_program(contents, app=APP_ID):
     """The program record to build from, among a scan's contents: a Program NCA, as a file of its
@@ -399,6 +550,8 @@ def summary(result, app=APP_ID):
     dlc = {c["title_id"] for c in ours if c["kind"] == "dlc"}
     if dlc:
         lines.append(f"DLC: {len(dlc)} add-on content{'s' if len(dlc) != 1 else ''}")
+    for extra in result.get("extra_folders") or ():
+        lines.append(f"emulator update/DLC folder: {extra}")
     if not ours and contents:
         lines.append("None of them is Super Smash Bros. Ultimate's.")
     if others:
@@ -424,6 +577,7 @@ def main():
     if not os.path.isdir(a.folder):
         raise SystemExit(f"there is no folder {a.folder}")
     result = scan(a.folder, a.keys, convert_nsz=a.convert_nsz)
+    augment_from_emulators(result, a.keys)
     try:
         program = pick_program(result["contents"])
         problem = folder_problem(result, program) or game_version.scan_problem(program)
