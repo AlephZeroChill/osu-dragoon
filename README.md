@@ -2,7 +2,7 @@
 
 **Dragoon** is a generalized, MIT-licensed optimizing JIT compiler library written in Rust for emulators and native runtimes that demand **high performance, low latency, and fast deterministic rollback** (targeting x86-64 from MIPS/R4300, PowerPC, and AArch64 guests, with first-class store-marking built directly into generated code).
 
-**This repository is Dragoon's first full-scale target:** a fork of [OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) that replaces upstream's static C recompiler with Dragoon while keeping the native Switch runtime (Vulkan/Direct3D 11 graphics, audio, controllers and GameCube adapters, ARCropolis/Skyline modding, and rollback netplay).
+**This repository is Dragoon's first full-scale target:** a fork of [OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) that replaces upstream's static C recompiler with Dragoon while keeping the Switch HLE runtime (Vulkan/Direct3D 11 graphics, audio, controllers and GameCube adapters, ARCropolis/Skyline modding, and rollback netplay).
 
 > [!IMPORTANT]
 > **This repository does not contain the game.** It holds no game files, keys, firmware, or saves, and never will. You need your own copy of *Super Smash Bros. Ultimate* (version **13.0.5**) and keys dumped from your own Nintendo Switch.
@@ -36,7 +36,7 @@ Requires x86-64 with **AVX2**, a **Vulkan** driver, Ubuntu 22.04 or newer, and y
 2. Confirm your game and keys folders (yuzu, forks, and Ryujinx folders — including Flatpak installs — are auto-detected; firmware is optional for Switch system fonts) and click **Set up**.
 3. Click **Play Now**.
 
-The game is read directly from your own `.nsp`/`.xci`/`.nca` files while playing, so leave them where they are (if you move them, the launcher guides you back to setup). To update later, run a newer AppImage; your saves, mods, and settings stay intact.
+The game is read directly from your own `.nsp`/`.xci`/`.nca` files while playing, so leave them where they are (if you move them, the launcher guides you back to setup). Updates are checked and applied automatically from [GitHub Releases](https://github.com/AlephZeroChill/osu-dragoon/releases) in **Settings → Update** (with SHA-256 verification), or by running a newer AppImage; your saves, mods, and settings stay intact.
 
 To build the AppImage yourself from git: `python3 tools/linux/ready_made.py` (needs the .NET 8 SDK, `mksquashfs`, and Podman or Docker; see [docs/DRAGOON.md#the-appimage](docs/DRAGOON.md#the-appimage)).
 
@@ -58,7 +58,7 @@ python3 tools/build_game.py --dragoon
 powershell -ExecutionPolicy Bypass -File tools\install_opensmash.ps1 -SkipBuild
 deps\venv\Scripts\python.exe tools\build_game.py --dragoon
 ```
-See [docs/DRAGOON.md#windows-program-on-linux](docs/DRAGOON.md#windows-program-on-linux) for cross-building `build/ssbu.exe` from Linux.
+See [docs/DRAGOON.md#cross-building-for-windows-on-linux](docs/DRAGOON.md#cross-building-for-windows-on-linux) for cross-building `build/ssbu.exe` from Linux.
 
 **Static recompilation fallback:** Pass `--no-dragoon` to build the statically recompiled executable instead (required on SSE4.2-only x86-64 CPUs and macOS Apple Silicon; see [docs/BUILDING.md](docs/BUILDING.md) and [docs/MACOS.md](docs/MACOS.md)).
 
@@ -66,16 +66,16 @@ See [docs/DRAGOON.md#windows-program-on-linux](docs/DRAGOON.md#windows-program-o
 
 - **Dragoon JIT runtime:** Generalized optimizing ARM64 → x86-64 JIT with low-priority background precompilation, warm-start `regions.bin` caching, on-demand NRO loading, and built-in write-mark instrumentation.
 - **Online & rollback netplay:** Regional official lobbies (EU, NA East, South America; **Auto** picks the fastest), private/LAN rooms with room codes, Discord/account sign-in, GSP & mastery leaderboards, sub-millisecond mark-based rollback with automatic input delay, and solo rollback against vanilla netcode ([docs/MULTIPLAYER.md](docs/MULTIPLAYER.md)).
-- **Low-latency rendering:** Draws after the logic frame without queuing extra frames behind presentation, supports 120/240 Hz on Linux, Vulkan / DXVK (default) and Direct3D 11, ultrawide support ([docs/ULTRAWIDE.md](docs/ULTRAWIDE.md)), and background shader pre-compilation.
+- **Low-latency rendering:** Draws after the logic frame without queuing extra frames behind presentation, supports 120/240 Hz on Linux, native **Vulkan** by default on both Linux and Windows (with Direct3D 11 / DXVK fallback), ultrawide support ([docs/ULTRAWIDE.md](docs/ULTRAWIDE.md)), and non-blocking async shader compilation with optional background pre-compilation.
 - **Complete save out of the box:** All base fighters and stages are unlocked from the very first launch ([docs/DLC-AND-UNLOCKS.md](docs/DLC-AND-UNLOCKS.md)).
 - **Mods & HDR:** Built-in Avalonia launcher and mod manager supporting ARCropolis mods, Skyline plugins, custom fighters, and one-click HewDraw Remix (HDR) setup on Windows and Linux ([docs/SKYLINE.md](docs/SKYLINE.md)).
-- **Controllers & UI languages:** SDL3/SDL2 gamepads, native GameCube adapter support via libusb, keyboard remapping, and localized UI in English, Simplified Chinese, Japanese, Korean, Spanish, French, and German ([docs/LOCALIZATION.md](docs/LOCALIZATION.md)).
+- **Controllers & UI languages:** SDL3/SDL2 gamepads, direct GameCube adapter support via libusb, keyboard remapping, and localized UI in English, Simplified Chinese, Japanese, Korean, Spanish, French, and German ([docs/LOCALIZATION.md](docs/LOCALIZATION.md)).
 
 ## Status & known limitations
 
 - **Linux x86-64** is the primary tested platform (automated full-roster fights, HDR fights, rollback matches against Dragoon and recompiled builds, and AppImage packaging).
 - **Windows x86-64** (`build/ssbu.exe`) has been cross-built and verified under Wine (made-up game, deterministic fights, and rollback state checks), but has not been extensively tested on native Windows yet.
-- **Official lobbies, Quickplay, >2-player rollback, and long interactive sessions** have limited human testing compared to automated soak/determinism runs. See [docs/DRAGOON.md#what-was-not-verified](docs/DRAGOON.md#what-was-not-verified).
+- **Official lobbies, Quickplay, >2-player rollback, and long interactive sessions** have limited human testing compared to automated soak/determinism runs. See [docs/DRAGOON.md#known-gaps](docs/DRAGOON.md#known-gaps).
 
 ## Documentation
 

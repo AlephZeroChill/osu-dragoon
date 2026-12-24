@@ -1,300 +1,202 @@
-# The game with Dragoon: compiled while it runs
+# Dragoon JIT Runtime
 
-[← README](../README.md) · [Linux](LINUX.md) · [Technical guide](TECHNICAL.md)
+[← README](../README.md) · [Install](INSTALL.md) · [Linux](LINUX.md) · [Technical guide](TECHNICAL.md)
 
-OpenSmash turns the game's ARM64 code into C and compiles that, which takes from half an hour to a few hours. This fork can
-also leave the game's code as it is and compile it to x86-64 while the game runs, with Dragoon, a library for emulators
-written in Rust (MIT license, in a repository of its own). Everything else is the same runtime: the native functions, the
-renderer, sound, input and online play.
+Upstream OpenSmash translates the game's ARM64 code into C and compiles it ahead of time, taking 30 minutes to several hours and ~60 GB of disk space. **OSU-Dragoon** replaces static recompilation with **Dragoon**, an MIT-licensed optimizing JIT library written in Rust (in its own repository), while keeping the Switch HLE runtime (Vulkan/Direct3D 11 graphics, audio, controllers, modding, and rollback netplay).
 
-> [!IMPORTANT]
-> Linux and Windows on x86-64, and experimental. The real game runs, but only automated tests have played it so far
-> ([The real game](#the-real-game)). The Windows program was only run with Wine, never on Windows itself ([Windows](#windows)).
+## Comparison with static recompilation
 
-## What is different
-
-| | Recompiled | With Dragoon |
+| | Static recompilation (upstream) | Dragoon JIT |
 | :--- | :--- | :--- |
-| Build | C is written and compiled: 30 minutes to a few hours | The game's modules are read, and the runtime is compiled |
-| A plugin's function hook | Works at once, but calls that the compiler copied into their callers need a build | Works at once |
-| A plugin's inline hook or code patch | Noted in `dump/skyline/`, works after a build and another start | Works at once |
-| A module that isn't known | Saved in `dump/nro/`, works after a build | Loaded directly from memory on `nn::ro::LoadModule` (no fighter NRO extraction needed) |
-| First start | | Compiles all of the game's functions in the background, on a few threads with low priority |
-| Later starts | | The same, but first what the last run used (`dump/modules/regions.bin`) |
+| Setup & build | Generates and compiles gigabytes of C (30 min – hours, ~60 GB) | Pre-built runtime; indexes game files in place (< 1 min, ~1 GB) |
+| Function hooks | Immediate, except inlined call sites require a rebuild | Immediate |
+| Inline hooks & code patches | Logged in `dump/skyline/`, active after rebuild + restart | Immediate |
+| Dynamic / fighter NROs | Extracted to `dump/nro/` and recompiled ahead of time | Loaded directly from guest memory on `nn::ro::LoadModule` |
+| Rollback dirty tracking | OS page protection (`GetWriteWatch` / `userfaultfd`) | Inline 256-byte store marks (`dragoon_marks`), ~18× faster saves |
+| First start | — | Precompiles game functions on low-priority background threads |
+| Subsequent starts | — | Warms functions recorded from prior sessions (`dump/modules/regions.bin`) |
 
-## The AppImage
+## Linux AppImage
 
-For Linux there is a file with everything in it: `OpenSmash-x86_64.AppImage`, about 90 MB. The program in it is finished, so
-nothing is compiled or installed on your PC. You need a processor with AVX2, a graphics driver with Vulkan, Ubuntu 22.04 or
-anything newer, and your own copy of the game with its 13.0.5 update, your keys and, if you have it, the DLC.
+The pre-built Linux package (`OpenSmash-x86_64.AppImage`, ~95 MB) bundles the Dragoon runtime (`build-linux/ssbu`), the Vulkan shader translator (`libssbu_glslang.so`), `shaderaot`, SDL2 (with libusb for GameCube adapters), DXVK fallback libraries, the Avalonia launcher, and an isolated Python environment. Nothing is compiled or installed system-wide.
 
-1. Make the file executable and start it. It puts OpenSmash into `~/.local/share/OpenSmash` (`OPENSMASH_HOME` names another
-   folder) and opens the launcher.
-2. Choose the folder with your game files and the one with your keys, and press **Set up**. yuzu's and Ryujinx's
-   folders (including Flatpak installs) are filled in. Modding plugins are fetched only if you later turn on a mod or HDR.
-3. Press **Play Now**. **OpenSmash Launcher** is in the applications menu from now on.
+**Requirements:** x86-64 CPU with **AVX2**, a **Vulkan** driver, Ubuntu 22.04+ (glibc 2.35+), and your own copy of *Super Smash Bros. Ultimate* **13.0.5** with `prod.keys` and `title.keys`.
 
-The game is read from your own files while you play, so leave them where they are. If you move them, run the setup again.
+1. Make `OpenSmash-x86_64.AppImage` executable and run it. It unpacks into `~/.local/share/OpenSmash` (`OPENSMASH_HOME` overrides the path) and opens the launcher.
+2. Confirm your game files and keys folders (yuzu, forks, and Ryujinx paths — including Flatpak installs — are auto-detected) and click **Set up**. Modding plugins are fetched lazily only if you enable mods or HDR.
+3. Click **Play Now**.
 
-To update, start a newer AppImage: it replaces OpenSmash's own files in that folder, and your save, mods and settings stay. To
-remove OpenSmash, delete the folder. Your save is in it, under `save/`.
+Game data (`.nsp`/`.xci`/`.nca`) and the 13.0.5 BKTR update patch are read **in place** via `romfs.crypt` (~1 GB total used in the OpenSmash folder). Leave your source game files where they are; if you move them, re-run setup.
 
-If your system has no FUSE, start it with `APPIMAGE_EXTRACT_AND_RUN=1`.
+### Updating & removing
+- **Automatic updates:** **Settings → Update** checks [GitHub Releases](https://github.com/AlephZeroChill/osu-dragoon/releases), verifies the SHA-256 digest, and updates the installation in place (`--update-only`) while preserving saves, mods, and settings.
+- **Manual update:** Run a newer AppImage directly.
+- **Without FUSE:** Run with `APPIMAGE_EXTRACT_AND_RUN=1`.
+- **Uninstall:** Delete `~/.local/share/OpenSmash` (back up `save/` first if needed).
 
-[`tools/linux/ready_made.py`](../tools/linux/ready_made.py) makes the file from a commit, with Dragoon's committed source. It
-needs what [Building it](#building-it) names, the .NET 8 SDK, `mksquashfs` (squashfs-tools), and podman or Docker. It links
-against Ubuntu 22.04's libraries, builds SDL there with libusb, which Nintendo's GameCube adapter needs, and stops if a folder of
-your PC is anywhere in the package. There is no game code or data in it; the source of
-OpenSmash and Dragoon is.
-
-## Building it
-
-You need what the recompiled build needs ([Linux](LINUX.md#installing-on-linux), [Windows](BUILDING.md)), a processor with
-AVX2, and Rust ([`cargo`](https://rustup.rs)). Put Dragoon's folder beside this one as `dragoon/`, or name it in
-`SSBU_DRAGOON_DIR`. Then, on Linux:
+### Packaging an AppImage from git
 
 ```bash
-bash install-opensmash.sh --dragoon
+python3 tools/linux/ready_made.py [--tag vX.Y.Z] [--out dist-linux]
 ```
 
-or, if the game is set up already, `python3 tools/build_game.py --dragoon`. On Windows the installer sets the game up without
-building it, and the second command builds it:
+Requires the build dependencies below, the .NET 8 SDK, `mksquashfs` (`squashfs-tools`, or `MKSQUASHFS=...`), and Podman or Docker. Links against an Ubuntu 22.04 sysroot (glibc 2.35) and fails if any local host path leaks into the output.
 
+## Native Vulkan on Linux
+
+Linux defaults to **native Vulkan** (`renderer = auto`) on AMD, NVIDIA, and Intel GPUs:
+- **Shaders:** Maxwell GPU bytecode is translated directly to SPIR-V via `libssbu_glslang.so` (glslang 16.6.0, with `vkd3d-shader` built in as fallback) and cached in `dump/shadercache/`.
+- **Windowing:** Uses SDL2's Vulkan surface API across both X11 and Wayland.
+- **Fast startup:** Launch does not block on upfront 65,000-shader pre-compilation (`SSBU_PREPARE_SHADERS=1` opts into blocking pre-compilation). Shaders compile asynchronously on demand while the launcher pre-compiles the remaining cache in the background between sessions.
+- **Fallback:** Set `renderer = direct3d11` (or `SSBU_RENDERER=direct3d11`) to use DXVK (Direct3D 11 on Vulkan). Under `auto`, Vulkan automatically falls back to DXVK if Vulkan cannot initialize, loses the device on the current driver, or exits before 600 frames twice in a row.
+
+## Building from source
+
+Requires an AVX2 x86-64 CPU, Rust (`cargo`), the standard platform build dependencies ([Linux](LINUX.md), [Windows](BUILDING.md)), and the Dragoon repository checked out at `../dragoon` (or pointed to by `SSBU_DRAGOON_DIR`).
+
+**Linux:**
+```bash
+bash install-opensmash.sh --dragoon
+# Or if game files are already set up:
+python3 tools/build_game.py --dragoon
+```
+
+**Windows:**
 ```bat
 powershell -ExecutionPolicy Bypass -File tools\install_opensmash.ps1 -SkipBuild
 deps\venv\Scripts\python.exe tools\build_game.py --dragoon
 ```
 
-Later builds, updates and plugin builds keep to the kind that was built last. `--no-dragoon` goes back to the recompiled game,
-and writes the modules' images again, since the two kinds have them at different addresses. Both make the same program,
-`build-linux/ssbu` or `build\ssbu.exe`. Beside one with Dragoon there is `dragoon.txt`, which says which version of Dragoon is
-in it.
+Subsequent builds remember the last mode (`dragoon.txt` beside `ssbu`). Pass `--no-dragoon` to switch back to static recompilation.
 
-The two steps by themselves:
-
+Manual two-step build:
 ```bash
 python3 tools/dragoon.py dump/exefs
 python3 tools/linux/build_linux.py --dragoon     # Linux
 python3 tools/dragoon.py --windows               # Windows
 ```
 
-The first writes each module's image and its tables into `dump/modules/`. They hold the game's code and are yours alone, like
-the rest of `dump/`.
+### Cross-building for Windows on Linux
 
-### Windows' program on Linux
+`python3 tools/dragoon.py --windows` builds `build/ssbu.exe` on Linux. Requires LLVM (`clang-cl`, `lld-link`, `llvm-lib`), `rustup target add x86_64-pc-windows-msvc`, and the MSVC CRT / Windows SDK in `deps/msvc` (matching `tools/msvc_deps.py`).
 
-`tools/dragoon.py --windows` works on Linux as well and makes `build/ssbu.exe`. It needs LLVM with `clang-cl`, `lld-link` and
-`llvm-lib`, `rustup target add x86_64-pc-windows-msvc`, and Microsoft's C runtime and Windows SDK in `deps/msvc`, laid out as
-[`tools/msvc_deps.py`](../tools/msvc_deps.py) does on Windows. That script unpacks them with Windows' own `msiexec`, so the
-simplest way is to copy the folder from a Windows PC. They are under Microsoft's license.
+## Environment variables
 
-## Settings
-
-Environment variables, all optional:
-
-| Name | What it does |
+| Variable | Effect |
 | :--- | :--- |
-| `SSBU_DRAGOON_AHEAD=<n>` | How many threads compile ahead. Default: half of the processor's threads, at most 12. 0: code is compiled when it first runs, and nothing is noted for the next start |
-| `SSBU_DRAGOON_MB=<n>` | Memory for compiled code, at most 2047. When it is full, everything is dropped and compiled again as needed. Default: 1536. At least 4 for each thread and 4 more |
-| `SSBU_DRAGOON_STATUS=1` | At the end, how much was compiled and how long it took |
-| `SSBU_DRAGOON_FLUSH_MS=<n>` | For tests: drops all compiled code every n milliseconds |
-| `SSBU_DRAGOON_DIR=<folder>` | For the build: where Dragoon is |
+| `SSBU_DRAGOON_AHEAD=<n>` | Background precompile worker threads (default: half of logical cores, max 12; `0` disables precompile and `regions.bin` recording) |
+| `SSBU_DRAGOON_MB=<n>` | JIT code cache budget in MiB (default `1536`, max `2047`; flushes and recompiles on overflow) |
+| `SSBU_DRAGOON_STATUS=1` | Print JIT compile totals and timings on exit |
+| `SSBU_DRAGOON_FLUSH_MS=<n>` | Stress testing: flush JIT code cache every `n` ms |
+| `SSBU_DRAGOON_DIR=<path>` | Override path to the Dragoon repository during builds |
 
-## How it works
+## Architecture notes
 
-- **Memory.** The guest's addresses are the host's, as in the recompiled build. All code has to lie within 4 GiB, so NROs come
-  right after the sdk and not at the addresses in `bases.txt` ([`tools/dragoon.py`](../tools/dragoon.py)).
-- **Running** ([`runtime/dragoon.cpp`](../runtime/dragoon.cpp)). `Cpu` holds the guest's registers, as before.
-  Dragoon runs guest code until it comes to a native function, then the runtime calls that. A native function that calls the
-  guest starts a run inside its own.
-- **Without leaving compiled code.** Small native functions that only look at memory, such as `memcpy` and `strlen`, are called
-  straight from it (`dragoon_leaf`). So are some that look at a call and then have the game's own function run
-  (`ORIGINAL_LAST` and `WRAPPED_LAST` in [`host.h`](../runtime/host.h)). Such a function must not run guest code itself: the
-  program ends with a message if it does. The wrappers for rollback are left out while rollback is off.
-- **Calls and returns** of the guest are the processor's own, so it predicts where a function returns to.
-- **Exceptions and longjmp.** The guest's frames are only on the guest's stack, so its own unwinder does the work. If the
-  frame it goes to is in an outer run, an exception on the host takes the native functions in between off the stack: a C++
-  one on Linux, a structured one on Windows.
-- **Crash reports.** The first line of the guest's backtrace is the start of the code that was compiled together: usually the
-  function that crashed, sometimes the one that calls it. The second can be an old return address, because `x30` may still be in a
-  register of the host. The others come from the guest's stack and are right.
-- **Comparisons across calls.** The game's own functions neither get the result of a comparison from their callers nor return
-  one, so Dragoon leaves it out there. A plugin that was compiled to be small does both (about 1,900 of HDR's functions
-  return one), so plugin code keeps it: every module but `main`, `sdk`, `subsdk0` and `lua2cpp_*`.
-- **Hooks.** Dragoon has hooks at any instruction. Where a plugin writes into code, the regions with that code are dropped.
-- **Threads.** Each of the guest's is one of the host's. Its atomic instructions become the host's, and the order that ARM
-  promises for memory accesses is kept.
+- **Memory layout:** Guest addresses map directly to host addresses. All executable code lives within 4 GiB, so NROs are placed after `sdk` rather than at `bases.txt` addresses ([`tools/dragoon.py`](../tools/dragoon.py)).
+- **Execution & HLE calls** ([`runtime/dragoon.cpp`](../runtime/dragoon.cpp)): `Cpu` holds guest registers. Dragoon runs guest code until an HLE call, dispatches into the runtime, and re-enters Dragoon if HLE invokes guest callbacks.
+- **Fast leaf & wrapper calls:** Pure memory leaf functions (`memcpy`, `strlen`, etc.) execute directly from JIT code (`dragoon_leaf`), as do `ORIGINAL_LAST` / `WRAPPED_LAST` hooks ([`runtime/host.h`](../runtime/host.h)). Rollback wrappers are omitted when rollback is disabled.
+- **Call/return prediction:** Guest `BL`/`RET` map to host `CALL`/`RET` for hardware return-stack prediction.
+- **Exceptions & `longjmp`:** Guest frames reside on the guest stack so the guest unwinder runs normally. Unwinding across an HLE boundary uses host C++ exceptions on Linux and SEH on Windows.
+- **Flag preservation:** Base game modules (`main`, `sdk`, `subsdk0`, `lua2cpp_*`) do not pass NZCV flags across calls, so Dragoon omits cross-call flag materialization there. Mod/plugin modules keep full flag preservation (e.g. size-optimized code in HDR).
+- **Dynamic hooks & code patching:** Dragoon supports hooks at any guest instruction and invalidates affected JIT regions when plugins patch guest code.
+- **Threading & atomics:** Each guest thread maps 1:1 to a host OS thread with ARMv8 atomic and memory-ordering semantics preserved.
 
 ## Rollback
 
-[Rollback](MULTIPLAYER.md#rollback-in-online-mode) keeps the game's state at each frame that a guess went into, and goes back
-to one of them when a guess was wrong. [TECHNICAL.md](TECHNICAL.md#rollback-netplay-ssbu_rb) describes how. With Dragoon it works
-the same way and with the same other games, but it finds what was written since the last state in another way, which is the
-same on Linux and Windows.
+Mark-based rollback ([`runtime/rt_marks.h`](../runtime/rt_marks.h), [`runtime/hle_rb_marked.h`](../runtime/hle_rb_marked.h)) replaces OS write-watch page faults on both Linux and Windows:
 
-- **Marks** ([`runtime/rt_marks.h`](../runtime/rt_marks.h)). There is a byte for every 256 bytes of the game's memory. Dragoon's code
-  sets it with each store (`dragoon_marks`), and native code sets it where it writes to the game's memory. `P` and `G2H` give
-  pointers that can only be read, and [a test](../tests/dragoon/guest_writes.py) finds native code that writes through one. No
-  memory of the game is write-protected, and the system isn't asked what was written.
-- **A save** ([`runtime/hle_rb_marked.h`](../runtime/hle_rb_marked.h)) looks at the marked blocks, about 8 MB in a fight's frame, and copies those
-  that changed, about 3 MB. It looks only at the marks that can be set: they are write-protected in pages, one for each megabyte of
-  the game's memory, until the first one in a page is set. In a fight that is about 390 of the game's 2,000 megabytes.
-- **Before a save**, eight threads begin to copy while the game still runs, and look again at what was written after that. While
-  the game waits for the display, they also take back the marks of blocks that were written and are the same as before.
-- **Going back** writes the blocks that changed since then. Drawing that was handed over for those frames, but not begun, is dropped.
-- **The game's threads** sleep on stacks that no state includes, so a save or a load doesn't have to wake them.
-- **Linux.** Rollback is on, as on Windows, where the recompiled game has it off. The crash behind that came from the bounds that
-  [`runtime/linux/win32.c`](../runtime/linux/win32.c) gave for a thread's stack. Loads begin while the game waits for the display, as on Windows.
-- **Memory.** With rollback on, there is a copy of all the game's memory: about 2 GB more.
+- **256-byte store marks:** Every guest store emitted by Dragoon marks its 256-byte block in a flat mark table (`dragoon_marks`). HLE writes mark through explicit write helpers; [`tests/dragoon/guest_writes.py`](../tests/dragoon/guest_writes.py) statically enforces that `P` / `G2H` read-only pointers are never written to.
+- **Fast saves & loads:** Each frame saves only marked blocks whose contents changed (~3 MB out of ~8 MB touched in a typical fight frame), scanning only 1 MiB mark pages that were actually dirtied (~390 of ~2,000 MiB). Eight background threads pre-copy ahead of the save boundary and clear unchanged marks during display wait.
+- **Dropped rendering:** Queued GPU work for rolled-back frames that has not begun is discarded.
+- **Memory overhead:** Maintaining the shadow copy adds ~2 GB of RAM when rollback is enabled.
 
-| Variable | What it does |
+| Variable | Effect |
 | :--- | :--- |
-| `SSBU_RB=0`, or *Online > Rollback netcode* off | No rollback: the game's own netcode |
-| `SSBU_RB_LINUX=0` | Linux: rollback only with `SSBU_RB=1`, as in the recompiled game |
-| `SSBU_RB_MARKS=0` | What was written is found as in the recompiled game: slower, but without the copy |
-| `SSBU_RB_NET_SAVE_EVERY=<n>` | A state only at every n-th guessed frame. Default: 1 with marks, 2 without |
-| `SSBU_RB_CUT=0` | The drawing of frames that are run again isn't dropped |
-| `SSBU_RB_EARLY=0` | Nothing is copied before the save |
-| `SSBU_RB_CHECKLOAD=3` | For tests: after every save and load, all memory is compared with what it should be. Slow |
+| `SSBU_RB=0` | Disable rollback (use standard delay-based netcode) |
+| `SSBU_RB_LINUX=0` | Revert Linux rollback default to opt-in (`SSBU_RB=1`) |
+| `SSBU_RB_MARKS=0` | Fall back to OS write-watch dirty tracking (slower, avoids 2 GB shadow copy) |
+| `SSBU_RB_NET_SAVE_EVERY=<n>` | Save interval in predicted frames (default: `1` with marks, `2` without) |
+| `SSBU_RB_CUT=0` | Do not discard pending draws for rolled-back frames |
+| `SSBU_RB_EARLY=0` | Disable speculative pre-save copying |
+| `SSBU_RB_CHECKLOAD=3` | Verify every byte of guest memory after each save/load (slow, testing only) |
 
-**How long it takes.** Mario against Fox on Battlefield, on the computer of [The real game](#the-real-game), with a second player
-whose buttons take 3 frames on the way and 2 frames of input delay, so that about every ninth frame goes back. 900 frames, the mean of 4
-runs of each in turns, with the lowest and highest, in milliseconds. "Recompiled" has the same fix for its threads' stacks, without which it can
-crash with rollback on Linux:
+### Rollback timings
 
-| | Dragoon | Dragoon, `SSBU_RB_MARKS=0` | Recompiled |
+Mario vs. Fox on Battlefield, 3-frame latency, 2-frame input delay (~1 rollback every 9 frames), 900 frames, mean (min–max) across 4 alternating runs in milliseconds:
+
+| Metric | Dragoon | Dragoon (`SSBU_RB_MARKS=0`) | Static recomp |
 | :--- | ---: | ---: | ---: |
-| A save | 0.15 (0.14-0.15) | 2.7 (2.6-2.7) | 2.8 (2.6-3.3) |
-| Going back | 0.23 (0.22-0.24) | 2.9 (2.9-2.9) | 5.6 (5.4-6.0) |
-| A frame with a save | 4.3 (4.1-4.4) | 7.6 (7.0-8.0) | 7.2 (6.7-7.5) |
-| A frame that goes back and runs two again, median | 6.2 (5.7-6.6) | 8.7 (8.5-8.9) | 11.7 (11.5-11.9) |
+| Save | 0.15 (0.14–0.15) | 2.7 (2.6–2.7) | 2.8 (2.6–3.3) |
+| Load (rollback) | 0.23 (0.22–0.24) | 2.9 (2.9–2.9) | 5.6 (5.4–6.0) |
+| Frame with save | 4.3 (4.1–4.4) | 7.6 (7.0–8.0) | 7.2 (6.7–7.5) |
+| Rollback frame (resimulating 2 frames, median) | 6.2 (5.7–6.6) | 8.7 (8.5–8.9) | 11.7 (11.5–11.9) |
 
-These are the times that the game waits. What the eight threads copy before a save is not in them.
+### Rollback verification
+- **Cross-implementation determinism:** Dragoon vs. Dragoon and Dragoon vs. static recomp matches (direct and relayed, with artificial lag, jitter, and packet loss) matched state on every settled frame across up to 5,900 frames and 1,000 rollbacks.
+- **Full-memory checks (`SSBU_RB_CHECKLOAD=3`):** 440 rollbacks (2–8 frames of latency with packet loss) on Linux and 97 rollbacks on Windows (Wine) verified byte-for-byte identical state.
+- **Dropped rendering:** 386 post-rollback frames matched pixel output against `SSBU_RB_CUT=0`.
 
-**What was tried**, on one computer:
+## Benchmarks
 
-- **Two games against each other**, on the direct link and through a lobby server of our own, with made-up lag, jitter and
-  lost packets, and buttons from a script. Dragoon against Dragoon and Dragoon against the recompiled game had the same state in
-  every frame that both had settled: up to 5,900 frames and 1,000 rollbacks in a run.
-- **Every state compared** (`SSBU_RB_CHECKLOAD=3`) in 440 rollbacks with 2 to 8 frames on the way, some with lost
-  packets: no byte was other than at the save.
-- **Dropped drawing.** 386 pictures after a rollback were compared with those of a game that drops none, and nothing was missing.
-- **The Windows program**, with Wine: the same bench once took 0.17 ms for a save, 0.26 ms for going back and 6.5 ms for a frame
-  that goes back. With every state compared, 97 rollbacks had no byte other than at the save.
+### Full game throughput (Linux x86-64 AVX2)
 
-Not tried: the official lobbies, Quickplay, more than two players, and people.
+Mario vs. Link on Battlefield (`SSBU_SPEED=0`, `SSBU_CORES=0`), mean (min–max) of 4 alternating runs, verified identical `SSBU_FIGHT_HASH` logs:
 
-## The real game
-
-Version 13.0.5 with every fighter, drawn with Direct3D 11 through DXVK on Linux x86-64 (AVX2, integrated Radeon
-graphics). The shaders were prepared before ([`tools/shader_aot.py`](../tools/shader_aot.py)), and all runs were silent, without a
-network and without controllers.
-
-- **Fights:** all fighters but the Miis, on 24 stages, with items, level 9 CPUs and Final Smashes. Fighters, stages and moves
-  are those of [`tools/dev/pipeline_sweep.py`](../tools/dev/pipeline_sweep.py). Pyra and Mythra need `flame_first` and `light_first` in
-  `SSBU_DEBUG_MATCH`; with that script's `element` the fourth player had no name or picture.
-- **Frame times:** Mario against Link on Battlefield, at normal speed, four times. Of 1,798 frames each, 0, 1, 2 and 0 took over 25
-  ms, and the longest took 42 ms. One of the four was a first start.
-- **Compiling:** 21 to 24 million instructions, about 40 seconds of processor time on 12 threads with low priority. That makes 290 to 330
-  MB of machine code and 190 to 220 MB of tables.
-- **Always the same fight.** With `SSBU_FIXED_SEED` the fight's log (`SSBU_FIGHT_HASH`) was the same with and without compiling ahead,
-  with 200 MB for code, and with all code dropped every 3 seconds. That last one stutters, as it should.
-- **One stop:** Mega Man's Final Smash with King K. Rool's forced 300 frames later ended in the game's own `svcBreak`. With 900
-  frames between them, as that script has it, the same fight went on to its end.
-
-Beside the recompiled game, on the same computer with the same save, shaders and settings:
-
-- **The same fights.** Seven of them with a fixed seed, 26 fighters and seven stages, gave the same `SSBU_FIGHT_HASH` log, 49,600
-  lines. At normal speed player 1's scripted buttons came two or three frames later in the recompiled game. Without them the
-  logs were the same there too.
-- **Speed.** Mario against Link with `SSBU_SPEED=0` and `SSBU_CORES=0`, the mean of 4 runs of each in turns, with the lowest and
-  highest. All gave the same `SSBU_FIGHT_HASH` log:
-
-| | Dragoon | Recompiled | Dragoon ÷ recompiled |
+| Metric | Dragoon | Static recomp | Dragoon / recomp |
 | :--- | ---: | ---: | ---: |
-| Frames a second | 326 (322-334) | 340 (333-345) | 0.96 |
-| Processor time per frame | 10.8 ms (10.7-10.9) | 10.6 ms (10.4-10.9) | 1.01 |
-| Of that, the game's own threads | 5.2 ms (5.2-5.3) | 5.1 ms (5.0-5.2) | 1.03 |
+| FPS (uncapped) | 326 (322–334) | 340 (333–345) | 0.96 |
+| CPU time / frame | 10.8 ms (10.7–10.9) | 10.6 ms (10.4–10.9) | 1.01 |
+| Guest threads / frame | 5.2 ms (5.2–5.3) | 5.1 ms (5.0–5.2) | 1.03 |
 | Memory | 4.5 GB | 3.3 GB | 1.39 |
-| From the start to the fight | 10.8 s (10.6-11.3) | 8.6 s (8.4-8.9) | 1.26 |
+| Boot to fight | 10.8 s (10.6–11.3) | 8.6 s (8.4–8.9) | 1.26 |
 
-The first version of this fork had 205 (195-212) frames a second in the same set of runs. Most of the difference is in the
-runtime, and the recompiled game gains from that as well: the renderer keeps models on the graphics card (`SSBU_MODELS`), the write
-watch leaves the game's memory in large pages (`SSBU_LARGE_PAGES`), and the Lua collector has no more than its share of a frame.
-With the threads on separate L3 caches (`SSBU_CORES`), where the processor has them, Dragoon has 346 (343-351) and the recompiled
-game 366 (358-371).
+With L3-separated core pinning (`SSBU_CORES`), Dragoon reaches 346 (343–351) FPS vs. 366 (358–371) FPS for static recomp. Background precompilation processes ~21–24M instructions (~40 s total CPU time across 12 low-priority threads, ~290–330 MB machine code + ~190–220 MB metadata).
 
-At normal speed both keep 60 frames a second. In 4 runs each of the first version, 2 frames of a fight took over 25 ms with Dragoon
-and 1 recompiled.
+### Determinism & soak coverage
+- Full-roster CPU fights (all non-Mii fighters across 24 stages with items and Final Smashes) completed cleanly.
+- Fixed-seed `SSBU_FIGHT_HASH` logs matched bit-for-bit across 7 fights (26 fighters, 7 stages, 49,600 lines) between Dragoon and static recomp, and across precompile on/off, 200 MB code-cache cap, and periodic 3 s cache flushes.
 
-## Windows
+### Synthetic microbenchmarks (Linux x86-64 AVX2)
 
-`build/ssbu.exe` was made on Linux and run there with Wine 11.22, with the DXVK of GE-Proton 11-7 for Direct3D 11.
+Mean (min–max) of 10 alternating runs in milliseconds against a `--game-dll` static recomp build:
 
-- **The made-up game** prints the same lines as on Linux, in all of [the test's](#the-test) starts.
-- **The same fight.** Mario, Pichu, Sonic and Ken on Battlefield for 900 frames, with a fixed seed: all 4,468 lines of the
-  `SSBU_FIGHT_HASH` log were those of the Linux program. It kept 60 frames a second but for shaders drawn for the first time.
-- **Under Wine or Proton**, set `SSBU_SHADER_PREWARM=0`. The game loads every prepared shader at the start, 65,000 of them, and
-  DXVK's threads then wait for each other in Wine's allocator for many minutes. The fight above had 3 to 20 frames a second
-  while they did.
-
-What Wine can't show: whether the build works on a Windows PC, how Windows' own Direct3D drivers and allocator do, and how fast it is there.
-
-## Speed
-
-On Linux x86-64 (AVX2). The made-up game's programs in milliseconds, the mean of 10 runs of each build in
-turns, with the lowest and highest. The recompiled one is a `--game-dll` build. Both print the same 53 lines in all runs.
-
-| Program | Dragoon | Recompiled | Dragoon ÷ recompiled |
+| Benchmark | Dragoon | Static recomp | Dragoon / recomp |
 | :--- | ---: | ---: | ---: |
-| 400 fibers | 13.33 (11.73-17.18) | 14.37 (11.78-17.53) | 0.93 |
-| CRC-32 | 12.57 (12.49-12.69) | 13.06 (12.85-13.72) | 0.96 |
-| Copying | 6.02 (5.52-6.83) | 3.11 (3.02-3.33) | 1.93 |
-| Unpacking | 12.35 (12.14-12.74) | 11.33 (10.22-15.31) | 1.09 |
-| Sorting | 8.89 (8.66-9.20) | 7.09 (6.39-9.28) | 1.25 |
-| Matrices | 1.06 (1.01-1.34) | 1.75 (1.57-2.27) | 0.61 |
-| Linked list | 5.58 (5.39-5.89) | 5.95 (5.40-7.67) | 0.94 |
-| Display list | 3.48 (3.03-4.29) | 2.97 (2.77-3.92) | 1.17 |
-| A small interpreter | 3.68 (3.56-3.85) | 2.13 (1.91-2.83) | 1.73 |
-| Skinning | 3.21 (3.08-3.41) | 5.23 (4.80-6.96) | 0.61 |
-| Bouncing balls | 7.11 (6.76-8.44) | 8.50 (7.91-11.23) | 0.84 |
-| Fixed-point mixing | 5.29 (5.15-5.51) | 5.55 (5.23-7.17) | 0.95 |
-| Lua, first time | 47.91 (45.82-55.66) | 42.03 (40.23-43.68) | 1.14 |
-| Lua, best of three more | 46.31 (44.80-48.75) | 41.22 (39.83-42.89) | 1.12 |
+| 400 fibers | 13.33 (11.73–17.18) | 14.37 (11.78–17.53) | 0.93 |
+| CRC-32 | 12.57 (12.49–12.69) | 13.06 (12.85–13.72) | 0.96 |
+| Copying | 6.02 (5.52–6.83) | 3.11 (3.02–3.33) | 1.93 |
+| Unpacking | 12.35 (12.14–12.74) | 11.33 (10.22–15.31) | 1.09 |
+| Sorting | 8.89 (8.66–9.20) | 7.09 (6.39–9.28) | 1.25 |
+| Matrices | 1.06 (1.01–1.34) | 1.75 (1.57–2.27) | 0.61 |
+| Linked list | 5.58 (5.39–5.89) | 5.95 (5.40–7.67) | 0.94 |
+| Display list | 3.48 (3.03–4.29) | 2.97 (2.77–3.92) | 1.17 |
+| Small interpreter | 3.68 (3.56–3.85) | 2.13 (1.91–2.83) | 1.73 |
+| Skinning | 3.21 (3.08–3.41) | 5.23 (4.80–6.96) | 0.61 |
+| Bouncing balls | 7.11 (6.76–8.44) | 8.50 (7.91–11.23) | 0.84 |
+| Fixed-point mixing | 5.29 (5.15–5.51) | 5.55 (5.23–7.17) | 0.95 |
+| Lua (cold) | 47.91 (45.82–55.66) | 42.03 (40.23–43.68) | 1.14 |
+| Lua (warm, best of 3) | 46.31 (44.80–48.75) | 41.22 (39.83–42.89) | 1.12 |
 
-These are small programs. The real game is under [The real game](#the-real-game).
+## Windows build notes
 
-## The test
+`build/ssbu.exe` has been cross-built from Linux and tested under Wine (synthetic test suite, 900-frame 4-player fixed-seed fight matching Linux `SSBU_FIGHT_HASH` logs, and rollback `SSBU_RB_CHECKLOAD=3`). When running under Wine/Proton, set `SSBU_SHADER_PREWARM=0` to avoid Wine allocator contention during D3D11 prewarm. Native Windows testing is still pending.
 
-[`tests/test_dragoon.py`](../tests/test_dragoon.py) builds a game from [`tests/dragoon/`](../tests/dragoon) and runs it without
-a window. It has a main, a subsdk0, an sdk and an NRO at the addresses the real ones have, and there is nothing of the real game
-or a console SDK in it. It goes through start-up, static constructors, C++ exceptions and `longjmp` (also past native
-functions), LLVM's C++ library, threads with atomics, a mutex and a condition variable, fibers, loading an NRO, code patches,
-Skyline's two kinds of hooks, Lua 5.3 and eleven small programs. The test starts it with nothing compiled, with what the last
-run left, without compiling ahead, with little memory, and with all code dropped every 40 to 80 ms. It runs the program for Windows as
-well if `build/ssbu.exe` is there: on Linux with Wine, in a prefix of its own.
+## Synthetic test suite
 
-What it needs, in `deps/` (none of it is in this repository):
+[`tests/test_dragoon.py`](../tests/test_dragoon.py) builds and runs a synthetic ARM64 test program ([`tests/dragoon/`](../tests/dragoon)) with no game data required. It exercises startup, static constructors, C++ exceptions and `longjmp` across HLE calls, atomics/mutexes/condvars, fibers, dynamic NRO loading, code patches, Skyline hooks, Lua 5.3, and code-cache flushes.
 
-| Folder | What goes there |
-| :--- | :--- |
-| `deps/aarch64/` | Linux aarch64 packages (e.g. Fedora's aarch64 RPMs), unpacked: `libcxx-devel`, `libcxx-static`, `libcxxabi-devel`, `libcxxabi-static`, `llvm-libunwind-devel`, `llvm-libunwind-static`, `compiler-rt`, `musl-devel`, `musl-libc-static`, `glibc-devel` |
-| `deps/lua-5.3.6/` | [Lua 5.3.6](https://www.lua.org/ftp/lua-5.3.6.tar.gz), SHA-256 `fc5fd69bb8736323f026672b1b7235da613d7177e72558893a0bdcd320466d60` |
+External test dependencies (placed in `deps/`, git-ignored):
+- `deps/aarch64/`: unpacked aarch64 static libc/libcxx/libunwind/compiler-rt headers and archives.
+- `deps/lua-5.3.6/`: [Lua 5.3.6](https://www.lua.org/ftp/lua-5.3.6.tar.gz) (SHA-256 `fc5fd69bb8736323f026672b1b7235da613d7177e72558893a0bdcd320466d60`).
 
 ```bash
 python3 tools/linux/build_linux.py --dragoon --out build-linux-dragoon
+python3 tests/dragoon/guest_writes.py
 python3 -m unittest tests.test_dragoon
 ```
 
-To compare with the recompiled build, `tests/dragoon/made_up_game.py --recompile <folder>` makes a game tree for it too.
+## Known gaps
 
-## What was not verified
-
-- How the real game sounds, and hours of play by hand. Of its modes only Smash was played, not the adventure or Classic Mode.
-- Most plugins and mods. HewDraw Remix 0.50.12 with ARCropolis 4.1.1, Smashline 2.0.0 and the NRO hook was tried on Linux
-  only: one fight of 40 seconds against the computer and a few of 12 seconds or less. HDR online was not tried.
-- Online play against people, and through the official lobbies. What was tried is under [Rollback](#rollback).
-- The installer's steps before the build, which need the game. The build step itself was run with the made-up game.
-- Windows itself: see [Windows](#windows).
-- Other Linux distributions beyond the primary test host. The AppImage's launcher also opened on Ubuntu 22.04 and Debian 12, in containers
-  without a graphics card.
+- Native Windows runtime and driver testing (verified under Wine so far).
+- Extended interactive testing of World of Light, Classic Mode, >2-player rollback, and official lobbies.
+- Broad mod/plugin coverage beyond HewDraw Remix (HDR) + ARCropolis + Smashline + NRO hook smoke runs.

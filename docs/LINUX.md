@@ -1,34 +1,23 @@
 # OpenSmash on Linux
 
-[← README](../README.md) · [Setup guide](BUILDING.md) · [Playing](PLAYING.md) · [Multiplayer](MULTIPLAYER.md) · [Technical guide](TECHNICAL.md)
+[← README](../README.md) · [Install](INSTALL.md) · [Dragoon guide](DRAGOON.md) · [Playing](PLAYING.md) · [Multiplayer](MULTIPLAYER.md) · [Technical guide](TECHNICAL.md)
 
-The same recompiled game as the Windows build, as a native x86-64 Linux program. It is
-**experimental**.
+Linux x86-64 is the primary tested platform for OSU-Dragoon.
 
-- The renderer is still the Direct3D 11 one, running on Vulkan through **DXVK**.
-- Shaders are compiled by **vkd3d-shader** when they aren't already in the shader cache. The
-  cache from the Windows build comes with this folder.
-- The window, controllers and sound use **SDL2**.
+- **Execution:** Runs ARM64 guest code via the **Dragoon JIT** (requires AVX2; static recompilation via `--no-dragoon` remains available for SSE4.2-only CPUs).
+- **Graphics:** Uses **native Vulkan** by default (`renderer = auto`) with `libssbu_glslang.so` for direct HLSL → SPIR-V translation and `vkd3d-shader` built in as fallback. **DXVK** (Direct3D 11 on Vulkan) remains available via `renderer = direct3d11` or automatic fallback.
+- **Windowing, input & audio:** **SDL2** (X11 and Wayland Vulkan surfaces, gamepads, and direct GameCube adapter support via libusb).
 
-There are several ways to get it:
+Ways to run on Linux:
 
-- **The AppImage** (this fork's): one file with the finished program. Nothing is built, and it is ready in about a minute. See
-  [The AppImage](DRAGOON.md#the-appimage).
-- **The OpenSmash Launcher** (the easiest): double-click `OpenSmash Launcher` in the folder, or run
-  `bash opensmash-launcher.sh`. Setup, updates, Play, settings and the mod manager in a window, with a
-  mouse or a game pad, no terminal. It works in Steam's Game Mode too. See
-  [The OpenSmash Launcher](#the-opensmash-launcher).
-- **Install it on Linux.** `install-opensmash.sh` sets up OpenSmash on the Linux machine and
-  builds the game there from your own files, as `OpenSmash.exe` does on Windows. See
-  [Installing on Linux](#installing-on-linux).
-- **Copy over a package from Windows.** A Windows PC that has built the game can make an
-  `ssbu-linux` folder to copy to a Linux machine or virtual machine. See [Setting up](#setting-up).
+- **AppImage (recommended):** Single pre-built `OpenSmash-x86_64.AppImage` (~95 MB) from [GitHub Releases](https://github.com/AlephZeroChill/osu-dragoon/releases). Nothing to compile or install system-wide; ready in under a minute. See [INSTALL.md](INSTALL.md) and [DRAGOON.md](DRAGOON.md#linux-appimage).
+- **Build from source:** Run `bash install-opensmash.sh --dragoon` to build the Dragoon runtime locally. See [Installing on Linux](#installing-on-linux).
+- **Static recompilation:** Run `bash install-opensmash.sh --no-dragoon`, or transfer a cross-compiled `ssbu-linux` bundle from Windows. See [Setting up](#setting-up).
 
-As on Windows, the game must be version 13.0.5, its last update
-([which copies count](UPDATES.md#what-counts-as-1305)).
+Version **13.0.5** is required ([supported formats](UPDATES.md#what-counts-as-1305)).
 
 > [!IMPORTANT]
-> A built game holds the game's code and data. It's for your own machines, not for sharing.
+> Never share `dump/` or a built game folder — it contains your own game data.
 
 ## Contents
 
@@ -46,49 +35,11 @@ As on Windows, the game must be version 13.0.5, its last update
 
 ## The OpenSmash Launcher
 
-**Since v0.5.0** the launcher on Linux is the same program as Windows': `OpenSmash-Launcher` in the
-OpenSmash folder, with the account sign-in the official lobbies need (they let in only a signed-in
-player's game). The setup puts it there (`tools/launcher_fetch.py`: built from the folder with the .NET 8
-SDK when it is installed, else the newest release's `OpenSmash-linux-x64.tar.gz`, checked against the
-SHA-256 the release names), and `OpenSmash Launcher` / `opensmash-launcher.sh` start it. Press **SIGN IN**
-on its home page: the sign-in opens in your browser and comes back to the launcher. At Play it gives the
-game a lobby ticket (`build/cache/online_pass.txt`, readable by you alone) and renews it while the game runs.
-`play-ssbu.sh` started on its own uses the ticket the launcher wrote last while it is still good.
+Linux uses the shared Avalonia desktop launcher (`OpenSmash-Launcher`), supporting full controller navigation, account sign-in for official lobbies, mod management, HDR setup, settings, and automatic GitHub binary updates. Launch it from your applications menu, by running `OpenSmash-x86_64.AppImage`, or via `bash opensmash-launcher.sh`.
 
-The web launcher below stays as the fallback: `bash opensmash-launcher.sh --web`, or automatically when
-`OpenSmash-Launcher` is not there or stops at once (its reason goes to `build/launcher.log`). It cannot sign
-in: on the official lobbies it uses a ticket a signed-in launcher left, and says to sign in when there is none.
+A legacy browser-based fallback (`tools/weblauncher/launcher.py`) can still be invoked with `bash opensmash-launcher.sh --web` if needed (it does not support account sign-in).
 
-`OpenSmash.exe` is Windows-only. On Linux the same features run in a browser window instead. The
-launcher is a small server on your own computer (`tools/weblauncher/launcher.py`, Python's standard
-library only, reachable from this computer alone and only with the key it opens the page with).
-
-To start it, double-click **`OpenSmash Launcher`** in the OpenSmash folder. On KDE (SteamOS's and
-Bazzite's Desktop Mode) choose *Continue* when it asks. On GNOME, right-click it and choose *Allow
-Launching*. You can also run `bash opensmash-launcher.sh`. It needs Python 3.10 or newer, which
-almost every distribution has. The first start adds **OpenSmash Launcher** to your applications menu.
-The window is a Chrome, Chromium, Brave or Edge app window if one is installed (from the distribution
-or as a Flatpak). Without one, the launcher opens in your default browser.
-
-| Tab | What it does | What runs |
-| :--- | :--- | :--- |
-| **Play** | *Play* (online, the lobby in Settings), *Play offline*, *Play without mods*. Before the game starts, it applies the turned-on mods, and asks to build the mods' plugins into the game when they need it. It then shows the game's log while the game runs. | `play-ssbu.sh`, `launchers/play-ssbu-offline.sh`; `tools/os_mods.py apply`, `vanilla`, `build` |
-| **Setup** | The first-run setup: your game, keys and firmware folders (found by themselves when an emulator has them; *Browse…* picks another), your online name, then the whole install and build with its log. *Build again* builds what changed; *Build game + launcher* also checks the Python launcher's syntax. | `tools/linux/install_linux.py`, `tools/build_game.py`, `tools/linux/rebuild-all.sh` |
-| **Mods** | Opens OpenSmash Mods (GameBanana's mods: browse, install, turn on and off, modpacks) in the same window. *Back to the launcher* (or B) returns. *Build plugins into the game* compiles movesets' and new characters' code into the game. | `tools/modmanager/server.py`, `tools/os_mods.py build` |
-| **Settings** | Display, online (name, public or private lobby, lobby code, your own server, direct connections) and controllers. These are the same files and values `OpenSmash.exe` and the game's own settings menu write. | `display.ini`, `controllers.ini`, `online_*.txt`, `launcher.ini` |
-| **Update** | Checks GitHub for a newer OpenSmash and installs it (a `git pull`, or the newer files of a ZIP download). Your game files, save, settings and builds stay. | `install_linux.py --update-only` |
-
-**Build game + launcher** shows the incremental build's live progress in the launcher. The Linux launcher is Python and has no separate binary to compile; the process checks its syntax after the game build. Run the same process outside the launcher with `bash tools/linux/rebuild-all.sh` (optionally followed by `--jobs N`).
-
-The setup installs the build's packages with `sudo`. With no terminal, `sudo` asks for your password
-in a dialog (`tools/linux/askpass.sh`: zenity, kdialog or ssh-askpass). The notes in
-[Installing on Linux](#installing-on-linux) apply as they are:
-
-- **Steam Deck (SteamOS), Bazzite, Bluefin, Aurora, Silverblue, Kinoite:** start the first setup from a terminal
-  instead (`bash install-opensmash.sh`). It sets OpenSmash up in a container and asks before it makes one. The
-  window has no place to ask in, so it stops and says this. See [Image-based systems](#image-based-systems).
-
-Run the setup in Desktop Mode. A password dialog may not show in Game Mode.
+For source-based builds on immutable distributions (SteamOS, Bazzite, Fedora Silverblue/Kinoite), use the AppImage to avoid system packages entirely, or run `bash install-opensmash.sh --dragoon` from a terminal to set up a container automatically ([Image-based systems](#image-based-systems)).
 
 ### Image-based systems
 

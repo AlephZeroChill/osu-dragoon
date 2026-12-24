@@ -20,55 +20,44 @@ Everything about playing once the game is built: how to start it, the controls, 
 
 ## Starting the game
 
-Everything starts from a launcher. `OpenSmash.exe` is in the OpenSmash folder; the others are in its `launchers` folder. Double-click the one you want:
+Launch the game through the desktop **OpenSmash Launcher** (`OpenSmash-x86_64.AppImage` / `OpenSmash-Launcher` on Linux, `OpenSmash.exe` on Windows):
 
-| Launcher | What it does |
-| :--- | :--- |
-| **`OpenSmash.exe`** | Opens the OpenSmash window (below), then starts the game and joins the online lobby, so Local Wireless shows everyone's rooms. Quickplay and Local Wireless room matches are played with rollback netcode when the other player has it too ([how](MULTIPLAYER.md#rollback-in-online-mode)). If the lobby doesn't answer, the game plays offline. |
-| **`OpenSmash.exe`** with <kbd>Shift</kbd> held | Opens the OpenSmash window even when you've ticked **Start the game directly next time**. |
-| the launcher's **Lobby: Offline** setting | Starts the game without going online. |
-| **`launchers\Host SSBU Netplay.bat`** | Starts the game as the host of a private room ([multiplayer guide](MULTIPLAYER.md#private-room)). |
-| **`launchers\Join SSBU Netplay.bat`** | Starts the game and joins someone's private room. |
-| **`launchers\Unlock All Fighters.bat`** | Unlocks every base-game fighter on your save. Close the game first ([DLC and unlocks](DLC-AND-UNLOCKS.md#unlock-every-base-game-fighter)). |
-| **`python tools\shader_aot.py`** (the launcher also offers it after the install) | Prepares all of the game's shaders ahead of time ([below](#shaders-and-first-time-stutter)). |
-| **`python tools\build_game.py`** | Builds the game from your files, when the tools are already installed ([setup guide](BUILDING.md#shortcut-build_gamepy)). |
-| **`launchers\Configure Game Data.bat`** | Points OpenSmash at your game data and fonts ([setup guide, step 10](BUILDING.md#step-10-connect-your-game-data)). |
+- **Play → Play Vanilla:** Launch without mods.
+- **Play → Play Modded:** Launch with enabled mods from `mods/`.
+- **Play → Play HDR:** Install, update, or launch HewDraw Remix (HDR).
+- **Play → Host / Join:** Host or join a private room by room code.
+- **Mods:** Browse GameBanana, install local `.zip` mods, check conflicts/updates, and share mod lists.
+- **Settings:** Configure Display, Graphics (Vulkan / Direct3D 11), Audio, Online, Controllers (including interactive button remapping), Updates, Storage, Game files/DLC, and Theme.
 
-`OpenSmash.exe` first opens a small window that shows the game version (13.0.5) and changes the most used settings: your online name and lobby, the window and frame pacing, the render scale, the graphics card, and which player the keyboard is. **Play** saves what you changed and starts the game; **Close** changes nothing. It edits the same files as the in-game [settings](#settings), keeping their comments. Tick **Start the game directly next time** to skip the window; hold <kbd>Shift</kbd> while you start `OpenSmash.exe` to see it again.
-
-The first time you play online, the game picks a name for you, such as `Player1234`, and shows it at the bottom of the screen. To change it, open the [settings](#settings) and go to **Online**.
+All launcher settings edit the same files under `config/` (`display.ini`, `controllers.ini`, `online_*.txt`) as the in-game menu. You can also run the runtime directly from a terminal (`build-linux/ssbu dump/modules` or `build\ssbu.exe dump\modules`).
 
 ## Settings
 
-Press <kbd>Esc</kbd> in the game to open the settings. On a controller, press its **Home** button (the PS or Xbox button), or hold **−** and **+** together for a second. Close the settings the same way, or with **B**.
+Press <kbd>Esc</kbd> in-game (or **Home** / hold **−** + **+** on a controller) to open the overlay menu.
 
-| Page | What you can change |
+| Page | Controls |
 | :--- | :--- |
-| **Display** | Window or full screen, frame pacing, how many frames the graphics card works ahead, the mouse pointer, the frame rate in the corner, the window's size, the render scale, the graphics card. |
-| **Controllers** | For each connected controller: which player it is, face buttons by position or by label, stick dead zone, rumble, how far a trigger is pulled for ZL / ZR, and which control each button is (**Buttons...**). For the keyboard: which player it adds to, and which key is each button (**Keyboard keys...**: choose a row, press the new key; <kbd>Delete</kbd> or **Y** puts its default back). Also **Rumble** on or off for every controller, and whether controllers work while another window is in front. |
-| **Online** | The official lobby (relay only, with its server region), a private lobby code, your own server, this network, or offline; your name; direct connections; the netplay version ([multiplayer guide](MULTIPLAYER.md)). |
-| **Game** | Interface language, game language, volume, restart or quit the game, the keys, and the game version. |
-| **Lobby** | The online lobby's rooms, the ones you can't join too (and why), and matchmaking. With the cursor on a room, its game version and its mods, each marked as you have it. They need netplay version 3, which is being tried out ([multiplayer guide](MULTIPLAYER.md#room-browser-and-matchmaking-being-tried-out)). |
-| **Mods** | Each installed mod on or off, **ARCropolis code patches** on or off, and **Turn every mod off** ([below](#mods-on-and-off)). |
+| **Display** | Window mode, resolution, frame pacing, latency, cursor auto-hide, FPS overlay, render scale, GPU, and renderer (`auto`, `direct3d11`, `vulkan`). |
+| **Controllers** | Per-controller player assignment, positional vs. label face buttons, deadzone, rumble, trigger threshold, button/keyboard remapping, and background input. |
+| **Online** | Official lobby (with server region), private lobby code, custom server, LAN, offline, display name, direct connections, and netplay protocol version ([MULTIPLAYER.md](MULTIPLAYER.md)). |
+| **Game** | Interface language, game language, volume, restart/quit, hotkeys, and version info. |
+| **Lobby** | Room browser and matchmaking (requires Netplay version 3 beta; [MULTIPLAYER.md](MULTIPLAYER.md)). |
+| **Mods** | Enable/disable individual mods, toggle **ARCropolis code patches**, and **Disable all mods** ([below](#mods-on-and-off)). |
 
-- **Move** with the arrow keys or the D-pad. **Change** a setting with left and right. **Select** with <kbd>Enter</kbd> or **A**. **Switch pages** with <kbd>Tab</kbd>, the number keys <kbd>1</kbd>–<kbd>6</kbd>, or **L** / **R**.
-- The game **keeps running** behind the settings, but it doesn't see your buttons or keys while they're open. In a match, pause first. In a netplay room, the other players keep playing.
-- Every change is **saved at once**. Settings marked **now** take effect straight away. Settings marked **next start** take effect the next time the game starts: **Game → Restart the game** does that for you. A match in progress is lost when you restart.
-- To type a name or a code, use the keyboard, or pick the letters with a controller: **A** types, **B** deletes, **+** finishes.
+- Navigate with arrow keys / D-pad, change values with Left/Right, confirm with <kbd>Enter</kbd> / **A**, and switch pages with <kbd>Tab</kbd>, <kbd>1</kbd>–<kbd>6</kbd>, or **L** / **R**.
+- Changes save immediately; settings marked **next start** take effect after **Game → Restart the game**.
 
 ### Mods on and off
 
-**To install mods** (skins, stages, music, movesets and new characters from GameBanana, or a mod's `.zip` you have), close the game and double-click **`launchers\OpenSmash Mods.bat`**: the mod manager finds GameBanana's Smash Ultimate mods, installs them, turns them on and off and applies them to the game. Mods made for ARCropolis and Skyline plugins work; the runtime provides ARCropolis, Smashline 2, lib_paramconfig and the CSK Collection itself, so don't install those. How plugins run: [Mods and Skyline plugins](SKYLINE.md).
+Manage ARCropolis mods and Skyline plugins from the launcher's **Mods** tab (GameBanana browser or local `.zip` files). ARCropolis, Smashline 2, `lib_paramconfig`, and CSK Collection are built into the runtime — do not install separate copies. Under Dragoon, function hooks, inline hooks, and code patches take effect without recompiling the game. See [SKYLINE.md](SKYLINE.md).
 
-In the OpenSmash launcher's **Mods** view, **Check** lists the files two turned-on mods both change (the game reads the later one's) and the GameBanana mods that have a newer file, and installs those on a yes; **Share** saves your mods as a list file, or installs the mods of a list a friend sent you (from GameBanana; mods that aren't there are named). These are TRLLZR's mod manager ideas (NOTICE.md); `tools/mods.py conflicts`, `updates`, `export-list` and `import-list` do the same from a terminal.
+The in-game **Mods** page shares `mods/mods.json` with the launcher. Changes apply on restart (**Restart now**). Online play requires matching mods.
 
-The **Mods** page lists every installed mod with its own switch: the same switches as the launcher's mod list and the Mods app's (they share `mods\mods.json`). A change counts the next time the game starts: choose **Restart now**, and the game applies the mods before it reads them. Online, players meet only when they run the same mods, so turn off what the others don't have; the **Lobby** page says, room by room, which mods differ.
+**ARCropolis code patches** (`auto` by default) enable costume-slot code fixes whenever mods are active and disable them in vanilla play (`SSBU_CODE_PATCHES=1`/`0` overrides).
 
-**ARCropolis code patches** are the fixes ARCropolis makes to the game's code for costume slots that mods add (c08 and up). They have a switch of their own: **auto** (the default) turns them on while a mod runs and off otherwise, so the game with no mod runs its own code, as an unmodded game. They count when the game starts, and players online need the same setting. `SSBU_CODE_PATCHES=1` or `0` sets them for one start (tests).
+**Training mode asset hot-reload** (for mod authors): set `hot_reload_mod_assets = 1` under `[opensmash]` in `config/launcher.ini`, then press **L + R + A** in Training Mode to reload modified animations, parameters, and materials from disk.
 
-**Reloading a mod's files in training** (for mod makers) is off by default. Turn it on with `hot_reload_mod_assets = 1` in the `[opensmash]` section of `config\launcher.ini` before the game starts. In training mode, **L + R + A** (the training reset) then also copies the mod files you changed on disk into the match: animations, parameters and material values change at once. A file that grew past the size the match loaded, and a model or texture the graphics card already has, need a new match.
-
-The settings are kept in files: `display.ini`, `controllers.ini` and the `online_*.txt` files in the **`config`** folder inside the OpenSmash folder. (Older versions kept them in the OpenSmash folder itself; the first start of a newer one copies them into `config` once, and from then on the copies left in the OpenSmash folder are not read.) You can still edit those files by hand, and the settings keep your comments in them. Some things are only in the files, such as settings for a whole kind of controller ([below](#controllersini)).
+Config files live in `config/` (`display.ini`, `controllers.ini`, `online_*.txt`) and preserve manual comments.
 
 ## Controls
 

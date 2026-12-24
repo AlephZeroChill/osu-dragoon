@@ -38,12 +38,18 @@ The answer is the same each time: put the game's 13.0.5 update (an `.nsp` file) 
 
 ## How the installer applies it
 
-When your game folder has the game and its 13.0.5 update side by side, the installer applies the update while it prepares your game files (`tools/build_game.py`, step 6):
+### In-place mode (default for Dragoon / AppImage)
 
-1. It takes the game's program from the update and checks that it is 13.0.5's.
-2. It reads the game's own data where it is, or first decrypts it into `dump\modules` (about 15 GB) when it is still encrypted as the Switch stores it.
-3. `tools/update.py` lays the update over that data. The update's own data goes into `dump\modules\romfs_patch.bin` (about 3.6 GB), and `romfs.layers` maps where each piece of the updated data comes from. Nothing else is copied. This takes a few minutes.
-4. Every 16 KB block of the result is checked against the update's own SHA-256 hashes.
+With Dragoon, `tools/update.py --in-place` reads both the encrypted base game and the 13.0.5 BKTR update `.nca` directly from your existing game folder via `dump/modules/romfs.crypt` (~1 GB total disk, no 15 GB decrypted copy and no 3.6 GB `romfs_patch.bin`). The runtime decrypts blocks on demand in `runtime/hle_fs.c`. Leave your source game files in place; re-run setup if you move them.
+
+### Legacy / static-recomp layer mode
+
+When patching a merged base or building without `--in-place`:
+
+1. It extracts the 13.0.5 program from the update and verifies its version.
+2. It reads the base data in place, or decrypts it into `dump/modules` (~15 GB) if needed.
+3. `tools/update.py` writes the update's delta into `dump/modules/romfs_patch.bin` (~3.6 GB) and records block origins in `romfs.layers`.
+4. Every 16 KB block is verified against the update's SHA-256 hashes.
 
 - **Over the game as first released (1.0.0),** the update applies exactly, as it does on a Switch, and every block matches.
 - **Over a game with an earlier update merged in** (for example 11.0.0 rebuilt into one file, or the game as a console dumps it, already updated), the update is rebuilt over it ([how](#patching-a-merged-base)). Each block that still doesn't match is then looked for by its hash in your game's file and the update's data. With 13.0.5 over a merged 13.0.4, every block matched in the end.
