@@ -166,6 +166,13 @@ int rt_video_init(void) {
     return 1;
 }
 
+/* A mod's test start (tools/skyline.py, SSBU_SKYLINE_PROBE) shows no window, as on Windows. (Not with Wayland:
+ * nothing takes a hidden window's pictures there, and the game would wait for that.) */
+static int unseen(void) {
+    const char *driver = SDL_GetCurrentVideoDriver();
+    return getenv("SSBU_SKYLINE_PROBE") && driver && !strcmp(driver, "x11");
+}
+
 int rt_window_init(void) {
     video_hints();
     SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0");   /* positional, as hle_pad.c expects */
@@ -181,9 +188,10 @@ int rt_window_init(void) {
     int width, height;
     display_window_size(&width, &height);
     width = (int)((float)height * display_aspect() + 0.5f);   /* (the picture's shape: no bars when windowed) */
-    mode = display_window_mode();
+    int hidden = unseen();
+    mode = hidden ? DISPLAY_WINDOWED : display_window_mode();
     window = SDL_CreateWindow("Super Smash Bros. Ultimate (native)", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, width, height,
-                              SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
+                              SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (hidden ? SDL_WINDOW_HIDDEN : 0) |
                               (mode == DISPLAY_WINDOWED ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP));
     if (!window) {
         fprintf(stderr, "[gfx] cannot create the window: %s\n", SDL_GetError());
