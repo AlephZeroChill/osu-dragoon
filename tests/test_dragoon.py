@@ -550,6 +550,37 @@ class Tools(unittest.TestCase):
             self.assertIn("isn't fetched", skyline.game_link_reason(self.tree, mods=True))
             self.assertIsNone(skyline.game_link_reason(self.tree, mods=False))
 
+    def test_windows_dragoon_plugins_use_dragoon_not_dlls(self):
+        import skyline
+        import std_plugins
+        for d in ("build", "dump/skyline", "mods/hdr"):
+            os.makedirs(os.path.join(self.tree, d), exist_ok=True)
+        self.put("build/ssbu.exe", when=2000)
+        self.put(f"build/{dragoon.NOTE}", "Dragoon test\n", when=2000)
+        with mock.patch.object(sys, "platform", "win32"), mock.patch.object(os, "name", "nt"), \
+                mock.patch.object(dragoon, "runtime_id", lambda runtime: 0x1234), \
+                mock.patch.object(std_plugins, "PLUGINS", {}):
+            dragoon.write_shipped(os.path.join(self.tree, "build"), "runtime")
+            with open(os.path.join(self.tree, "dump", "modules", "main.module.bin"), "wb") as f:
+                f.write(struct.pack("<8sQ", dragoon.MAGIC, 0x1234) + b"more")
+            # Shipped Windows Dragoon runs dragoon.py only (never recomp.py or DLL compiler)
+            cmds = skyline.link_commands(self.tree, 4)
+            self.assertEqual([os.path.basename(c[1]) for c in cmds], ["dragoon.py"])
+            self.assertEqual(skyline.cache_mod_plugins(self.tree, 4), [])
+            # Unprepared mod plugin (e.g. HDR) triggers game_link_reason and reports built=False via dragoon.ready
+            plugin_src = os.path.join(self.tree, "mods", "hdr", "plugin.nro")
+            self.put("mods/hdr/plugin.nro", "nro", when=1000)
+            self.put("dump/nro/hdr.nro", "nro", when=1000)
+            self.put("dump/skyline/plugins.json", '{"deadbeef": {"module": "hdr", "mod": "hdr", "file": "mods/hdr/plugin.nro"}}\n')
+            with mock.patch.object(skyline, "turned_on", lambda t: [("hdr", plugin_src)]), \
+                    mock.patch.object(skyline, "nro_build_id", lambda p: "deadbeef"):
+                self.assertEqual(skyline.plugin_state(self.tree, "hdr", ["plugin.nro"])[0]["built"], False)
+                self.assertIn("hdr's plugin isn't in the game", skyline.game_link_reason(self.tree, mods=True))
+                self.put("dump/modules/modules.txt", "main\nsubsdk0\nsdk\nhdr\n")
+                self.put("dump/modules/hdr.module.bin", when=2000)
+                self.assertEqual(skyline.plugin_state(self.tree, "hdr", ["plugin.nro"])[0]["built"], True)
+                self.assertIsNone(skyline.game_link_reason(self.tree, mods=True))
+
 
 if __name__ == "__main__":
     unittest.main()

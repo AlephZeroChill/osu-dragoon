@@ -667,8 +667,9 @@ def plugin_state(tree, mod, rels):
         except Exception:   # (not an NRO the recompiler reads)
             entry = None
         name = entry and entry["module"]
-        # (Windows: its own DLL, cache_mod_plugins; macOS and Linux: compiled into the program)
-        built = (dll_current(tree, name) if os.name == "nt" else built_in(tree, name)) if name else None
+        # (Windows recompiled: its own DLL, cache_mod_plugins; macOS, Linux and Dragoon: built_in / module.bin)
+        use_dll = os.name == "nt" and not dragoon().built_with_it(tree)
+        built = (dll_current(tree, name) if use_dll else built_in(tree, name)) if name else None
         out.append({"file": rel, "module": name, "built": built})
     return out
 
@@ -967,10 +968,10 @@ def link_commands(tree, jobs, platform=None):
     exefs = os.path.join(tree, "dump", "exefs")
     if platform == "darwin":
         return [[sys.executable, os.path.join(HERE, "mac", "build_mac.py"), "--port", tree, "--jobs", str(jobs)]]
+    if dragoon().built_with_it(tree):
+        return dragoon().commands(tree, jobs)
     if platform.startswith("linux"):
         out = os.path.join(tree, "build-linux")
-        if dragoon().built_with_it(tree):
-            return dragoon().commands(tree, jobs)
         import game_dll
         dll = ["--game-dll"] if os.path.exists(os.path.join(out, game_dll.SO)) else []   # (built that way before: kept)
         return [[sys.executable, os.path.join(HERE, "recomp.py"), "all", exefs, "--out", os.path.join(tree, "build"),
@@ -1212,8 +1213,8 @@ __declspec(dllexport) void ssbu_plugin_bind(GuestFn *(*lookup)(u64), GuestFn *(*
 def cache_mod_plugins(tree, jobs, log=print, quiet=False):
     """Compile each turned-on mod's plugin into build/plugins/<name>.dll and list those files.
     The standard plugins stay in the program. Returns the module names that translated."""
-    if os.name != "nt":   # (macOS and Linux load no plugin DLLs: a mod's plugin is compiled into the program,
-        return []         # which game_link_reason links again for: unbuilt_mod_plugin)
+    if os.name != "nt" or dragoon().built_with_it(tree):   # (macOS, Linux, and Dragoon load no plugin DLLs: mod plugins are in the program / Dragoon modules)
+        return []
     import cc
     import recomp
     p = Paths(tree)
@@ -1356,13 +1357,14 @@ def game_link_reason(tree, mods=True):
                 return f"{name} isn't fetched"
     for name in std_plugins.outdated(tree):   # (0.6.2: Smashline 1.6 where 2.0 is OpenSmash's - HDR's plugin needs it)
         return f"{name} {std_plugins.PLUGINS[name][0]} isn't fetched (an older release is there)"
-    missing = unbuilt_standard(tree) or (unbuilt_mod_plugin(tree) if mods and os.name != "nt" else None)
+    use_dll = os.name == "nt" and not dragoon().built_with_it(tree)
+    missing = unbuilt_standard(tree) or (unbuilt_mod_plugin(tree) if mods and not use_dll else None)
     if missing:
         return missing
     listed = os.path.join(p.skyline, "plugins.txt")
     names = [l.split("#")[0].strip() for l in open(listed, encoding="utf-8")] if os.path.exists(listed) else []
     dynamic = set()
-    if os.name == "nt":
+    if use_dll:
         dlls = os.path.join(p.skyline, "plugin_dlls.txt")
         if os.path.isfile(dlls):
             with open(dlls, encoding="utf-8") as listed:
