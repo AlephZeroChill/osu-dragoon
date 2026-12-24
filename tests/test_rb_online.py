@@ -167,6 +167,13 @@ class OnlineMatch(unittest.TestCase):
         step = src('hle_online_delay.c')
         self.assertIn('if (marked && (state > 5 || self != marked_self || (state < 4 && !now)))', step)
 
+    def test_solo_host_hle_and_pacing(self):
+        wraps, solo, step, mods = src('hle_rb_wraps.c'), src('hle_rb_solo.h'), src('hle_online_delay.c'), src('dragoon_modules.c')
+        self.assertIn('HLE_WRAP(71016cb360) { rb_solo_recv(c, f_71016cb360_orig); }', wraps)
+        self.assertIn('0x71016cb360', mods)
+        self.assertIn('if (rb_solo_hle_step(c, self))', step)
+        self.assertIn('net_rollback(c, 0, solo_done, bad);', solo, 'solo rollback must return to solo_done so frame K hits vi_double_wait()')
+
     def test_net_sim_on_the_relay_link(self):
         relay = src('hle_rb_relay.c')
         self.assertIn('getenv("SSBU_NET_SIM")', relay)

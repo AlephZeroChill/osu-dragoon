@@ -59,6 +59,7 @@ int rb_online_self_cut(void) { return 0; }    /* (hle_online_delay.c) */
 int rb_mastery_take(MatchMastery *out, int me) { (void)me; memset(out, 0, sizeof *out); return 0; }   /* (hle_online_delay.c: no fight read here) */
 int rb_gn_fight_over(void) { return -1; }   /* (hle_online_delay.c, #686: no fight read here) */
 int rb_solo_on(void) { return 0; }            /* (hle_online_delay.c, hle_rb_wraps.c: hle_rb_solo.h) */
+int rb_solo_hle_step(Cpu *c, u64 self) { (void)c; (void)self; return 0; }
 int rb_solo_step_before(u64 self) { (void)self; return 0; }
 void rb_solo_step_after(u64 self) { (void)self; }
 int rb_solo_step_again(u64 self) { (void)self; return 0; }
@@ -66,6 +67,7 @@ int rb_solo_release(Cpu *c, GuestFn *orig) { (void)c; (void)orig; return 0; }
 int rb_solo_handler(Cpu *c) { (void)c; return 0; }
 int rb_solo_pad(Cpu *c) { (void)c; return 0; }
 void rb_solo_packet(Cpu *c, GuestFn *orig) { orig(c); }
+void rb_solo_recv(Cpu *c, GuestFn *orig) { orig(c); }
 #else
 #define _CRT_SECURE_NO_WARNINGS
 #include <stdio.h>
@@ -231,6 +233,7 @@ static int solo_own = -1;                         /* this game's player, as hle_
 static int solo_fight(int on);
 static void solo_seed(void);
 static void solo_frame(u32 key);
+static int solo_take_rolled_same(void);
 static void solo_idle(void);
 static int solo_players(void);
 static int solo_pre(void);
@@ -2976,10 +2979,17 @@ static void net_step(Cpu *c, u64 frame) {
     }
     if (rb_fast > 0) return;
     if (solo_live) {
-        pace_frame(key, lf_new, now_ms());
-        solo_frame(key);
-        pace_end_ms = now_ms();
-        perf_frame_start();
+        if (catch_last && solo_take_rolled_same()) {
+            /* (rolled back to solo_done at rb_solo_handler: this safe point already ran on the first pass;
+             * skip solo_frame so the next frame K runs with rb_fast == 0 and hits vi_double_wait()) */
+            pace_end_ms = now_ms();
+            perf_frame_start();
+        } else {
+            pace_frame(key, lf_new, now_ms());
+            solo_frame(key);
+            pace_end_ms = now_ms();
+            perf_frame_start();
+        }
     } else if (net_mode == 2) {
         pace_frame(key, lf_new, now_ms());   /* (after the save: this PC's own saves are part of its frame) */
         /* this game's pad for the frame `delay` on; the peer's that came; ours to the peer; then the next

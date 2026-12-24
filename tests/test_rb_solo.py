@@ -111,25 +111,49 @@ class SoloTests(unittest.TestCase):
                 self.assertIsNotNone(m, out)
                 self.assertGreater(int(m[1]), 90, out)
 
+    def test_wire_format_round_trip(self):
+        r = subprocess.run([self.exe, 'wire'], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('wire: OK', r.stdout)
+
+    def test_four_player_host_hle_stays_smooth(self):
+        # 4-player match with realistic latency/jitter/loss: host lockstep HLE must measure real RTT via
+        # 0x82 ping echoes, keep all 4 games bit-identical, never starve peers, and stay at ~100% speed.
+        code, out, alone = self.run_one(70, 8, 1, 8, -1, 4, 'lockstep', 0, seed=11)
+        self.assertEqual(code, 0, out)
+        code, out, solo = self.run_one(70, 8, 1, 8, -1, 4, 'solo', 0, seed=11)
+        self.assertEqual(code, 0, out)
+        self.assertIn('hle 1', out)
+        m = re.search(r'pongs (\d+)', out)
+        self.assertIsNotNone(m, out)
+        self.assertGreater(int(m[1]), 20, out)
+        self.assertEqual(solo[1], 0, out)
+        self.assertLessEqual(solo[2], alone[2] + 4, out)
+        self.assertGreater(solo[3], 99.5, out)
+
     def test_stall_load_does_not_silence_sends(self):
         # After a peer stall, kernel_rb_load() rewinds the fixed guest clock (rb_vtick) back to the pre-stall save.
-        # Carrying host-side SO.sent136/144 across the load (mode='sent_clock') puts the last-send timestamp in the
-        # future of rb_vtick, silencing outgoing packets and trapping both games in a repeating burst/freeze death loop.
-        code_bug, out_bug, bug = self.run_one(64, 5, 0, 6, 2, 2, 'sent_clock', extra_env={'STALL': '500:800'})
+        # Carrying host-side SO.sent136/144 across the load (mode='sent_clock', legacy guest step) puts the last-send
+        # timestamp in the future of rb_vtick, trapping both games in a repeating burst/freeze death loop.
+        code_bug, out_bug, bug = self.run_one(64, 5, 0, 6, 2, 2, 'sent_clock', extra_env={'STALL': '500:800', 'SSBU_RB_SOLO_HLE': '0'})
         self.assertIsNotNone(bug, out_bug)
         self.assertTrue(code_bug != 0 or bug[2] > 50, f'expected host-carried sent136/144 to freeze peer: {out_bug}')
         self.assertGreater(bug[1], 100, f'expected host-carried sent136/144 to cascade stalls: {out_bug}')
-        code_fix, out_fix, fix = self.run_one(64, 5, 0, 6, 2, 2, 'solo', extra_env={'STALL': '500:800'})
-        self.assertEqual(code_fix, 0, out_fix)
-        self.assertEqual(fix[2], 0, f'expected guest-clock-consistent sends to keep peer smooth: {out_fix}')
-        self.assertLessEqual(fix[1], 55, out_fix)
+        for hle in ('1', '0'):
+            with self.subTest(hle=hle):
+                code_fix, out_fix, fix = self.run_one(64, 5, 0, 6, 2, 2, 'solo', extra_env={'STALL': '500:800', 'SSBU_RB_SOLO_HLE': hle})
+                self.assertEqual(code_fix, 0, out_fix)
+                self.assertEqual(fix[2], 0, f'expected clean sends (hle={hle}) to keep peer smooth: {out_fix}')
+                self.assertLessEqual(fix[1], 55, out_fix)
 
     def test_the_test_can_fail(self):
         for bug in ('packets', 'pads', 'checks', 'end'):
             with self.subTest(bug=bug):
-                # (bug='end' needs guesses at fight end; at 41 ms with improved pacing the end is already real)
+                # (bug='end' needs guesses at fight end; at 41 ms with improved pacing the end is already real;
+                # bug='pads' tests the legacy guest pad-read hook with SSBU_RB_SOLO_HLE=0)
                 line = (95, 8, 1, 8, 1, 2) if bug == 'end' else (41, 3, 1, 5, 2, 2)
-                code, out, _ = self.run_one(*line, bug)
+                extra = {'SSBU_RB_SOLO_HLE': '0'} if bug == 'pads' else None
+                code, out, _ = self.run_one(*line, bug, extra_env=extra)
                 self.assertNotEqual(code, 0, out)
 
 

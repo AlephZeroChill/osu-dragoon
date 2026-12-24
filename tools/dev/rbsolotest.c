@@ -22,7 +22,7 @@ typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t
 typedef int16_t i16; typedef int32_t i32; typedef int64_t i64;
 
 /* ---- the guest's memory: one game's at a time ---- */
-#define GAMES 3
+#define GAMES 4
 #define HEAP 0x20000000ull
 #define HEAP_N 0x80000u
 #define DATA 0x71052C0000ull
@@ -75,6 +75,7 @@ static u32 net_remote_low(void) {
     return low;
 }
 static void net_rollback(Cpu *c, u64 frame, u32 key, u32 m);
+static void rt_call(Cpu *c, u64 addr);
 static int bug_packets, bug_pads, bug_checks, bug_end, bug_sent_clock;
 #define fprintf(f, ...) (verbose ? fprintf(f, __VA_ARGS__) : 0)
 static int verbose;
@@ -89,6 +90,9 @@ static int verbose;
 #define RNGP (HEAP + 0x70000)
 #define PKT (HEAP + 0x70100)        /* (a connection's packet number: + 8) */
 #define TOY (HEAP + 0x70200)        /* +0 the state, +8 the frames run, +12 the fight is over, +16 guest vtick (ns, rewound on load!) */
+#define SEND_BUF (HEAP + 0x73000)   /* 2 KiB wire send buffer ([SELF + 40]) */
+#define RECV_BUF (HEAP + 0x74000)   /* 2 KiB wire recv buffer + 16-byte desc at +0x800 */
+#define RECV_DESC (RECV_BUF + 0x800)
 #define CAP 40
 #define FIRST 65000                 /* the lockstep's first number: it goes over 65535 in the fight */
 #define GO 100
@@ -114,6 +118,7 @@ static void setup(int g) {
     M = &mem[g]; memset(M, 0, sizeof *M);
     st64(0x71052C4D08ull, HEAP + 0x71000); st64(HEAP + 0x71008, SELF); st64(PAD_FRAME_CTRL, PC);
     st64(SO_RNG, RNGP); st64(RNGP, RNGP + 16); st64(RNGP + 16, RNGP + 32); st64(RNGP + 24, RNGP + 72);
+    st64(SELF + 40, SEND_BUF); st8(SELF + 68, 7); st8(SELF + 29, 0);
     st8(SELF + 1, (u8)g); st8(SELF + 65, (u8)delay); st8(SELF + 66, 1); st8(SELF + 98, 4); st8(SELF + 56, 1);
     st16(SELF + 2, FIRST); st16(SELF + 4, FIRST); st16(SELF + 6, FIRST);
     float trip = (float)(2 * way); memcpy(at_(SELF + 20, 4), &trip, 4);
@@ -126,10 +131,21 @@ static void setup(int g) {
     for (int s = 0; s < games; s++) { float ms = (float)(2 * way + jitter + 15); st16(SELF + 16344ull * (u64)s + 38728, FIRST); memcpy(at_(SELF + 16344ull * (u64)s + 38748, 4), &ms, 4); }
     for (int s = 0; s < games; s++) for (int h = 0; h < 2; h++) { st64(ring(s, h), CAP); st64(ring(s, h) + 32, RINGS + 54ull * CAP * (u64)(2 * s + h)); }
 }
-/* the packets: a number, how far its game is, its last frames */
-typedef struct Pkt { double at; int from, to; u16 id, next; int n; u8 e[2 * CAP][54]; } Pkt;
+/* the packets: a number, how far its game is, its last frames, or a raw 0x81/0x82 wire packet */
+typedef struct Pkt { double at; int from, to; u16 id, next; u32 msg_id; int n; u8 e[2 * CAP][54]; u8 wire[1280]; u32 wire_len; } Pkt;
 static Pkt *pk; static int npk, pk_cap; static double last_due[GAMES][GAMES]; static u16 seen[GAMES][GAMES]; static long dropped;
 static void number_orig(Cpu *c) { u64 a = c->x[0]; st16(a + 8, (u16)(ld16(a + 8) + 1)); c->x[0] = ld16(a + 8); }
+static void queue_wire_pkt(int from, int to, u32 msg_id, const u8 *wire, u32 wire_len, u16 id) {
+    if (rnd() % 1000 < loss * 10) return;
+    if (npk == pk_cap) pk = realloc(pk, sizeof *pk * (size_t)(pk_cap = pk_cap ? 2 * pk_cap : 256));
+    Pkt *k = &pk[npk++]; memset(k, 0, sizeof *k);
+    k->from = from; k->to = to; k->id = id; k->msg_id = msg_id;
+    k->wire_len = wire_len > sizeof k->wire ? (u32)sizeof k->wire : wire_len;
+    memcpy(k->wire, wire, k->wire_len);
+    double due = clock_now + way + jitter * (rnd() % 1000) / 1000.0;
+    if (due < last_due[from][to]) due = last_due[from][to];
+    k->at = last_due[from][to] = due;
+}
 static void send_all(void) {
     Cpu c = {{PKT}};
     if (me == 0 && !bug_packets) rb_solo_packet(&c, number_orig); else number_orig(&c);
@@ -137,7 +153,8 @@ static void send_all(void) {
         if (to == me) continue;
         if (rnd() % 1000 < loss * 10) continue;
         if (npk == pk_cap) pk = realloc(pk, sizeof *pk * (size_t)(pk_cap = pk_cap ? 2 * pk_cap : 256));
-        Pkt *k = &pk[npk++]; k->from = me; k->to = to; k->id = (u16)c.x[0]; k->next = ld16(SELF + 2); k->n = 0;
+        Pkt *k = &pk[npk++]; memset(k, 0, sizeof *k);
+        k->from = me; k->to = to; k->id = (u16)c.x[0]; k->next = ld16(SELF + 2); k->n = 0; k->msg_id = 129;
         u16 got = ld16(SELF + 16344ull * (u64)to + 38728);   /* (what it says it ran: only newer frames) */
         for (int h = 1; h >= 0; h--) for (u64 j = 0; j < ld64(ring(me, h) + 8); j++) {
             u64 a = slot_of(ring(me, h), j);
@@ -148,14 +165,65 @@ static void send_all(void) {
         k->at = last_due[me][to] = due;
     }
 }
+static void recv_nop(Cpu *c) { (void)c; }
 static void receive(void) {
     int w = 0;
     for (int i = 0; i < npk; i++) {
         Pkt *k = &pk[i];
         if (k->to != me || k->at > clock_now) { if (w != i) pk[w] = pk[i]; w++; continue; }
         u64 st = SELF + 16344ull * (u64)k->from, r = ring(k->from, 0), h = ring(k->from, 1), had = PKT + 0x20 + 2ull * (u64)k->from;
-        if ((i16)(k->id - ld16(had)) < 1) { dropped++; continue; }   /* (in the game's memory, as the receiver's is) */
-        st16(had, k->id);
+        if (k->id && (i16)(k->id - ld16(had)) < 1) { dropped++; continue; }   /* (in the game's memory, as the receiver's is) */
+        if (k->id) st16(had, k->id);
+        /* if game 0 is in host lockstep HLE, deliver via rb_solo_recv with real wire bytes */
+        if (me == 0 && SO.hle_active && (k->msg_id == 129 || k->msg_id == 130)) {
+            u8 wire[1280]; u32 wlen = 0;
+            if (k->wire_len > 0) {
+                wlen = k->wire_len; memcpy(wire, k->wire, wlen);
+            } else {
+                memset(wire, 0, 16);
+                memcpy(wire + 8, &k->next, 2);
+                wire[13] = ld8(SELF + 68);
+                u32 pos = 16, cnt = 0;
+                int j0 = k->n > 40 ? k->n - 40 : 0;
+                for (int j = j0; j < k->n && cnt < 40; j++) {
+                    u8 np = k->e[j][5]; if (np > 8) continue;
+                    u32 stride = solo_entry_stride(np);
+                    if (pos + stride > sizeof wire) break;
+                    memcpy(wire + pos, k->e[j], stride);
+                    pos += stride; cnt++;
+                }
+                wire[11] = (u8)cnt; wlen = pos;
+            }
+            memcpy(at_(RECV_BUF, wlen), wire, wlen);
+            st32(RECV_DESC, wlen); st64(RECV_DESC + 8, RECV_BUF);
+            Cpu rc = {{SELF, (u64)k->from, k->msg_id, RECV_DESC}};
+            rb_solo_recv(&rc, recv_nop);
+            continue;
+        }
+        /* remote game receiving a wire 0x81 packet from game 0's host HLE: unpack entries and echo 0x82 if requested */
+        if (k->wire_len >= 16 && k->msg_id == 129) {
+            u16 ack_next; memcpy(&ack_next, k->wire + 8, 2);
+            if ((i16)(ack_next - ld16(st + 38728)) > 0) st16(st + 38728, ack_next);
+            if (k->wire[12] & 1) {   /* echo 0x82 ping back to sender with our own next ack */
+                u8 pong[16]; memcpy(pong, k->wire, 16);
+                u16 my_next = ld16(SELF + 2); memcpy(pong + 8, &my_next, 2);
+                queue_wire_pkt(me, k->from, 130, pong, 16, 0);
+            }
+            u32 cnt = k->wire[11], off = 16;
+            for (u32 j = 0; j < cnt && off + 18 <= k->wire_len; j++) {
+                u8 np = k->wire[off + 5]; if (np > 8) break;
+                u32 stride = solo_entry_stride(np);
+                if (off + stride > k->wire_len) break;
+                u8 ent[54] = {0}; memcpy(ent, k->wire + off, stride); off += stride;
+                u16 num; memcpy(&num, ent, 2);
+                int found = 0;
+                for (int q = 0; q < 2; q++) { u64 rr = q ? h : r; for (u64 z = 0; z < ld64(rr + 8); z++) if (ld16(slot_of(rr, z)) == num) { memcpy(at_(slot_of(rr, z), 54), ent, 54); found = 1; } }
+                if (found || (i16)(num - ld16(SELF + 2)) < 0 || ld64(r + 8) == CAP) continue;
+                u64 n = ld64(r + 8); push(r, ent);
+                for (u64 z = n; z > 0 && (i16)(ld16(slot_of(r, z - 1)) - num) > 0; z--) { u8 t[54]; memcpy(t, at_(slot_of(r, z - 1), 54), 54); memcpy(at_(slot_of(r, z), 54), t, 54); memcpy(at_(slot_of(r, z - 1), 54), ent, 54); }
+            }
+            continue;
+        }
         if ((i16)(k->next - ld16(st + 38728)) > 0) st16(st + 38728, k->next);
         for (int j = 0; j < k->n; j++) {
             u16 num; memcpy(&num, k->e[j], 2);
@@ -203,6 +271,27 @@ static int handler_orig(void) {
 /* what a player holds when it is asked: a new pad every 9 reads, near the fight's end every one (guesses all wrong) */
 static u32 reads[GAMES]; static u64 held[GAMES];
 static u64 read_pad(void) { u32 f = ld32(TOY + 8); if (reads[me]++ % 9 == 0 || (f > (u32)(GO + fight_len - 20) && f < (u32)(GO + fight_len + 60))) held[me] = (mix((u64)me + 1, reads[me]) & 0x1ffff) | (mix(reads[me], 7) & 0xffff) << 32; return held[me]; }
+static void rt_call(Cpu *c, u64 addr) {
+    if (addr == SO_FN_READ_PAD) {
+        st64(c->x[1], read_pad());
+        c->x[0] = 1;
+    } else if (addr == SO_FN_SEND_PKT) {
+        Cpu pc = {{PKT}};
+        if (me == 0 && !bug_packets) rb_solo_packet(&pc, number_orig); else number_orig(&pc);
+        u32 plen = (u32)c->x[3];
+        const u8 *buf = P(u8, c->x[2]);
+        for (int to = 0; to < games; to++) {
+            if (to == me) continue;
+            queue_wire_pkt(me, to, (u32)c->x[1], buf, plen, (u16)pc.x[0]);
+        }
+    } else if (addr == SO_FN_PIA_SEND) {
+        queue_wire_pkt(me, (int)c->x[1], (u32)c->x[2], P(u8, c->x[3]), (u32)c->x[4], 0);
+    } else if (addr == SO_FN_IS_OVER) {
+        c->x[0] = 0;   /* (toy test keeps running post-fight frames to TOTAL) */
+    } else if (addr == SO_FN_PIA_OVER || addr == SO_FN_STEP_END) {
+        if (addr == SO_FN_STEP_END) st8(c->x[0] + 0x62, 6);
+    }
+}
 static void step_once(void) {
     u64 pad; Cpu c = {{PC, HEAP + 0x72000, (u64)me}};
     if (me == 0 && !lockstep_only && !bug_pads && rb_solo_pad(&c)) pad = ld64(HEAP + 0x72000); else pad = read_pad();
@@ -216,6 +305,10 @@ static void step_once(void) {
 }
 static i64 bug_sent136, bug_sent144;
 static void step(void) {   /* (as hle_online_delay.c wraps it) */
+    if (me == 0 && !lockstep_only) {
+        Cpu hc = {{SELF}};
+        if (rb_solo_hle_step(&hc, SELF)) return;
+    }
     for (int k = 0; k < 4; k++) {
         int solo = me == 0 && !lockstep_only ? rb_solo_step_before(SELF) : 0;
         if (solo && bug_sent_clock && rb_fast <= 1) {
@@ -271,10 +364,52 @@ static int safe_point(void) {   /* 1: a frame run again is over, the next one fo
     if (!was) { S.frames = 0; rbn_reset(solo_players(), solo_own, 0); solo_seed(); we_sp_ok = 1; memset(kept, 0, sizeof kept); net_rollbacks = 0; }
     S.frames++;
     kept[solo_done % KEPT].key = solo_done; kept[solo_done % KEPT].live = 1; memcpy(&kept[solo_done % KEPT].m, M, sizeof *M);
-    if (rb_fast > 0) rb_fast--;
+    int catch_last = 0;
+    if (rb_fast > 0 && --rb_fast == 0) catch_last = 1;
     if (rb_fast > 0) return 1;
+    if (catch_last && solo_take_rolled_same()) return 1;   /* (continue straight into frame K with rb_fast == 0, matching Smash's main loop) */
     solo_frame(solo_done);
     if (bug_checks) SO.rng[(solo_done) & (SO_KEEP - 1)] ^= net_remote_low() < solo_done;
+    return 0;
+}
+static int wire_self_test(void) {
+    /* Verify bit-exact pad packing/unpacking & 0x81 wire packet stride for n_pads = 1..8 */
+    for (int np = 1; np <= 8; np++) {
+        u64 pads[8];
+        for (int j = 0; j < np; j++)
+            pads[j] = ((u64)(0x12345u + j * 131u) & 0x3ffffull) | (((u64)((j * 37 + 19) & 0xff) | ((u64)((j * 71 + 5) & 0xff) << 8)) << 32);
+        u8 e[SO_ENTRY];
+        u32 chk = 0xdead0000u | (u32)np, mask = 1u << (np & 7);
+        solo_pack_entry(e, (u16)(65530 + np), 0, 0, np, pads, chk, mask);
+        for (int j = 0; j < np; j++) {
+            u64 got = solo_entry_pad(e, j);
+            if (got != pads[j]) { printf("WIRE FAILED: np=%d j=%d got=%#llx want=%#llx\n", np, j, (unsigned long long)got, (unsigned long long)pads[j]); return 1; }
+        }
+        u32 gchk = 0, gmask = 0;
+        memcpy(&gchk, e + solo_entry_check(e), 4);
+        memcpy(&gmask, e + solo_entry_check(e) + 4, 4);
+        if (gchk != chk || gmask != mask) { printf("WIRE FAILED check: np=%d got=%#x/%#x want=%#x/%#x\n", np, gchk, gmask, chk, mask); return 1; }
+        /* pack 5 entries into a 0x81 wire packet and parse them back */
+        memset(SO.own_e_key, 0, sizeof SO.own_e_key);
+        for (u32 k = 10; k < 15; k++) {
+            solo_pack_entry(SO.own_e[k], (u16)(1000 + k), 0, 0, np, pads, chk + k, mask);
+            SO.own_e_key[k] = k;
+        }
+        u8 pkt[1024];
+        u32 plen = solo_build_pkt(pkt, sizeof pkt, 0x1122334455667788ull, 1005, 3, 1, 7, 10, 14);
+        if (!plen || pkt[11] != 5 || pkt[12] != 1 || pkt[13] != 7) { printf("WIRE FAILED pkt header: np=%d plen=%u cnt=%u\n", np, plen, pkt[11]); return 1; }
+        u32 off = 16;
+        for (u32 idx = 0; idx < pkt[11]; idx++) {
+            u32 stride = solo_entry_stride(pkt[off + 5]);
+            if (off + stride > plen) { printf("WIRE FAILED bounds: np=%d idx=%u off=%u stride=%u plen=%u\n", np, idx, off, stride, plen); return 1; }
+            u8 ue[SO_ENTRY] = {0}; memcpy(ue, pkt + off, stride); off += stride;
+            u16 fn; memcpy(&fn, ue, 2);
+            if (fn != (u16)(1010 + idx)) { printf("WIRE FAILED fnum: np=%d idx=%u fn=%u\n", np, idx, fn); return 1; }
+            for (int j = 0; j < np; j++)
+                if (solo_entry_pad(ue, j) != pads[j]) { printf("WIRE FAILED pkt pad: np=%d idx=%u j=%d\n", np, idx, j); return 1; }
+        }
+    }
+    puts("wire: OK (1..8 pads round-trip exact)");
     return 0;
 }
 static void pass(void) {   /* one turn of the main loop */
@@ -295,13 +430,15 @@ static void pass(void) {   /* one turn of the main loop */
     } while (solo && safe_point());
 }
 int main(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "wire")) return wire_self_test();
     if (argc < 8) { puts("usage: rbsolotest <one-way ms> <jitter ms> <loss %> <delay> <own delay> <players> <mode> [<clock>]"); return 2; }
     way = atof(argv[1]); jitter = atof(argv[2]); loss = atof(argv[3]); delay = atoi(argv[4]); own_set = atoi(argv[5]); games = atoi(argv[6]);
     if (getenv("SEED")) rs = (u32)atoi(getenv("SEED")) * 7919u;   /* (another line, and the games started at other times) */
     const char *mode = argv[7]; verbose = getenv("VERBOSE") != NULL;
     lockstep_only = !strcmp(mode, "lockstep"); bug_packets = !strcmp(mode, "packets"); bug_pads = !strcmp(mode, "pads");
     bug_checks = !strcmp(mode, "checks"); bug_end = !strcmp(mode, "end"); bug_sent_clock = !strcmp(mode, "sent_clock");
-    const double period[GAMES] = {1000.0 / 60 / (1 + (argc > 8 ? atof(argv[8]) : 0) / 100), 1000.0 / 60 * 1.0004, 1000.0 / 60 * 0.9998}; double next[GAMES] = {0, 7, 12};
+    const double period[GAMES] = {1000.0 / 60 / (1 + (argc > 8 ? atof(argv[8]) : 0) / 100), 1000.0 / 60 * 1.0004, 1000.0 / 60 * 0.9998, 1000.0 / 60 * 1.0002};
+    double next[GAMES] = {0, 7, 12, 4};
     if (getenv("SEED")) for (int i = 0; i < GAMES; i++) next[i] = rnd() % 200;
     for (int g = 0; g < games; g++) setup(g);
     solo_armed = !lockstep_only; SO.saw_match = 1;
@@ -356,8 +493,8 @@ int main(int argc, char **argv) {
     if (!lockstep_only && dropped) { printf("%s: FAILED: the others dropped %ld packets numbered as older ones\n", mode, dropped); return 1; }
     double speed = t_over > t_go ? (fight_len - 300) * 1000.0 / 60 / (t_over - t_go) * 100 : 0;
     long theirs = 0; for (int i = 1; i < games; i++) theirs += fight_waits[i];
-    printf("%s: frames run %u %u, first different %u, checks alike %lld different %lld, rollbacks %ld, stood still %ld, the others %ld, speed %.2f %%, own delay %d, packets dropped %ld, deep6plus %lld, trip %d\n",
-           mode, ran[0], ran[1], bad, SO.cmp_ok, SO.cmp_bad, loads, fight_waits[0], theirs, speed, SO.e, dropped, net_depth[6] + net_depth[7] + net_depth[8], SO.trip[1]);
+    printf("%s: frames run %u %u, first different %u, checks alike %lld different %lld, rollbacks %ld, stood still %ld, the others %ld, speed %.2f %%, own delay %d, packets dropped %ld, deep6plus %lld, trip %d, hle %d pongs %lld\n",
+           mode, ran[0], ran[1], bad, SO.cmp_ok, SO.cmp_bad, loads, fight_waits[0], theirs, speed, SO.e, dropped, net_depth[6] + net_depth[7] + net_depth[8], SO.trip[1], SO.hle, SO.hle_pongs);
     if (ran[0] < TOTAL || ran[1] < TOTAL) { puts("FAILED: the games did not get to the end"); return 1; }
     if (bad) { puts("FAILED: the games went apart"); return 1; }
     if (!lockstep_only && (SO.cmp_bad || SO.cmp_ok < 1000)) { puts("FAILED: the checks"); return 1; }

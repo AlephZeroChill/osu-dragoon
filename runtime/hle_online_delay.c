@@ -697,9 +697,14 @@ HLE_WRAP(71016d7730) {
         }
         if (skipped) { fprintf(stderr, "[net] online step: run again (left out %ld times; state %u)\n", skipped, ld8(self + 0x62)); skipped = 0; }
     }
+    int rb_solo_hle_step(Cpu *c, u64 self);
     int rb_solo_step_before(u64 self);
     void rb_solo_step_after(u64 self);
     int rb_solo_step_again(u64 self);
+    if (rb_solo_hle_step(c, self)) {
+        online_pads_local(self, 1);
+        return;
+    }
     for (int k = 0; k < 4; k++) {   /* (once; hle_rb_solo.h: again after frames run again) */
         int solo = rb_solo_step_before(self);
         c->x[0] = self;

@@ -31,9 +31,18 @@
  * SSBU_RB_SOLO=0: off, such a match waits for every pad as on a console. */
 #define SO_STEP 0x71052C4D08ull      /* -> +8: the lockstep's object */
 #define SO_RNG 0x71052C35B0ull       /* -> -> {begin, end}: the script random generators, 20 bytes each */
+#define SO_PIA_ROOT 0x71052C4C58ull  /* -> +8 -> +136: Pia session manager (active station mask at +0xa000) */
+#define SO_FN_SEND_PKT 0x71016cfcf0ull  /* (self, msg_id, buf_va, len, flag) */
+#define SO_FN_PIA_SEND 0x71016b6520ull  /* (pia_mgr, station, msg_id, buf_va, len, 0) */
+#define SO_FN_READ_PAD 0x7101755160ull  /* (pad_mgr, out_va, slot) */
+#define SO_FN_IS_OVER  0x71016acd30ull  /* () -> u8: 1 when the match is over (not sudden death) */
+#define SO_FN_PIA_OVER 0x71016b9520ull  /* (pia_mgr, over) */
+#define SO_FN_STEP_END 0x71016cced0ull  /* (self, kind): transitions to state 6 and calls scene callback */
 #define SO_STATION 16344ull          /* its per-station part */
 #define SO_ENTRY 54                  /* one frame of one station: +0 number, +2 kind, +5 pads, +10 the pads, then the check */
 #define SO_KEEP 1024                 /* frames kept by number (a power of two) */
+#define SO_RX 256                    /* host-side receive staging ring per player (power of two) */
+#define SO_PKT_MAX_FRAMES 40         /* frames per 0x81 packet (~976 B for 1 local pad, well under 1 MTU) */
 #define SO_FRAME (1000.0 / 60)
 #define SO_SPARE 1.5                 /* (frames: how early this game's pads are to be there: solo_pace) */
 #define SO_FAR 1000000000000000ll    /* (ns: a last send this far ahead: nothing is due) */
@@ -41,6 +50,7 @@ static volatile LONG solo_packets;             /* (rb_solo_packet: from the firs
 static volatile LONG64 solo_packets_on;
 static struct { u64 at; u16 id; int over; } solo_pk[64];
 static SRWLOCK solo_pk_lock = SRWLOCK_INIT;
+static SRWLOCK solo_hle_lock = SRWLOCK_INIT;
 int online_delay_setting(void);      /* (hle_online_delay.c: -1 auto) */
 int online_delay_gen(void);          /* (hle_online_delay.c: bumped on menu edits) */
 int online_gn_match_now(void);
@@ -57,8 +67,23 @@ static struct {
     int tail;                                /* the fight is over: the frames it ran are still to be released */
     int hold_end, hold_io; double hold_t0;   /* no new frame: the fight looks over on guesses; a thread's event waits */
     int saw_match, no_match, pre;               /* the lockstep was in this match; not played here after all; copies taken before GO! */
+    int rolled_same;                         /* rb_solo_handler rolled back to solo_done (skip duplicate solo_frame) */
+    /* host-side lockstep HLE (SSBU_RB_SOLO_HLE=1, default on) */
+    int hle, hle_active, hle_tail, hle_tail_end_sent, hle_reading_pad;
+    u8 match_gen, hdr_flag29, quiet_was; int quiet_marked;
+    int own_n, own_slots[8];
+    u32 hle_ref_key, hle_end_key;
+    u8 own_e[SO_KEEP][SO_ENTRY]; u32 own_e_key[SO_KEEP], own_e_chk[SO_KEEP];
+    struct { u32 key; u64 pad; u32 check; u8 kind; } rx[RBN_PLAYERS][SO_RX];
+    u32 rx_max[RBN_PLAYERS], rx_min_dirty[RBN_PLAYERS]; int rx_dirty;
+    u32 remote_used[16]; u16 remote_used_raw[16]; int remote_used_have[16];
+    double last_heard_ms[16]; u32 remote_ended[16];
+    u64 ping_tok[16]; double ping_ms[16]; u32 ping_seq;
+    double ping_win[16][8]; u32 ping_win_n[16];
+    double last_send_ms, last_ping_ms;
+    long long hle_tx, hle_rx, hle_pongs;
     double sent_ms[SO_KEEP]; u32 sent_key[SO_KEEP], sent_new;
-    u32 rng[SO_KEEP], rng_key[SO_KEEP], cmp_key[SO_KEEP];
+    u32 rng[SO_KEEP], rng_key[SO_KEEP], cmp_key[SO_KEEP]; u8 cmp_mask[SO_KEEP];
     long long cmp_ok, cmp_bad; u32 cmp_first_bad;
     u32 put[SO_KEEP], put_key[SO_KEEP], put_low[SO_KEEP], put_at[SO_KEEP]; int put_bad, apart;   /* this game's checks as given to the lockstep, and when */
     struct { u32 key, val, at_done, low, bad; int fast; long long refused; } wr[64]; u32 wr_n;
@@ -88,11 +113,71 @@ static int solo_on(void) {
     if (on < 0) { const char *e = getenv("SSBU_RB_SOLO"); on = !(e && *e == '0'); }
     return on && rb_on && net_mode == 2 && net_online;
 }
+static int solo_hle_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("SSBU_RB_SOLO_HLE"); on = !(e && *e == '0'); }
+    return on;
+}
+static int solo_take_rolled_same(void) { int v = SO.rolled_same; SO.rolled_same = 0; return v; }
 /* (hle_online_delay.c) a match on the game's own netcode is played with rollback here: its delay stays the game's */
 int rb_solo_on(void) { return solo_on(); }
 static u64 solo_step_object(void) { u64 p = ld64(SO_STEP); return p ? ld64(p + 8) : 0; }
+static u64 solo_pia_mgr(void) { u64 r = ld64(SO_PIA_ROOT), o = r ? ld64(r + 8) : 0; return o ? ld64(o + 136) : 0; }
 static u64 solo_slot_at(u64 self, int slot) { return self + 0x40000 + 38088 + 8ull * (u64)slot; }
 static u32 solo_key_of(u16 number) { return solo_done + (u32)(i32)(i16)(number - (u16)(SO.base + solo_done)); }
+static u32 solo_hle_key_of(u16 number) { u32 ref = SO.hle_ref_key; return ref + (u32)(i32)(i16)(number - (u16)(SO.base + ref)); }
+static u32 solo_pad_bytes(u8 n_pads) { return n_pads ? ((u32)n_pads * 17u >> 2) + 1u : 0u; }
+static u32 solo_entry_stride(u8 n_pads) { return 18u + solo_pad_bytes(n_pads); }
+static u32 solo_entry_copy_len(u8 n_pads) { return n_pads >= 8 ? 54u : 53u - (((8u - (u32)n_pads) * 34u) >> 3); }
+/* pack an outgoing lockstep frame entry identically to main+0x16d8438..0x16d8630 */
+static void solo_pack_entry(u8 e[SO_ENTRY], u16 fnum, u8 kind, u16 code, int n_pads, const u64 *pads, u32 check, u32 mask) {
+    memset(e, 0, SO_ENTRY);
+    memcpy(e, &fnum, 2);
+    e[2] = kind;
+    if (kind == 6) { e[3] = (u8)(code >> 8); e[4] = (u8)code; }
+    if (n_pads > 8) n_pads = 8;
+    e[5] = (u8)n_pads;
+    for (int j = 0; j < n_pads; j++) {
+        u64 b34 = ((pads[j] >> 32) & 0xffffull) | ((pads[j] & 0x3ffffull) << 16);
+        size_t off = 10u + ((size_t)(j * 17) >> 2);
+        int sh = (j * 34) & 6;
+        u64 cur;
+        memcpy(&cur, e + off, 8);
+        cur |= b34 << sh;
+        memcpy(e + off, &cur, 8);
+    }
+    if (check) {
+        u32 w[2] = {check, mask};
+        memcpy(e + 10u + solo_pad_bytes((u8)n_pads), w, 8);
+    }
+}
+/* pack a 0x81 wire packet identically to main+0x16cdb30, returning total wire bytes (0 if no frames found) */
+static u32 solo_build_pkt(u8 *dst, size_t cap, u64 ping_tok, u16 ack_next, u8 flag29, u8 flags, u8 match_gen,
+                          u32 from_key, u32 to_key) {
+    if (cap < 16 + SO_ENTRY || to_key < from_key) return 0;
+    memset(dst, 0, 16);
+    u32 count = 0, total = 16, pos = 16;
+    for (u32 k = from_key; k <= to_key && count < SO_PKT_MAX_FRAMES; k++) {
+        u32 sl = k & (SO_KEEP - 1);
+        if (SO.own_e_key[sl] != k) continue;
+        u8 np = SO.own_e[sl][5];
+        if (np > 8) continue;
+        u32 stride = solo_entry_stride(np), clen = solo_entry_copy_len(np);
+        if (pos + SO_ENTRY > cap || total + clen > cap) break;
+        memcpy(dst + pos, SO.own_e[sl], SO_ENTRY);
+        pos += stride;
+        total += clen;
+        count++;
+    }
+    if (!count) return 0;
+    memcpy(dst, &ping_tok, 8);
+    memcpy(dst + 8, &ack_next, 2);
+    dst[10] = flag29;
+    dst[11] = (u8)count;
+    dst[12] = flags;
+    dst[13] = match_gen;
+    return total > (u32)cap ? (u32)cap : total;
+}
 /* one of a station's frames: the j-th pad there, as the game takes it out (18 bits of buttons, the stick's two bytes) */
 static u64 solo_entry_pad(const u8 *e, int j) {
     u64 v;
@@ -203,14 +288,17 @@ static void solo_arm(const char *why) {
 }
 static void solo_end(const char *why) {
     if (!solo_live) return;
-    solo_live = 0; SO.tail = SO.sent = 1; SO.hold_end = SO.hold_io = 0;
+    solo_live = 0; SO.tail = SO.sent = 1; SO.hold_end = SO.hold_io = 0; SO.rolled_same = 0;
+    if (SO.hle) { SO.hle_tail = 1; SO.hle_tail_end_sent = 0; }
     net_done = 1;
     double s = (now_ms() - SO.t0) / 1000;
     char hist[200] = ""; size_t k = 0;
     for (int d = 1; d < 16; d++) if (net_depth[d]) k += (size_t)snprintf(hist + k, sizeof hist - k, " %d:%lld", d, net_depth[d]);
-    fprintf(stderr, "[rb] solo: the fight is over (%s): %u frames in %.1f s, %lld refreshes stood still for the other player's pads (%.0f ms in all); %lld rollbacks, by frames run again:%s; "
-            "own delay %d (the game's own: %d); checks alike with the other games: %lld, DIFFERENT: %lld, put_bad: %d, refused: %lld, apart: %d%s\n", why, solo_done - 1, s, SO.waits, SO.stood_ms, net_rollbacks, hist[0] ? hist : " none",
-            SO.e, SO.e_game, SO.cmp_ok, SO.cmp_bad, SO.put_bad, SO.refused, SO.apart, SO.cmp_bad ? " (the games went apart)" : "");
+    fprintf(stderr, "[rb] solo: the fight is over (%s%s): %u frames in %.1f s, %lld refreshes stood still for the other player's pads (%.0f ms in all); %lld rollbacks, by frames run again:%s; "
+            "own delay %d (the game's own: %d); checks alike with the other games: %lld, DIFFERENT: %lld, put_bad: %d, refused: %lld, apart: %d%s; hle tx %lld rx %lld pongs %lld\n",
+            why, SO.hle ? ", HLE" : "", solo_done - 1, s, SO.waits, SO.stood_ms, net_rollbacks, hist[0] ? hist : " none",
+            SO.e, SO.e_game, SO.cmp_ok, SO.cmp_bad, SO.put_bad, SO.refused, SO.apart, SO.cmp_bad ? " (the games went apart)" : "",
+            SO.hle_tx, SO.hle_rx, SO.hle_pongs);
     fprintf(stderr, "[rb] solo: net check: %lld frames hashed again after a rollback with their pads all real, %lld of them DIFFERENT\n", net_again, net_again_bad);
     if (SO.cmp_bad) fprintf(stderr, "[rb] solo: the first different one at frame %u\n", SO.cmp_first_bad);
     if (SO.trace) { fclose(SO.trace); SO.trace = NULL; }
@@ -227,8 +315,9 @@ static int solo_delay_target(int set) {
     double trip = -1;
     for (int s = 0; s < 16; s++) { double t = solo_trip(s); if (t > trip) trip = t; }
     if (trip <= 0) { u32 worst = ld32(SO.self + 20); float ms; memcpy(&ms, &worst, 4); trip = ms > 0 && ms < 2000 ? ms : 0; }
-    int want = set >= 0 ? (set < 1 ? 1 : set) : 2;
-    int least = (int)((trip > 0 && trip < 2000 ? trip / SO_FRAME : 0) + SO_SPARE + 0.999) - SO.e_game - (set >= 0 ? 6 : 4);
+    int want = set >= 0 ? (set < 1 ? 1 : set) : (SO.n > 2 ? 3 : 2);
+    int max_rb = set >= 0 ? 6 : (SO.n > 2 ? 2 : 4);
+    int least = (int)((trip > 0 && trip < 2000 ? trip / SO_FRAME : 0) + SO_SPARE + 0.999) - SO.e_game - max_rb;
     if (want < least) want = least;
     if (want > SO.e_game) want = SO.e_game;
     return want;
@@ -242,7 +331,7 @@ static int solo_begin(void) {
     else if (ld32(pc + 8) != 1) no = "its pads do not come from the lockstep";
     else if (ld8(self + 1) > 15) no = "this game has no station";
     if (!no) {
-        SO.self = self; SO.own_station = ld8(self + 1); SO.n = 0; solo_own = -1;
+        SO.self = self; SO.own_station = ld8(self + 1); SO.n = 0; solo_own = -1; SO.own_n = 0;
         int other = 0, count[16] = {0};
         for (int s = 0; s < 8; s++) {
             SO.idx[s] = -1;
@@ -251,7 +340,10 @@ static int solo_begin(void) {
             if (SO.n == RBN_PLAYERS) { no = "too many players"; break; }
             int i = SO.n++;
             SO.idx[s] = i; SO.slot[i] = s; SO.station[i] = st; SO.nth[i] = count[st]++;
-            if (st == SO.own_station) { if (solo_own < 0) solo_own = i; } else other++;
+            if (st == SO.own_station) {
+                if (solo_own < 0) solo_own = i;
+                if (SO.own_n < 8) SO.own_slots[SO.own_n++] = s;
+            } else other++;
         }
         if (no) ;
         else if (solo_own < 0) no = "this game plays nobody";
@@ -265,15 +357,42 @@ static int solo_begin(void) {
     for (int p = 0; p < 8; p++) if (mask >> p & 1) { u64 n = ld64(pc + 776 + 72ull * (u64)p); if (n < queued) queued = n; }
     solo_done = 1;
     SO.base = (u32)(u16)(ld16(self + 2) - queued) - 2;   /* (the next frame to run is 2) */
-    /* the own delay: the menu's number, or 2; more where the round trip leaves more than 4 frames to guess (6 with the
-     * menu's), the game's delay and a frame and a half to spare taken off (solo_pace) */
+    /* the own delay: the menu's number, or 2 (3 for 3+ players); more where the round trip leaves more frames to guess */
     u32 worst = ld32(self + 20); float trip; memcpy(&trip, &worst, 4);
     for (int s = 0; s < 16; s++) SO.trip_est[s] = solo_trip_raw(s);
     for (int i = 0; i < SO.n; i++) {
         int s = SO.station[i];
         if (s != SO.own_station && s >= 0 && s < 16 && SO.trip_est[s] <= 0 && trip > 0 && trip < 2000) SO.trip_est[s] = trip;
     }
-    SO.last_load_ms = 0; SO.wait_end_ms = 0; SO.sync_last_used = 0; SO.sync_stale = 0;
+    SO.last_load_ms = 0; SO.wait_end_ms = 0; SO.sync_last_used = 0; SO.sync_stale = 0; SO.rolled_same = 0;
+    SO.hle = solo_hle_on() && ld64(self + 40) != 0;
+    SO.hle_tail = 0; SO.hle_tail_end_sent = 0; SO.hle_reading_pad = 0; SO.hle_end_key = 0;
+    SO.match_gen = ld8(self + 68); SO.hdr_flag29 = ld8(self + 29);
+    SO.hle_ref_key = 1; SO.last_send_ms = 0; SO.last_ping_ms = 0; SO.ping_seq = 0;
+    SO.hle_tx = SO.hle_rx = SO.hle_pongs = 0;
+    memset(SO.own_e_key, 0, sizeof SO.own_e_key); memset(SO.own_e_chk, 0, sizeof SO.own_e_chk);
+    memset(SO.ping_tok, 0, sizeof SO.ping_tok); memset(SO.ping_ms, 0, sizeof SO.ping_ms);
+    memset(SO.ping_win, 0, sizeof SO.ping_win); memset(SO.ping_win_n, 0, sizeof SO.ping_win_n);
+    AcquireSRWLockExclusive(&solo_hle_lock);
+    memset(SO.rx, 0, sizeof SO.rx); memset(SO.rx_max, 0, sizeof SO.rx_max);
+    for (int i = 0; i < RBN_PLAYERS; i++) SO.rx_min_dirty[i] = ~0u;
+    SO.rx_dirty = 0;
+    for (int s = 0; s < 16; s++) {
+        u16 u = ld16(self + SO_STATION * (u64)s + 38728);
+        SO.remote_used_raw[s] = u;
+        SO.remote_used[s] = solo_key_of(u) > 0 ? solo_key_of(u) - 1 : 0;
+        SO.remote_used_have[s] = 1;
+        SO.last_heard_ms[s] = now_ms();
+        SO.remote_ended[s] = 0;
+    }
+    SO.hle_active = SO.hle;
+    ReleaseSRWLockExclusive(&solo_hle_lock);
+    if (SO.hle) {
+        SO.quiet_was = ld8(self + 0x3F); SO.quiet_marked = 1;
+        st8(self + 0x3F, 1);   /* (host lockstep HLE owns state 4: keep Smash's 31 s quiet check off until state 6) */
+    } else {
+        SO.quiet_marked = 0;
+    }
     int set = online_delay_setting();
     const char *ev = getenv("SSBU_RB_OWN_DELAY");
     if (ev && *ev) set = *ev >= '0' && *ev <= '9' ? atoi(ev) : -1;
@@ -286,7 +405,7 @@ static int solo_begin(void) {
     SO.tail = SO.sent = SO.hold_end = SO.hold_io = 0; SO.pre = 0;
     SO.sent_new = 0;
     memset(solo_raw, 0, sizeof solo_raw); solo_loaded = 0;
-    memset(SO.sent_key, 0, sizeof SO.sent_key); memset(SO.rng_key, 0, sizeof SO.rng_key); memset(SO.cmp_key, 0, sizeof SO.cmp_key);
+    memset(SO.sent_key, 0, sizeof SO.sent_key); memset(SO.rng_key, 0, sizeof SO.rng_key); memset(SO.cmp_key, 0, sizeof SO.cmp_key); memset(SO.cmp_mask, 0, sizeof SO.cmp_mask);
     memset(SO.put_key, 0, sizeof SO.put_key); SO.put_bad = SO.apart = 0; SO.wr_n = 0; memset(SO.wr, 0, sizeof SO.wr);
     SO.cmp_ok = SO.cmp_bad = 0; SO.cmp_first_bad = 0;
     SO.gain = SO.turn = SO.early = SO.jitter = SO.here = 0; SO.drops = SO.dropped_at = SO.fast = SO.lead_said = 0; SO.wait_n = 0;
@@ -299,8 +418,8 @@ static int solo_begin(void) {
     memset(solo_pk, 0, sizeof solo_pk);
     ReleaseSRWLockExclusive(&solo_pk_lock);
     solo_live = 1; solo_packets = 1;
-    fprintf(stderr, "[rb] solo: GO!: %d players, this game's station %d plays slot %d; the lockstep at %u, %llu frames queued; round trip %.0f ms; the game's input delay %d, "
-            "this game's own %d (%s): it runs up to %d frames ahead\n", SO.n, SO.own_station, SO.slot[solo_own] + 1, ld16(self + 2), (unsigned long long)queued, trip,
+    fprintf(stderr, "[rb] solo: GO!%s: %d players, this game's station %d plays slot %d; the lockstep at %u, %llu frames queued; round trip %.0f ms; the game's input delay %d, "
+            "this game's own %d (%s): it runs up to %d frames ahead\n", SO.hle ? " (host HLE)" : "", SO.n, SO.own_station, SO.slot[solo_own] + 1, ld16(self + 2), (unsigned long long)queued, trip,
             SO.e_game - 1, SO.e_want, set >= 0 ? "the setting" : "auto", SO.e_game - SO.e_want);
     return 1;
 }
@@ -315,6 +434,35 @@ static void solo_seed(void) {
         for (u64 k = 0; k < n; k++) solo_feed(i, solo_key_of((u16)(next - n + k)), ld64(data + 8 * ((first + k) % size)));
     }
     solo_take(SO.self, 0); solo_take(SO.self, 1);
+    if (SO.hle) {
+        /* copy any pre-GO own entries from guest rings, then synthesize any remaining keys 1..rbn_local_newest() */
+        u64 st = SO.self + SO_STATION * (u64)SO.own_station;
+        for (int part = 0; part < 2; part++) {
+            u64 ring = st + (part ? 45296 : 38768), size = ld64(ring), n = ld64(ring + 8), first = ld64(ring + 16), data = ld64(ring + 32);
+            if (!size || size > 1024 || n > size || !data) continue;
+            for (u64 j = 0; j < n; j++) {
+                u8 e[SO_ENTRY]; memcpy(e, P(u8, data + SO_ENTRY * ((first + j) % size)), SO_ENTRY);
+                u16 fnum; memcpy(&fnum, e, 2);
+                u32 k = solo_key_of(fnum);
+                if (k >= 1 && k <= rbn_local_newest() + 32) {
+                    u32 sl = k & (SO_KEEP - 1);
+                    memcpy(SO.own_e[sl], e, SO_ENTRY); SO.own_e_key[sl] = k;
+                }
+            }
+        }
+        u32 nw = rbn_local_newest();
+        for (u32 k = 1; k <= nw; k++) {
+            u32 sl = k & (SO_KEEP - 1);
+            if (SO.own_e_key[sl] == k) continue;
+            u64 pads[8] = {0};
+            for (int j = 0; j < SO.own_n; j++) {
+                int pi = SO.idx[SO.own_slots[j]];
+                pads[j] = pi >= 0 ? rbn_get(pi, k, NULL).buttons : 0;
+            }
+            solo_pack_entry(SO.own_e[sl], (u16)(SO.base + k), 0, 0, SO.own_n, pads, 0, 0);
+            SO.own_e_key[sl] = k;
+        }
+    }
     SO.mark = SO.sent_new = rbn_local_newest();   /* (sent before: when, is not known) */
 }
 /* (safe_point) is a fight played here now? on: the fight's flag. A fight that ended on a guessed frame is over only once
@@ -336,13 +484,23 @@ static int solo_fight(int on) {
     solo_end(real ? "its last pads real" : "its last pads never came");
     return 0;
 }
+static void solo_hle_stop(u64 self) {
+    if (SO.quiet_marked && self && self == SO.self) {
+        st8(self + 0x3F, SO.quiet_was);
+        SO.quiet_marked = 0;
+    }
+    SO.hle_tail = 0; SO.hle_tail_end_sent = 0; SO.tail = 0; SO.sent = 0;
+    AcquireSRWLockExclusive(&solo_hle_lock);
+    SO.hle_active = 0;
+    ReleaseSRWLockExclusive(&solo_hle_lock);
+}
 /* (savestates, outside fights) a rematch has no set-up of its own; a match that is over is no longer waited for */
 static void solo_idle(void) {
     int m = online_gn_match_now();
     if (m) SO.saw_match = 1; else SO.no_match = 0;
     if (solo_armed && SO.saw_match && !m) solo_disarm();
     else if (!solo_armed && m && !SO.no_match && !SO.tail && solo_on()) { solo_arm("a match with no set-up of its own"); SO.saw_match = 1; }
-    if (!m) SO.tail = SO.sent = 0;
+    if (!m) { if (SO.hle_active || SO.hle_tail) solo_hle_stop(SO.self); SO.tail = SO.sent = 0; }
     if (SO.pre && pre_frames > 3 * 3600) { SO.pre = 0; sm_pre_reset(); }   /* (3 minutes and no fight) */
 }
 
@@ -375,11 +533,404 @@ static void solo_apart(u64 self) {
     }
 }
 
+/* ---- host-side lockstep HLE (SSBU_RB_SOLO_HLE=1) ----
+ * Replaces Smash's guest state-4 lockstep (0x16d7730 / 0x16d5e50 / 0x16cb360 0x81 & 0x82) with host-side rings,
+ * send timers, 24-frame wire packets, and 0x82 ping-echo RTT measurement. Rollback loads can never rewind send
+ * timers, drop received frames, or corrupt RTT, while Pia framing/encryption/session setup (states 0..3) and
+ * control/disconnect messages (0x83/0x84) stay 100% native. */
+static void solo_hle_drain(int check_pia) {
+    if (!SO.hle) return;
+    if (SO.rx_dirty) {
+        AcquireSRWLockExclusive(&solo_hle_lock);
+        SO.rx_dirty = 0;
+        for (int i = 0; i < SO.n; i++) {
+            if (SO.station[i] == SO.own_station || SO.rx_min_dirty[i] == ~0u) continue;
+            u32 lo = SO.rx_min_dirty[i], hi = SO.rx_max[i];
+            SO.rx_min_dirty[i] = ~0u;
+            if (hi < lo) continue;
+            if (hi - lo >= SO_RX) lo = hi - SO_RX + 1;
+            for (u32 k = lo; k <= hi; k++) {
+                u32 sl = k & (SO_RX - 1);
+                if (SO.rx[i][sl].key != k) continue;
+                solo_feed(i, k, SO.rx[i][sl].pad);
+            }
+        }
+        ReleaseSRWLockExclusive(&solo_hle_lock);
+    }
+    /* compare incoming confirmed RNG checks against our own recorded SO.rng[] */
+    if (solo_live && !rbn_peek_mismatch() && !SO.waiting) {
+        u32 low = net_remote_low() + 1, last = low < solo_done ? low : solo_done;
+        u32 from = last > 48 ? last - 48 : 3;
+        AcquireSRWLockExclusive(&solo_hle_lock);
+        for (int i = 0; i < SO.n; i++) {
+            if (SO.nth[i] || SO.station[i] == SO.own_station) continue;
+            for (u32 k = from; k <= last; k++) {
+                u32 rsl = k & (SO_RX - 1), sl = k & (SO_KEEP - 1);
+                if (SO.rx[i][rsl].key != k || !SO.rx[i][rsl].check || SO.rng_key[sl] != k) continue;
+                if (SO.cmp_key[sl] != k) { SO.cmp_key[sl] = k; SO.cmp_mask[sl] = 0; }
+                if (SO.cmp_mask[sl] & (1u << i)) continue;
+                SO.cmp_mask[sl] |= (u8)(1u << i);
+                u32 theirs = SO.rx[i][rsl].check;
+                if (theirs == SO.rng[sl]) SO.cmp_ok++;
+                else {
+                    if (!SO.cmp_bad++) SO.cmp_first_bad = k;
+                    if (SO.cmp_bad <= 5) fprintf(stderr, "[rb] solo: DESYNC: at frame %u player %d's game had other random generators (%08x) than this one (%08x); this game at %u\n",
+                                                 k, SO.slot[i] + 1, theirs, SO.rng[sl], solo_done);
+                }
+            }
+        }
+        ReleaseSRWLockExclusive(&solo_hle_lock);
+    }
+    /* detect remote stations dropped by Pia (bit cleared in [pia_mgr + 0xa000]) */
+    if (check_pia && solo_live) {
+        u64 pia = solo_pia_mgr();
+        if (pia) {
+            u32 act = ld32(pia + 0xa000);
+            if (act) {
+                for (int i = 0; i < SO.n; i++) {
+                    int s = SO.station[i];
+                    if (s == SO.own_station || rbn_gone_after(i)) continue;
+                    if (!(act & (1u << s))) {
+                        u32 last = rbn_remote_newest(i);
+                        fprintf(stderr, "[rb] solo: player %d left the match after frame %u (this game at %u)\n", SO.slot[i] + 1, last, solo_done);
+                        rbn_gone(i, last, solo_done);
+                    }
+                }
+            }
+        }
+    }
+}
+static void solo_hle_attach_checks(void) {
+    if (!SO.hle || !solo_live || rbn_peek_mismatch() || SO.waiting) return;
+    u32 low = net_remote_low() + 1, last = low < solo_done ? low : solo_done;
+    if (last < 3) return;
+    int agreed = SO.cmp_ok >= 20 || SO.cmp_bad;
+    if (!agreed) return;
+    u32 from = last > 48 ? last - 48 : 3;
+    for (u32 k = from; k <= last; k++) {
+        u32 sl = k & (SO_KEEP - 1);
+        if (SO.rng_key[sl] != k || SO.own_e_key[sl] != k || SO.own_e_chk[sl] == k) continue;
+        u32 w[2] = {SO.rng[sl], 1u << SO.own_station};
+        memcpy(SO.own_e[sl] + solo_entry_check(SO.own_e[sl]), w, 8);
+        SO.own_e_chk[sl] = k;
+        if (SO.put_key[sl] != k) {
+            SO.put_key[sl] = k; SO.put[sl] = SO.rng[sl]; SO.put_low[sl] = low - 1; SO.put_at[sl] = solo_done;
+            u32 wi = SO.wr_n++ & 63; SO.wr[wi].key = k; SO.wr[wi].val = SO.rng[sl]; SO.wr[wi].at_done = solo_done;
+            SO.wr[wi].low = low - 1; SO.wr[wi].bad = rbn_peek_mismatch(); SO.wr[wi].fast = rb_fast; SO.wr[wi].refused = SO.refused;
+        }
+    }
+}
+static void solo_hle_send(Cpu *c, u64 self, u32 newest, int force) {
+    double t = now_ms();
+    if (!force && SO.last_send_ms > 0 && t - SO.last_send_ms < 14.0) return;
+    u64 buf_va = ld64(self + 40);
+    if (!buf_va || newest < 1) return;
+    u32 min_used = newest;
+    AcquireSRWLockExclusive(&solo_hle_lock);
+    for (int i = 0; i < SO.n; i++) {
+        int s = SO.station[i];
+        if (SO.nth[i] || s == SO.own_station || s < 0 || s >= 16 || rbn_gone_after(i)) continue;
+        if (SO.remote_used_have[s] && SO.remote_used[s] < min_used) min_used = SO.remote_used[s];
+    }
+    int want_ping = SO.last_ping_ms == 0 || t - SO.last_ping_ms >= 200.0;
+    u64 ptok = 0;
+    if (want_ping) {
+        SO.last_ping_ms = t;
+        u32 seq = ++SO.ping_seq;
+        ptok = ((u64)seq << 32) | 0x4f53534dull;
+        SO.ping_tok[seq & 15] = ptok;
+        SO.ping_ms[seq & 15] = t;
+    }
+    ReleaseSRWLockExclusive(&solo_hle_lock);
+    /* cover from min_used (minus 4 frames for confirmed RNG checks) up to newest, up to SO_PKT_MAX_FRAMES.
+     * Always include newest so normal flow never starves; if a stalled peer is >SO_PKT_MAX_FRAMES behind,
+     * send a catch-up packet starting at min_used first and then our latest window up to newest. */
+    u32 low = net_remote_low();
+    u32 ack_k = (low < solo_done ? low : solo_done) + 1;
+    if (SO.hle_tail && SO.hle_end_key > ack_k) ack_k = SO.hle_end_key;
+    u32 from_k = min_used > 4 ? min_used - 4 : 1;
+    u32 ranges[2][2]; int nr = 0;
+    if (newest >= from_k && newest - from_k + 1 > SO_PKT_MAX_FRAMES) {
+        if (newest >= min_used + SO_PKT_MAX_FRAMES) {
+            u32 c_from = min_used > 0 ? min_used : 1;
+            ranges[nr][0] = c_from; ranges[nr][1] = c_from + SO_PKT_MAX_FRAMES - 1; nr++;
+            ranges[nr][0] = newest - 15; ranges[nr][1] = newest; nr++;
+        } else {
+            ranges[nr][0] = newest - SO_PKT_MAX_FRAMES + 1; ranges[nr][1] = newest; nr++;
+        }
+    } else {
+        ranges[nr][0] = from_k; ranges[nr][1] = newest; nr++;
+    }
+    u8 pkt[1200];
+    for (int r = 0; r < nr; r++) {
+        u8 fl = (r == nr - 1 && want_ping) ? 1 : 0;
+        u32 plen = solo_build_pkt(pkt, sizeof pkt, fl ? ptok : 0, (u16)(SO.base + ack_k), SO.hdr_flag29, fl, SO.match_gen, ranges[r][0], ranges[r][1]);
+        if (!plen) continue;
+        memcpy(G2W(buf_va, plen), pkt, plen);
+        u64 flag = 0;
+        u16 has_rot = ld16(self + 78);
+        if (has_rot) flag = ld8(self + 88);
+        Cpu saved = *c;
+        c->x[0] = self; c->x[1] = 129; c->x[2] = buf_va; c->x[3] = plen; c->x[4] = flag;
+        rt_call(c, SO_FN_SEND_PKT);
+        *c = saved;
+        if (has_rot) {
+            u16 cur = ld16(self + 92), lim = ld16(self + 90);
+            st16(self + 92, (u16)(cur + 1 >= lim ? 0 : cur + 1));
+        }
+        SO.hle_tx++;
+    }
+    SO.last_send_ms = t;
+}
+/* HLE_WRAP(71016cb360): Pia lockstep receive callback (runs on Pia's receive thread!).
+ * Intercepts 0x81 (pad frames + 0x82 ping echo) and 0x82 (host-side sub-ms RTT measurement) while
+ * forwarding 0x83 (control/disconnect) and 0x84 (delay) to Smash untouched. */
+void rb_solo_recv(Cpu *c, GuestFn *orig) {
+    u64 self = c->x[0];
+    u32 from_st = (u32)(c->x[1] & 0xff), msg_id = (u32)(c->x[2] & 0xffff);
+    u64 desc = c->x[3];
+    if (!SO.hle_active || self != SO.self || (msg_id != 129 && msg_id != 130)) { orig(c); return; }
+    u8 state = ld8(self + 98);
+    if (state != 4 && state != 5) { orig(c); return; }
+    u32 len = desc ? ld32(desc) : 0;
+    u64 ptr = desc ? ld64(desc + 8) : 0;
+    if (!ptr || len < 16 || from_st >= 16) return;
+    if (ld8(self + SO_STATION * (u64)from_st + 38754)) return;   /* ignored station */
+    u8 hdr[16];
+    memcpy(hdr, P(u8, ptr), 16);
+    u16 ack_raw; memcpy(&ack_raw, hdr + 8, 2);
+    double t = now_ms();
+    if (msg_id == 130) {   /* 0x82 ping echo reply: compute exact host-side RTT */
+        u64 tok; memcpy(&tok, hdr, 8);
+        AcquireSRWLockExclusive(&solo_hle_lock);
+        if (SO.hle_active) {
+            if (!SO.remote_used_have[from_st] || (i16)(ack_raw - SO.remote_used_raw[from_st]) > 0) {
+                SO.remote_used_raw[from_st] = ack_raw;
+                u32 uk = solo_hle_key_of(ack_raw);
+                if (uk > 0) SO.remote_used[from_st] = uk - 1;
+                SO.remote_used_have[from_st] = 1;
+            }
+            SO.last_heard_ms[from_st] = t;
+            for (int j = 0; j < 16; j++) {
+                if (SO.ping_tok[j] == tok && SO.ping_ms[j] > 0) {
+                    double rtt = t - SO.ping_ms[j];
+                    if (rtt > 0.5 && rtt < 5000.0) {
+                        u32 wn = SO.ping_win_n[from_st]++;
+                        SO.ping_win[from_st][wn & 7] = rtt;
+                        u32 cnt = wn + 1 < 8 ? wn + 1 : 8;
+                        double lo = rtt;
+                        for (u32 q = 0; q < cnt; q++) if (SO.ping_win[from_st][q] < lo) lo = SO.ping_win[from_st][q];
+                        double est = SO.trip_est[from_st];
+                        SO.trip_est[from_st] = est > 0 ? est + (lo - est) * (lo < est ? 0.25 : 0.1) : lo;
+                        SO.hle_pongs++;
+                    }
+                    break;
+                }
+            }
+        }
+        ReleaseSRWLockExclusive(&solo_hle_lock);
+        return;
+    }
+    /* msg_id == 129 (0x81 pad packet) */
+    if (hdr[13] != SO.match_gen) return;
+    if (hdr[12] & 1) {   /* peer asked for a 0x82 ping echo: reply outside solo_hle_lock */
+        u64 pia = solo_pia_mgr();
+        if (pia) {
+            Cpu saved = *c;
+            c->x[0] = pia; c->x[1] = from_st; c->x[2] = 130; c->x[3] = ptr; c->x[4] = 16; c->x[5] = 0;
+            rt_call(c, SO_FN_PIA_SEND);
+            *c = saved;
+        }
+    }
+    u32 src = (hdr[12] & 2) ? ((hdr[12] >> 2) & 7u) : from_st;
+    u32 count = hdr[11];
+    AcquireSRWLockExclusive(&solo_hle_lock);
+    if (SO.hle_active) {
+        SO.hle_rx++;
+        if (!SO.remote_used_have[from_st] || (i16)(ack_raw - SO.remote_used_raw[from_st]) > 0) {
+            SO.remote_used_raw[from_st] = ack_raw;
+            u32 uk = solo_hle_key_of(ack_raw);
+            if (uk > 0) SO.remote_used[from_st] = uk - 1;
+            SO.remote_used_have[from_st] = 1;
+        }
+        SO.last_heard_ms[from_st] = t;
+        u32 off = 16;
+        for (u32 idx = 0; idx < count && off + 18 <= len; idx++) {
+            u8 np = ld8(ptr + off + 5);
+            if (np > 8) break;
+            u32 stride = solo_entry_stride(np);
+            if (off + stride > len) break;
+            u8 e[SO_ENTRY] = {0};
+            memcpy(e, P(u8, ptr + off), stride);
+            off += stride;
+            u16 fnum; memcpy(&fnum, e, 2);
+            u32 key = solo_hle_key_of(fnum);
+            if (key < 2 || key > SO.hle_ref_key + RBN_RING / 2) continue;
+            u32 chk = 0;
+            memcpy(&chk, e + solo_entry_check(e), 4);
+            if (e[2] == 6 && src < 16 && !SO.remote_ended[src]) SO.remote_ended[src] = key;
+            for (int i = 0; i < SO.n; i++) {
+                if (SO.station[i] != (int)src || SO.station[i] == SO.own_station) continue;
+                u32 sl = key & (SO_RX - 1);
+                int changed = 0;
+                if (SO.rx[i][sl].key != key) {
+                    SO.rx[i][sl].key = key;
+                    SO.rx[i][sl].pad = solo_entry_pad(e, SO.nth[i]);
+                    SO.rx[i][sl].check = chk;
+                    SO.rx[i][sl].kind = e[2];
+                    changed = 1;
+                } else if (chk && !SO.rx[i][sl].check) {
+                    SO.rx[i][sl].check = chk;
+                    changed = 1;
+                }
+                if (changed) {
+                    if (key > SO.rx_max[i]) SO.rx_max[i] = key;
+                    if (key < SO.rx_min_dirty[i]) SO.rx_min_dirty[i] = key;
+                    SO.rx_dirty = 1;
+                }
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&solo_hle_lock);
+}
+static int solo_hle_read_own_pad(Cpu *c, u64 self, u32 next_key) {
+    u64 pc = ld64(PAD_FRAME_CTRL);
+    if (!pc || SO.own_n <= 0) return 0;
+    u64 pads[8] = {0};
+    for (int j = 0; j < SO.own_n; j++) {
+        u64 pad_va = self + 0x40000 + 38152 + 8ull * (u64)j;
+        Cpu saved = *c;
+        c->x[0] = pc; c->x[1] = pad_va; c->x[2] = (u64)SO.own_slots[j];
+        SO.hle_reading_pad = 1;
+        rt_call(c, SO_FN_READ_PAD);
+        SO.hle_reading_pad = 0;
+        *c = saved;
+        pads[j] = ld64(pad_va);
+        int pi = SO.idx[SO.own_slots[j]];
+        if (pi >= 0) solo_feed(pi, next_key, pads[j]);
+    }
+    u32 sl = next_key & (SO_KEEP - 1);
+    solo_pack_entry(SO.own_e[sl], (u16)(SO.base + next_key), 0, 0, SO.own_n, pads, 0, 0);
+    SO.own_e_key[sl] = next_key;
+    SO.own_e_chk[sl] = 0;
+    SO.sent_key[sl] = next_key;
+    SO.sent_ms[sl] = now_ms();
+    SO.sent_new = next_key;
+    return 1;
+}
+/* HLE_WRAP(71016d7730): replaces Smash's guest lockstep step during state 4 and SO.hle_tail.
+ * Returns 1 when handled on the host (caller skips f_71016d7730_orig), 0 to run native guest step. */
+int rb_solo_hle_step(Cpu *c, u64 self) {
+    if (!SO.hle || self != SO.self) return 0;
+    if (!solo_live && !SO.hle_tail) return 0;
+    u8 state = ld8(self + 98);
+    if (state == 0 || state == 6) {
+        if (SO.hle_tail) solo_hle_stop(self);
+        return 0;
+    }
+    if (rb_fast > 1) return 1;   /* catch-up re-run: send nothing, read no new own pads */
+    solo_hle_drain(1);
+    if (solo_live) {
+        u32 target = solo_done + (u32)SO.e;
+        int added = 0;
+        for (int k = 0; k < 8 && rbn_local_newest() < target; k++) {
+            if (!solo_hle_read_own_pad(c, self, rbn_local_newest() + 1)) break;
+            added++;
+        }
+        solo_hle_attach_checks();
+        if (rb_fast <= 0) solo_hle_send(c, self, rbn_local_newest(), added > 0);
+        return 1;
+    }
+    /* SO.hle_tail: fight finished on real pads — finish state 4 -> 5 -> 6 wind-down cleanly on the host */
+    if (!ld8(self + 0x5E) && !ld8(self + 0x63)) {
+        Cpu saved = *c;
+        rt_call(c, SO_FN_IS_OVER);
+        u8 over = (u8)(c->x[0] & 0xff);
+        *c = saved;
+        st8(self + 0x5E, over);
+        if (over) {
+            u64 pia = solo_pia_mgr();
+            if (pia) {
+                saved = *c;
+                c->x[0] = pia; c->x[1] = over;
+                rt_call(c, SO_FN_PIA_OVER);
+                *c = saved;
+            }
+            if (!ld8(self + 0x63)) { st8(self + 0x63, 1); st16(self + 0x64, 0); st16(self + 0x66, 0x1E); }
+        }
+    }
+    u8 end_kind = ld8(self + 0x63);
+    if (end_kind) {
+        if (!SO.hle_tail_end_sent) {
+            u32 ek = rbn_local_newest() + 1;
+            u64 zeros[8] = {0};
+            u32 sl = ek & (SO_KEEP - 1);
+            solo_pack_entry(SO.own_e[sl], (u16)(SO.base + ek), 6, ld16(self + 0x64), SO.own_n, zeros, 0, 0);
+            SO.own_e_key[sl] = ek; SO.own_e_chk[sl] = 0;
+            SO.hle_end_key = ek;
+            SO.hle_tail_end_sent = 1;
+            st8(self + 0x62, 5);
+            u16 f_end = (u16)(SO.base + ek);
+            st16(self + 2, f_end); st16(self + 4, f_end); st16(self + 6, f_end);
+        }
+        solo_hle_send(c, self, SO.hle_end_key, 0);
+        u16 left = ld16(self + 0x66);
+        if (left > 0) {
+            left--;
+            st16(self + 0x66, left);
+            if (left == 0) {
+                Cpu saved = *c;
+                c->x[0] = self; c->x[1] = end_kind;
+                rt_call(c, SO_FN_STEP_END);
+                *c = saved;
+                if (ld8(self + 0x62) == 6) solo_hle_stop(self);
+            }
+        }
+        return 1;
+    }
+    /* Sudden death / post-fight frames with no end asked yet: keep feeding own pads and sending */
+    u32 target = solo_done + (u32)SO.e_game;
+    int added = 0;
+    for (int k = 0; k < 4 && rbn_local_newest() < target; k++) {
+        if (!solo_hle_read_own_pad(c, self, rbn_local_newest() + 1)) break;
+        added++;
+    }
+    solo_hle_send(c, self, rbn_local_newest(), added > 0);
+    return 1;
+}
+
 /* ---- the game's three calls a frame ---- */
 /* main+0x16d5e50, the release: the frames every station sent. One a call; after a load, or late pads, more are due */
 int rb_solo_release(Cpu *c, GuestFn *orig) {
     u64 self = c->x[0], pc = ld64(PAD_FRAME_CTRL);
     if (!(solo_live || SO.tail) || self != SO.self || !pc) return 0;
+    if (SO.hle && (solo_live || SO.hle_tail)) {
+        if (solo_live && solo_loaded) { solo_loaded = 0; SO.last_load_ms = now_ms(); }
+        if (rb_fast <= 0) solo_hle_drain(1);
+        if (SO.hle_tail && !solo_live && !ld8(self + 0x63)) {
+            /* push confirmed post-fight / sudden-death frames to PAD_FRAME_CTRL so native handler_orig advances */
+            while (solo_known_all(solo_done + 1)) {
+                u64 most = 0;
+                for (int i = 0; i < SO.n; i++) {
+                    u64 n = ld64(pc + 776 + 72ull * (u64)SO.slot[i]);
+                    if (i == 0 || n < most) most = n;
+                }
+                if (most >= 3) break;
+                u32 k = solo_done + 1;
+                for (int i = 0; i < SO.n; i++) {
+                    u64 q = pc + 768 + 72ull * (u64)SO.slot[i], cap = ld64(q), n = ld64(q + 8);
+                    if (!cap || n >= cap) continue;
+                    u64 last = n ? (ld64(q + 16) + n) % cap : ld64(q + 16);
+                    st64(ld64(q + 32) + 8 * last, rbn_get(i, k, NULL).buttons);
+                    st64(q + 24, last); st64(q + 8, n + 1);
+                }
+                solo_done = k;
+                if (solo_done > SO.hle_ref_key) { AcquireSRWLockExclusive(&solo_hle_lock); SO.hle_ref_key = solo_done; ReleaseSRWLockExclusive(&solo_hle_lock); }
+                st16(self + 2, (u16)(SO.base + solo_done + 1));
+            }
+        }
+        return 1;
+    }
     u8 check = ld8(self + 56);
     u16 late = ld16(self + 0x40000 + 40624);
     if (solo_live && solo_loaded) { solo_loaded = 0; SO.last_load_ms = now_ms(); solo_refill(self); }
@@ -438,13 +989,20 @@ int rb_solo_handler(Cpu *c) {
     u8 state = ld8(SO.self + 98);
     if (solo_step_object() != SO.self || !state || state == 6) { solo_end("the lockstep ended it"); return 0; }
     if (rb_fast <= 0) {
+        if (SO.hle) solo_hle_drain(0);
         int go = !SO.hold_end && !SO.hold_io && solo_known_own(solo_done + 1) && rbn_can_run(solo_done + 1);
         u32 bad = rbn_peek_mismatch();
         if (bad && bad <= solo_done && we_sp_ok && GetCurrentThreadId() == S.thread && c->thread == rb_main_kthread) {
             rbn_take_mismatch();
+            SO.rolled_same = 1;
             rb_load_anyframe = 1;
-            net_rollback(c, 0, solo_done + (go ? 1 : 0), bad);   /* (returns only if no state was loaded: the next safe point's) */
+            /* Roll back to solo_done (NOT solo_done + 1): catch-up finishes at safe_point(solo_done) with
+             * rb_fast == 0, then the new frame solo_done + 1 runs normally with rb_fast == 0 so it ALWAYS
+             * hits vi_double_wait() / display_wait_tick() and presents on screen (fixing runaway speedup
+             * and back-to-back wiped frames under frequent rollbacks). */
+            net_rollback(c, 0, solo_done, bad);   /* (returns only if no state was loaded: the next safe point's) */
             rb_load_anyframe = 0;
+            SO.rolled_same = 0;
             SO.refused++;
             if (SO.refused <= 10) fprintf(stderr, "[rb] solo: rollback refused/failed for bad=%u at solo_done=%u (go=%d, mismatch now=%u)\n", bad, solo_done, go, rbn_peek_mismatch());
         }
@@ -470,12 +1028,14 @@ int rb_solo_handler(Cpu *c) {
     }
     for (int s = 0; s < 8; s++) st64(pc + 696 + 8ull * (u64)s, SO.idx[s] < 0 ? 0 : rbn_get(SO.idx[s], key, NULL).buttons);
     solo_done = key; SO.frames++;
+    if (SO.hle && solo_done > SO.hle_ref_key) { AcquireSRWLockExclusive(&solo_hle_lock); SO.hle_ref_key = solo_done; ReleaseSRWLockExclusive(&solo_hle_lock); }
     c->x[0] = 1;
     return 1;
 }
 /* main+0x1755160(pads, out, slot), the step's read of an own player's pad: one read before stays that frame's, also after
  * the fight, as the other games have it */
 int rb_solo_pad(Cpu *c) {
+    if (SO.hle_reading_pad) return 0;   /* (host lockstep HLE reading the live pad via f_7101755160_orig) */
     if (!solo_live && !(SO.sent && solo_step_object() == SO.self)) return 0;
     u32 slot = (u32)c->x[2], key = solo_key_of(ld16(SO.self + 4));
     int i = slot < 8 ? SO.idx[slot] : -1;
@@ -607,11 +1167,13 @@ static double solo_trip_raw(int station) {
 }
 static double solo_trip(int station) {
     if (station >= 0 && station < 16 && SO.trip_est[station] > 0) return SO.trip_est[station];
-    return solo_trip_raw(station);
+    return SO.hle ? -1 : solo_trip_raw(station);
 }
 /* (solo_frame, once a refresh) Track the lockstep's RTT on the host side so rollback rewinds or stalls collapsing +38748
- * toward 0 do not break solo_sync's early estimate or turn the ping overlay into 0 ms. */
+ * toward 0 do not break solo_sync's early estimate or turn the ping overlay into 0 ms. In host HLE mode, 0x82 ping
+ * echoes update SO.trip_est[] directly with real sub-ms RTT. */
 static void solo_trip_update(void) {
+    if (SO.hle) return;
     double t = now_ms();
     int no_wait = !SO.waiting && (SO.wait_end_ms == 0 || t - SO.wait_end_ms > 1000.0);
     int clean = no_wait && (SO.last_load_ms == 0 || t - SO.last_load_ms > 1000.0);
@@ -660,13 +1222,22 @@ static void solo_look(u32 key) {
 /* Textbook GGPO-style continuous time sync (behind SSBU_RB_SOLO_SYNC=1, or toggled by SSBU_RB_SOLO_AB):
  * unused pads of ours at the other game = newest sent - newest used - round trip in frames. */
 static double solo_ts_e[64], solo_ts_h[64]; static u32 solo_ts_n;
+static u32 solo_remote_used(int station) {
+    if (SO.hle && station >= 0 && station < 16) {
+        AcquireSRWLockExclusive(&solo_hle_lock);
+        u32 u = SO.remote_used[station];
+        ReleaseSRWLockExclusive(&solo_hle_lock);
+        return u;
+    }
+    return solo_key_of(ld16(SO.self + SO_STATION * (u64)station + 38728)) - 1;
+}
 static double solo_sync_early(u32 *out_used, double *out_trip) {
     double least = 1e9, t_out = -1; u32 u_out = 0;
     for (int i = 0; i < SO.n; i++) {
         int s = SO.station[i];
         if (SO.nth[i] || s == SO.own_station || rbn_gone_after(i)) continue;
         double trip = solo_trip(s); if (trip < 0) continue;
-        u32 used = solo_key_of(ld16(SO.self + SO_STATION * (u64)s + 38728)) - 1;
+        u32 used = solo_remote_used(s);
         double q = (double)(i32)(rbn_local_newest() - used) - trip / SO_FRAME;
         if (q < least) { least = q; u_out = used; t_out = trip; }
     }
@@ -762,7 +1333,7 @@ static void solo_pace(u32 key) {
     for (int i = 0; i < SO.n; i++) {
         int s = SO.station[i];
         if (SO.nth[i] || s == SO.own_station || rbn_gone_after(i)) continue;
-        u32 used = solo_key_of(ld16(SO.self + SO_STATION * (u64)s + 38728)) - 1;
+        u32 used = solo_remote_used(s);
         if ((i32)used >= 2 && used > SO.acked[s]) {
             SO.acked[s] = used;
             if (used > SO.mark && SO.sent_key[used & (SO_KEEP - 1)] == used) {
@@ -818,9 +1389,10 @@ static void solo_frame(u32 key) {
     SO.hold_io = io_on && io_want && !io_confirmed(key + 1);
     if (!SO.hold_io) rb_io_gate(key);
     if (++SO.shown % 60 == 0) {
-        fprintf(stderr, "[rb] solo, fight frame %lld (%u), the last 60 shown in %.0f ms: the lockstep %d frames behind this game, the newest guess %d ahead of the real pads at most; %lld rollbacks, stood still %lld times "
+        int behind = SO.hle ? (int)(key - net_remote_low()) : (int)(i16)((u16)(SO.base + key + 1) - ld16(SO.self + 2));
+        fprintf(stderr, "[rb] solo%s, fight frame %lld (%u), the last 60 shown in %.0f ms: the lockstep %d frames behind this game, the newest guess %d ahead of the real pads at most; %lld rollbacks, stood still %lld times "
                 "(%lld in the last second); own delay %d; its pads %.1f frames early there (jit %.1f), theirs %.1f here (turn %.1f); checks alike %lld, different %lld; packet numbers kept %lld times; a save %.2f ms, a load %.2f ms\n",
-                S.frames, key, now_ms() - SO.t_line, (i16)((u16)(SO.base + key + 1) - ld16(SO.self + 2)), SO.deep_s, net_rollbacks, SO.waits, SO.waits_s, SO.e, SO.early, SO.jitter, SO.here, SO.turn, SO.cmp_ok, SO.cmp_bad,
+                SO.hle ? " HLE" : "", S.frames, key, now_ms() - SO.t_line, behind, SO.deep_s, net_rollbacks, SO.waits, SO.waits_s, SO.e, SO.early, SO.jitter, SO.here, SO.turn, SO.cmp_ok, SO.cmp_bad,
                 (long long)solo_packets_on, rb_save_count ? rb_save_parts[3] / (double)rb_save_count : 0.0, rb_load_count ? rb_load_parts[5] / (double)rb_load_count : 0.0);
         SO.waits_s = 0; SO.deep_s = 0; SO.t_line = now_ms();
         for (int s = 0; s < 16; s++) { double tr = solo_trip(s); SO.trip[s] = tr > 0 ? (int)(tr + 0.5) : -1; }
