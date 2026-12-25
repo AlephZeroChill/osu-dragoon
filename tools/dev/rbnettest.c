@@ -356,6 +356,25 @@ int main(int argc, char **argv) {
         for (uint32_t f = 1; f <= 60 * 60; f++) { rbn_sync_sample(1, -4, 0); gained -= rbn_sync_extra_ms(f, 1000.0 / 60); }
         if (gained < 4 * 1000.0 / 60 || gained > (RBN_TS_FAST_FRAMES + 2) * 1000.0 / 60) { fprintf(stderr, "FAIL: a lead never reached gained %.1f ms in a minute\n", gained); return 1; }
         printf("time sync: a game that leads keeps its lead, and stops hurrying when the other never falls behind (%.0f ms gained)\n", gained);
+        /* step-lag recovery: a sudden 6-frame peer stall (diff = 12) triggers at the half-window
+         * (RBN_TS_STEP_EVERY) at RBN_TS_MAX_MS, and tapers cleanly at the next half-window (even
+         * when that boundary is not a full RBN_TS_EVERY tick) once back level without overshooting. */
+        rbn_reset(2, 0, 2); rbn_sync_reset();
+        for (int i = 0; i < RBN_TS_STEP_EVERY; i++) rbn_sync_sample(1, 12, 0);
+        double step_ex = rbn_sync_extra_ms(RBN_TS_STEP_EVERY, 1000.0 / 60);
+        if (step_ex < RBN_TS_MAX_MS - 1e-6) { fprintf(stderr, "FAIL: step-lag recovery at half-window gave %.3f ms, want %.3f\n", step_ex, RBN_TS_MAX_MS); return 1; }
+        /* Trigger again at full window (frame 30), then verify half-window (frame 45) tapers to 0. */
+        for (int i = 0; i < RBN_TS_STEP_EVERY; i++) rbn_sync_sample(1, 12, 0);
+        double step_full = rbn_sync_extra_ms(RBN_TS_EVERY, 1000.0 / 60);
+        if (step_full < RBN_TS_MAX_MS - 1e-6) { fprintf(stderr, "FAIL: step-lag recovery at full window gave %.3f ms, want %.3f\n", step_full, RBN_TS_MAX_MS); return 1; }
+        for (uint32_t f = RBN_TS_EVERY + 1; f < RBN_TS_EVERY + RBN_TS_STEP_EVERY; f++) {
+            rbn_sync_sample(1, 0, 0);
+            rbn_sync_extra_ms(f, 1000.0 / 60);
+        }
+        rbn_sync_sample(1, 0, 0);
+        double after_step = rbn_sync_extra_ms(RBN_TS_EVERY + RBN_TS_STEP_EVERY, 1000.0 / 60);
+        if (after_step > 1e-6) { fprintf(stderr, "FAIL: step-lag recovery did not taper to 0 at half-window (got %.3f ms)\n", after_step); return 1; }
+        printf("time sync: sudden peer stall recovers at half-window and tapers cleanly\n");
         rbn_reset(2, 0, 2); rbn_sync_reset();
     }
     {   /* the stick hysteresis (rbn_local): a stick wavering by less than RBN_HYST sends the same value; the middle at once */

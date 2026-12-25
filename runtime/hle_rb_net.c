@@ -25,7 +25,7 @@ static struct Net {
     Remote remote[RBN_PLAYERS];
     int32_t diff[RBN_PLAYERS][SAMPLES];   /* (frame advantage over each player: local - remote, the newest SAMPLES) */
     int ndiff[RBN_PLAYERS], next_diff[RBN_PLAYERS], owed;
-    double ts_extra, ts_gap, ts_lead, ts_gained; int ts_left;   /* (rbn_sync_extra_ms; ts_lead: rbn_sync_lead) */
+    double ts_extra, ts_gap, ts_lead, ts_gained; int ts_left, ts_step;   /* (rbn_sync_extra_ms; ts_lead: rbn_sync_lead) */
     int16_t hyst[4];                        /* (rbn_local: the sticks' last values sent) */
 } N;
 void *rbn_state(size_t *size) { *size = sizeof N; return &N; }
@@ -422,14 +422,16 @@ int rbn_pre_parse(const uint8_t *b, size_t len, RbnPre *p) {
 
 /* ---- frame advantage ---- */
 static void sync_clear(void) { memset(ndiff, 0, sizeof ndiff); memset(next_diff, 0, sizeof next_diff); }
-void rbn_sync_reset(void) { sync_clear(); owed = 0; N.ts_extra = N.ts_gap = N.ts_lead = N.ts_gained = 0; N.ts_left = 0; }
+void rbn_sync_reset(void) { sync_clear(); owed = 0; N.ts_extra = N.ts_gap = N.ts_lead = N.ts_gained = 0; N.ts_left = N.ts_step = 0; }
 void rbn_sync_lead(double frames) { N.ts_lead = frames > 0 ? frames : 0; }
 static int cmp_i32(const void *a, const void *b) { int32_t x = *(const int32_t *)a, y = *(const int32_t *)b; return (x > y) - (x < y); }
 /* Ported from SSBU Arena's runtime/rb_timesync.c and rb_net.c rbn_pace_extra (GPL-3.0-or-later; the robust mean, half the
  * lead given back over 30 frames, at most 4 ms a frame) on GGPO's frame advantage (timesync.cpp, MIT: each side's
  * advantage as both measure it, the difference halved). See hle_rb_net.h. */
 double rbn_sync_extra_ms(uint32_t frame, double frame_ms) {
-    if (frame % RBN_TS_EVERY == 0) {
+    int full = frame % RBN_TS_EVERY == 0;
+    int half = !full && (frame % RBN_TS_STEP_EVERY == 0);
+    if (full || half) {
         int ready = 1, any = 0;
         double gap = 0;
         for (int p = 0; p < nplayers; p++) {
@@ -446,12 +448,26 @@ double rbn_sync_extra_ms(uint32_t frame, double frame_ms) {
             any = 1;
         }
         if (ready && any) {
-            N.ts_gap = gap;
-            gap -= N.ts_lead * frame_ms;
-            if (gap > 2.0) { N.ts_extra = gap / 2 / RBN_TS_EVERY; if (N.ts_extra > RBN_TS_MAX_MS) N.ts_extra = RBN_TS_MAX_MS; N.ts_left = RBN_TS_EVERY; }
-            else if (N.ts_lead > 0 && gap < -2.0 && N.ts_gained < RBN_TS_FAST_FRAMES * frame_ms) { N.ts_extra = gap / 2 / RBN_TS_EVERY; if (N.ts_extra < -RBN_TS_FAST_MS) N.ts_extra = -RBN_TS_FAST_MS; N.ts_left = RBN_TS_EVERY; }
-            else N.ts_left = 0;
-            sync_clear();   /* (the next decision on samples taken after this one) */
+            double excess = gap - N.ts_lead * frame_ms;
+            int step = excess > RBN_TS_STEP_FRAMES * frame_ms;
+            if (full || step || N.ts_step) {
+                N.ts_gap = gap;
+                if (step) {
+                    /* Sudden peer stall (e.g. a vanilla peer's 30 s status dump): recover faster at
+                     * half-window cadence without exceeding RBN_TS_MAX_MS, and re-evaluate at the next
+                     * half-window so we taper cleanly without overshooting. */
+                    N.ts_extra = excess * 0.75 / RBN_TS_STEP_EVERY;
+                    if (N.ts_extra > RBN_TS_MAX_MS) N.ts_extra = RBN_TS_MAX_MS;
+                    N.ts_left = RBN_TS_EVERY;
+                    N.ts_step = 1;
+                } else {
+                    N.ts_step = 0;
+                    if (excess > 2.0) { N.ts_extra = excess / 2 / RBN_TS_EVERY; if (N.ts_extra > RBN_TS_MAX_MS) N.ts_extra = RBN_TS_MAX_MS; N.ts_left = RBN_TS_EVERY; }
+                    else if (N.ts_lead > 0 && excess < -2.0 && N.ts_gained < RBN_TS_FAST_FRAMES * frame_ms) { N.ts_extra = excess / 2 / RBN_TS_EVERY; if (N.ts_extra < -RBN_TS_FAST_MS) N.ts_extra = -RBN_TS_FAST_MS; N.ts_left = RBN_TS_EVERY; }
+                    else N.ts_left = 0;
+                }
+                sync_clear();   /* (the next decision on samples taken after this one) */
+            }
         }
     }
     if (N.ts_left > 0) { N.ts_left--; N.ts_gained -= N.ts_extra; if (N.ts_gained < 0) N.ts_gained = 0; return N.ts_extra; }

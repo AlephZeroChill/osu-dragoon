@@ -194,6 +194,8 @@ int rbn_sync_wait(uint32_t frame);                              /* frames to wai
  * Slippi), and the game furthest ahead gives back half its lead over the next RBN_TS_EVERY frames, at most RBN_TS_MAX_MS a
  * frame. Returns this frame's extra time in ms (0: none). frame_ms: one frame's period. */
 #define RBN_TS_EVERY 30
+#define RBN_TS_STEP_EVERY 15  /* mid-window re-check when a sudden peer stall leaves us > RBN_TS_STEP_FRAMES ahead */
+#define RBN_TS_STEP_FRAMES 2.5
 #define RBN_TS_MAX_MS 4.0
 #define RBN_TS_FAST_MS 0.8    /* (rbn_sync_lead) at most this much sooner a frame while the lead is built */
 #define RBN_TS_FAST_FRAMES 6   /* ... and so many frames' time in all, less what was given back since: two games that both mean to lead do not run away */

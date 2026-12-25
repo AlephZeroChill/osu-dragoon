@@ -707,9 +707,17 @@ void audio_rb_load(const void *p) {
     audio.nreleased = s->nreleased;
     u64 dropped = 0, skip = 0;
     if (splice && s->wpos && audio.wpos - audio.skip >= s->wpos) {   /* (the mixer now at or past where it was at the save) */
-        u64 cut = s->wpos > audio.rpos ? s->wpos : audio.rpos;   /* (written since the save and not played: goes) */
+        /* When a deep rollback puts s->wpos behind or within half a lead of playback, keep up to
+         * one lead (~20 ms) queued ahead of rpos so the output device does not run dry during the
+         * catch-up. The re-mixed audio skips up to `cut`, keeping `wpos - skip == s->wpos` exact. */
+        u64 floor = audio.rpos;
+        if (s->wpos < audio.rpos + audio.lead / 2) {
+            floor = audio.rpos + audio.lead;
+            if (floor > audio.wpos) floor = audio.wpos;
+        }
+        u64 cut = s->wpos > floor ? s->wpos : floor;   /* (written since the save and not kept: goes) */
         if (audio.wpos > cut) { dropped = audio.wpos - cut; audio.wpos = cut; }
-        skip = audio.rpos > s->wpos ? audio.rpos - s->wpos : 0;  /* (played since the save: the run again's first bytes) */
+        skip = cut > s->wpos ? cut - s->wpos : 0;      /* (already played or kept ahead of rpos: the run again's first bytes) */
         audio.skip = skip;
         splice_loads++; splice_dropped += dropped; splice_skipped += skip;
     }
