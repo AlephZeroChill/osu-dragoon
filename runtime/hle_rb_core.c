@@ -1471,6 +1471,7 @@ static void net_hello_send(void);
 static int hs_delay_ready;                 /* (player 1: net_delay is chosen; player 2: taken from player 1) */
 static u64 hs_peer_t[RBN_PLAYERS], hs_peer_t_at[RBN_PLAYERS];   /* each player's newest hello clock, and when (our us) it came */
 static double hs_rtt_min[RBN_PLAYERS], hs_rtt_t0[RBN_PLAYERS]; static int hs_rtt_n[RBN_PLAYERS];   /* (the least: once n > 0) */
+static int hs_p2p_reset[RBN_PLAYERS]; static double hs_p2p_punch_t0[RBN_PLAYERS];   /* (P2P side channel: resample RTT once direct) */
 static long hs_rtt_ring[RBN_PLAYERS][RBAD_V3_WINDOW]; static int hs_rtt_ring_n[RBN_PLAYERS];   /* (0.6.0 Auto v5: the newest round trips, us) */
 static int hs_peer_cost[RBN_PLAYERS];     /* (0.6.0, the host: each joiner's hello cost byte, RbnHello.cost; 0 = not said) */
 static int hs_agreed_by[RBN_PLAYERS];      /* (the host: which players have the seed) */
@@ -3410,9 +3411,21 @@ static void net_hello(int now) {
         double worst = 0;
         if (!ready) {
             ready = 1;
+            double now_t = now_ms();
             for (int p = 1; p < net_n; p++) {
+                int pst = rbl_relay_p2p_state(p);
+                if (pst == 4 /* NET_P2P_DIRECT */ && !hs_p2p_reset[p]) {
+                    hs_p2p_reset[p] = 1;
+                    if (hs_rtt_n[p] > 0) {
+                        hs_rtt_n[p] = 0; hs_rtt_ring_n[p] = 0; hs_rtt_min[p] = 0; hs_rtt_t0[p] = now_t;
+                        fprintf(stderr, "[rb] handshake: player %d switched to P2P direct; resampling round trip for Auto delay\n", p + 1);
+                    }
+                } else if (pst == 3 /* NET_P2P_PUNCHING */) {
+                    if (!hs_p2p_punch_t0[p]) hs_p2p_punch_t0[p] = now_t;
+                    if (now_t - hs_p2p_punch_t0[p] < 2000.0) { ready = 0; break; }
+                }
                 /* (an Online match is set up on both games at once: its handshake measures for 1.5 s, not 5) */
-                if (hs_rtt_n[p] < (net_online ? 20 : HS_RTT_SAMPLES) || now_ms() - hs_rtt_t0[p] < (net_online ? 1500.0 : HS_RTT_MS)) { ready = 0; break; }
+                if (hs_rtt_n[p] < (net_online ? 20 : HS_RTT_SAMPLES) || now_t - hs_rtt_t0[p] < (net_online ? 1500.0 : HS_RTT_MS)) { ready = 0; break; }
                 if (hs_rtt_min[p] > worst) worst = hs_rtt_min[p];
             }
         }
@@ -5615,6 +5628,7 @@ static void online_forget(const char *why) {
     hs_agreed = 0; hs_seed = 0; hs_delay_ready = 0; net_delay = online_delay_set;
     memset(hs_agreed_by, 0, sizeof hs_agreed_by); memset(hs_peer_t, 0, sizeof hs_peer_t); memset(hs_peer_t_at, 0, sizeof hs_peer_t_at);
     memset(hs_rtt_min, 0, sizeof hs_rtt_min); memset(hs_rtt_t0, 0, sizeof hs_rtt_t0); memset(hs_rtt_n, 0, sizeof hs_rtt_n);
+    memset(hs_p2p_reset, 0, sizeof hs_p2p_reset); memset(hs_p2p_punch_t0, 0, sizeof hs_p2p_punch_t0);
     memset(hs_rtt_ring_n, 0, sizeof hs_rtt_ring_n); memset(hs_peer_cost, 0, sizeof hs_peer_cost);
     for (int p = 0; p < RBN_PLAYERS; p++) net_ping_reset(&ping_hist[p]);
     net_delay_how = NET_DELAY_UNKNOWN;

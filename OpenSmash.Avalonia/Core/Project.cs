@@ -83,7 +83,7 @@ public sealed class Project
     public static string GameDirectory(string root) => Path.GetDirectoryName(new Project(root, CurrentPlatform).GameExecutable)!;
 
     public static readonly string[] ConfigNames =
-        ["display.ini", "controllers.ini", "online_name.txt", "online_server.txt", "online_direct.txt", "launcher.ini", "join_code.txt", "upnp_warn_off.txt"];
+        ["display.ini", "controllers.ini", "online_name.txt", "online_server.txt", "online_direct.txt", "online_p2p.txt", "launcher.ini", "join_code.txt", "upnp_warn_off.txt"];
 
     public string Python
     {

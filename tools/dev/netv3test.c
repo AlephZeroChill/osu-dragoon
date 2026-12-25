@@ -51,7 +51,13 @@ int settings_line_read(const char *path, char *out, int size) { (void)path; (voi
 int settings_line_write(const char *path, const char *line) { (void)path; (void)line; return 0; }
 const char *config_path(enum ConfigFile file) { (void)file; return "none.txt"; }   /* (online_protocol.txt: none, as read above) */
 #ifndef _WIN32
-u64 rt_now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (u64)t.tv_sec * 1000000000ull + (u64)t.tv_nsec; }
+u64 rt_now_ns(void) {
+    static u64 t0;
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    u64 now = (u64)t.tv_sec * 1000000000ull + (u64)t.tv_nsec;
+    if (!t0) t0 = now;
+    return now - t0;
+}
 int rt_upnp_add(u16 port_, const char *lan, const char *what, char *pub, size_t n) { (void)port_; (void)lan; (void)what; (void)pub; (void)n; return 2; }
 void rt_upnp_remove(void) {}
 #endif
@@ -64,6 +70,11 @@ static Got got[64];
 static int ngot;
 static u32 listed[32], nlisted, list_seq;
 static volatile LONG list_done;
+static volatile LONG test_ldn_in = 1;
+
+static void test_rb_sink(u32 src, const void *data, u32 len) {
+    vsock_deliver(src, NET_RB_PORT, net_local_ip(), NET_RB_PORT, data, len);
+}
 
 void vsock_deliver(u32 src_ip, u16 src_port, u32 dst_ip, u16 dst_port, const void *data, u32 len) {
     AcquireSRWLockExclusive(&got_lock);
@@ -74,7 +85,7 @@ void vsock_deliver(u32 src_ip, u16 src_port, u32 dst_ip, u16 dst_port, const voi
     }
     ReleaseSRWLockExclusive(&got_lock);
 }
-int ldn_in_network(u32 ip) { (void)ip; return 1; }
+int ldn_in_network(u32 ip) { (void)ip; return (int)test_ldn_in; }
 void ldn_listing(u32 seq, u32 owner, const u8 *info) {
     (void)info;
     AcquireSRWLockExclusive(&got_lock);
@@ -227,6 +238,23 @@ int main(void) {
         else if (!strcmp(what, "match") && sscanf(line, "match %d %lf", &a, &secs) == 2) cmd_match(a, secs);
         else if (!strcmp(what, "list") && sscanf(line, "list %u %lf", &u1, &secs) == 2) cmd_list(u1, secs);
         else if (!strcmp(what, "send") && sscanf(line, "send %u %u %u %3299s", &u1, &u2, &u3, hex) == 4) cmd_send(u1, u2, u3, hex);
+        else if (!strcmp(what, "rb_on") && sscanf(line, "rb_on %d", &a) == 1) { net_rb_sink(a ? test_rb_sink : NULL); say("ok"); }
+        else if (!strcmp(what, "rb_send") && sscanf(line, "rb_send %u %3299s", &u1, hex) == 2) {
+            u8 data[1600]; u32 n = 0;
+            for (unsigned b; n < sizeof data && sscanf(hex + 2 * n, "%2x", &b) == 1; n++) data[n] = (u8)b;
+            net_rb_send(u1, data, n); say("ok");
+        } else if (!strcmp(what, "rb_counts")) {
+            NetRbCounts c; net_rb_counts(&c);
+            say("rb_counts %lld %lld %lld %lld %lld", c.out_data, c.out_lobby, c.in_direct, c.in_relayed, c.in_lobby);
+        } else if (!strcmp(what, "ldn_on") && sscanf(line, "ldn_on %d", &a) == 1) { InterlockedExchange(&test_ldn_in, a ? 1 : 0); say("ok"); }
+        else if (!strcmp(what, "p2p_peer") && sscanf(line, "p2p_peer %u", &u1) == 1) { net_p2p_peer(u1); say("ok"); }
+        else if (!strcmp(what, "p2p_set") && sscanf(line, "p2p_set %d", &a) == 1) { net_p2p_set(a); say("ok"); }
+        else if (!strcmp(what, "p2p_forget") && sscanf(line, "p2p_forget %u", &u1) == 1) { net_p2p_forget(u1); say("ok"); }
+        else if (!strcmp(what, "p2p_state") && sscanf(line, "p2p_state %u %d %lf", &u1, &a, &secs) == 3) {
+            int st; u64 end = deadline(secs);
+            while ((st = net_p2p_state(u1)) != a && a >= 0 && now_ms() < end) Sleep(20);
+            say("p2p_state %d", st);
+        } else if (!strcmp(what, "p2p_enabled")) { say("p2p_enabled %d", net_p2p_enabled()); }
         else if (!strcmp(what, "recv")) cmd_recv();
         else if (!strcmp(what, "peers") && sscanf(line, "peers %lf %d", &secs, &a) == 2) cmd_peers(secs, a);
         else if (!strcmp(what, "status")) {

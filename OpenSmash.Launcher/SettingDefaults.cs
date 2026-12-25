@@ -31,6 +31,7 @@ namespace OpenSmash.Launcher
             ("controllers.ini", "general", "background", "1"),
             ("online_server.txt", "", "", "off"),      // (no file: offline; the download comes with "auto")
             ("online_direct.txt", "", "", "on"),
+            ("online_p2p.txt", "", "", "relay"),
             ("online_name.txt", "", "", ""),
             ("server_region.txt", "", "", "auto"),     // (runtime/net_region.c: the official lobby that answers soonest)
         };

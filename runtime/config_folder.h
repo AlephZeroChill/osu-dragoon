@@ -24,6 +24,7 @@ enum ConfigFile {
     CONFIG_ONLINE_PROTOCOL, /* online_protocol.txt (net_relay.c: the netplay version) */
     CONFIG_ONLINE_ROLLBACK, /* online_rollback.txt (net_relay.c: "on" turns rollback netplay on) */
     CONFIG_ONLINE_DELAY,    /* online_delay.txt (hle_online_delay.c: the online input delay, "auto" or 0-25) */
+    CONFIG_ONLINE_P2P,      /* online_p2p.txt (net_relay.c: "p2p" / "relay", match P2P side channel) */
     CONFIG_FILES
 };
 
