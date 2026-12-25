@@ -227,8 +227,10 @@ class P2pSideChannelTests(ClientTest):
         self.closables.append(obj)
         return obj
 
-    def spawn(self, lobby, name, p2p=True, protocol=2, stun1=None, stun2=None, **more):
-        env = dict(SSBU_NET_DIRECT='0', SSBU_NET_P2P='1' if p2p else '0')
+    def spawn(self, lobby, name, p2p=None, protocol=2, stun1=None, stun2=None, **more):
+        env = dict(SSBU_NET_DIRECT='0')
+        if p2p is not None:
+            env['SSBU_NET_P2P'] = '1' if p2p else '0'
         if stun1 is not None:
             env['SSBU_ONLINE_STUN'] = stun1
         if stun2 is not None:
@@ -249,8 +251,10 @@ class P2pSideChannelTests(ClientTest):
         rollback (port 7701) and Quickplay/Pia (ldn_in_network=0) datagrams."""
         lobby = self.track(RelayOnlyLobby(proto=2))
         stun = self.track(FakeStun())
-        a = self.spawn(lobby, 'Alice', p2p=True, stun1=f'127.0.0.1:{stun.port}', stun2='off')
-        b = self.spawn(lobby, 'Bob', p2p=True, stun1=f'127.0.0.1:{stun.port}', stun2='off')
+        a = self.spawn(lobby, 'Alice', stun1=f'127.0.0.1:{stun.port}', stun2='off')
+        b = self.spawn(lobby, 'Bob', stun1=f'127.0.0.1:{stun.port}', stun2='off')
+        self.assertEqual(int(a.ask('p2p_enabled').split()[1]), 1)
+        self.assertEqual(int(b.ask('p2p_enabled').split()[1]), 1)
         a.ask('ldn_on 0')   # Quickplay / Battle Arena: not in a Local Wireless room
         b.ask('ldn_on 0')
         a.ask('rb_on 1')
@@ -279,8 +283,10 @@ class P2pSideChannelTests(ClientTest):
         self.assertNotIn(b'rb-direct-1', relayed_payloads)
         self.assertNotIn(b'rb-direct-2', relayed_payloads)
         self.assertNotIn(b'pia-direct', relayed_payloads)
-        self.assertIn('P2P:', a.ask('status'))
-        self.assertIn('direct', a.ask('status'))
+        st = a.ask('status')
+        self.assertIn(', P2P ', st)
+        self.assertNotIn('10.13.', st)
+        self.assertNotIn('127.0.0.1', st)
 
     def test_protocol_v3_w_rb_goes_direct(self):
         """Even on a protocol v3 lobby with W_RB (which normally routes non-room rollback via T_RB),
@@ -453,6 +459,94 @@ class P2pSideChannelTests(ClientTest):
         d.ask(f'rb_send {c.ip} {b"survived-block".hex()}')
         got_c = []
         self.assertTrue(until(lambda: (got_c.extend(c.received()), any(x[4] == b'survived-block' for x in got_c))[-1], 2.0))
+
+    def test_full_rollback_relay_matchup_over_p2p_and_fallback(self):
+        """End-to-end matchup through hle_rb_relay.c + hle_rb_link.c + hle_rb_net.c + net_relay.c
+        (tools/dev/rbrelaytest.c): two Online-mode rollback peers match up over a relay-only lobby,
+        upgrade to P2P during online_setup, complete RBN_MSG_HELLO and stream 180 frames of real
+        RBN_MSG_PADS directly over T_DIRECT; then a second matchup with one peer in Relay mode
+        completes the same 180-frame rollback fight cleanly over the relay."""
+        import subprocess
+        from test_net_client_v3 import ROOT
+        rb_exe = os.path.join(self.folder, 'rbrelaytest.exe' if os.name == 'nt' else 'rbrelaytest')
+        if not os.path.exists(rb_exe):
+            if os.name == 'nt':
+                import cc
+                cmd = [cc.CLANG, '/nologo', '/O1', *cc.LINK_FLAGS, *cc.CFLAGS,
+                       'tools/dev/rbrelaytest.c', 'runtime/hle_rb_relay.c', 'runtime/hle_rb_link.c', 'runtime/hle_rb_net.c',
+                       '/Fe' + rb_exe, '/link', *cc.LINK_OPTIONS]
+            else:
+                cmd = ['clang', '-O1', '-w', '-I', 'runtime/macos/include', '-I', 'runtime/linux/include', '-I', 'runtime',
+                       'tools/dev/rbrelaytest.c', 'runtime/hle_rb_relay.c', 'runtime/hle_rb_link.c', 'runtime/hle_rb_net.c',
+                       'runtime/linux/win32.c', '-lpthread', '-o', rb_exe]
+            r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+        def spawn_rb(lobby, name, p2p=None, stun1=None):
+            env = dict(SSBU_NET_DIRECT='0')
+            if p2p is not None:
+                env['SSBU_NET_P2P'] = '1' if p2p else '0'
+            if stun1 is not None:
+                env['SSBU_ONLINE_STUN'] = stun1
+                env['SSBU_ONLINE_STUN2'] = 'off'
+            g = Game(rb_exe, f'127.0.0.1:{lobby.port}', protocol=2, name=name, **env)
+            self.games.append(g)
+            g.join()
+            return g
+
+        # 1) Both Dragoon (default P2P on) -> real HELLO + 180 frames of RBN_MSG_PADS directly over P2P!
+        lobby = self.track(RelayOnlyLobby(proto=2))
+        stun = self.track(FakeStun())
+        p1 = spawn_rb(lobby, 'P1', stun1=f'127.0.0.1:{stun.port}')
+        p2 = spawn_rb(lobby, 'P2', stun1=f'127.0.0.1:{stun.port}')
+        self.assertEqual(p1.ask(f'online 0 {p2.ip}'), 'online 1 0')
+        self.assertEqual(p2.ask(f'online 1 {p1.ip}'), 'online 1 1')
+        # rbl_relay_online() automatically kicked off P2P side channel; wait until direct!
+        self.assertEqual(p1.ask(f'p2p_state 1 {NET_P2P_DIRECT} 5'), f'p2p_state {NET_P2P_DIRECT}', ''.join(p1.log))
+        self.assertEqual(p2.ask(f'p2p_state 0 {NET_P2P_DIRECT} 5'), f'p2p_state {NET_P2P_DIRECT}', ''.join(p2.log))
+
+        # Clear lobby counter; run full RBN_MSG_HELLO + 180 frames of RBN_MSG_PADS simultaneously!
+        lobby.clear_relayed()
+        p1.send('hello 5')
+        p2.send('hello 5')
+        self.assertEqual(p1.answer(8.0), 'hello OK 0', ''.join(p1.log))
+        self.assertEqual(p2.answer(8.0), 'hello OK 1', ''.join(p2.log))
+        p1.send('pads 180 5')
+        p2.send('pads 180 5')
+        r1, r2 = p1.answer(8.0), p2.answer(8.0)
+        self.assertTrue(r1.startswith('pads OK 180 0 '), f'P1: {r1}\n' + ''.join(p1.log))
+        self.assertTrue(r2.startswith('pads OK 180 0 '), f'P2: {r2}\n' + ''.join(p2.log))
+        # Every single HELLO + PADS packet went direct, ZERO touched the lobby relay!
+        s1 = list(map(int, p1.ask('stats').split()[1:]))
+        s2 = list(map(int, p2.ask('stats').split()[1:]))
+        self.assertGreater(s1[2], 10, f'P1 expected in_direct > 10, got stats {s1}')
+        self.assertGreater(s2[2], 10, f'P2 expected in_direct > 10, got stats {s2}')
+        self.assertEqual(s1[3], 0, f'P1 expected in_relayed == 0, got stats {s1}')
+        self.assertEqual(s2[3], 0, f'P2 expected in_relayed == 0, got stats {s2}')
+        non_dp2p = [p for p in lobby.relayed_copy() if not (len(p[4]) >= 5 and p[4][0] == 10 and p[4][1:5] == b'DP2P')]
+        self.assertEqual(len(non_dp2p), 0, f'Expected 0 relayed HELLO/PADS packets during fight, got {len(non_dp2p)}')
+
+        # 2) Mixed matchup: P1 (P2P on) vs P2 (Relay only) -> falls back to relay cleanly for all 180 frames!
+        lobby2 = self.track(RelayOnlyLobby(proto=2))
+        q1 = spawn_rb(lobby2, 'Q1', p2p=True, stun1=f'127.0.0.1:{stun.port}')
+        q2 = spawn_rb(lobby2, 'Q2', p2p=False, stun1=f'127.0.0.1:{stun.port}')
+        self.assertEqual(q1.ask(f'online 0 {q2.ip}'), 'online 1 0')
+        self.assertEqual(q2.ask(f'online 1 {q1.ip}'), 'online 1 1')
+        self.assertEqual(q1.ask(f'p2p_state 1 {NET_P2P_DECLINED} 3'), f'p2p_state {NET_P2P_DECLINED}', ''.join(q1.log))
+        q1.send('hello 5')
+        q2.send('hello 5')
+        self.assertEqual(q1.answer(8.0), 'hello OK 0', ''.join(q1.log))
+        self.assertEqual(q2.answer(8.0), 'hello OK 1', ''.join(q2.log))
+        q1.send('pads 180 5')
+        q2.send('pads 180 5')
+        self.assertTrue(q1.answer(8.0).startswith('pads OK 180 0 '))
+        self.assertTrue(q2.answer(8.0).startswith('pads OK 180 0 '))
+        sq1 = list(map(int, q1.ask('stats').split()[1:]))
+        sq2 = list(map(int, q2.ask('stats').split()[1:]))
+        self.assertEqual(sq1[2], 0)   # in_direct == 0
+        self.assertEqual(sq2[2], 0)   # in_direct == 0
+        self.assertGreater(sq1[3], 10)   # in_relayed > 10
+        self.assertGreater(sq2[3], 10)   # in_relayed > 10
 
 
 if __name__ == '__main__':

@@ -389,7 +389,7 @@ namespace OpenSmash.Launcher
                 new Setting { Key = "code", Label = "Lobby code", Text = true },
                 new Setting { Key = "server", Label = "Server", Text = true },
                 new Setting { Key = "direct", Label = "Direct connections", Values = new[] { "on", "off" }, Labels = new[] { "On", "Off" } },
-                new Setting { Key = "p2p", Label = "Match connection", Values = new[] { "relay", "p2p" }, Labels = new[] { "Relay", "P2P (Relay fallback)" } },
+                new Setting { Key = "p2p", Label = "Match connection", Values = new[] { "p2p", "relay" }, Labels = new[] { "P2P (Relay fallback)", "Relay" } },
                 // (display.ini net_ping, SSBU_NET_PING: each other player's ping and the input delay in an online rollback fight)
                 new Setting { Key = "net_ping", Label = "Ping in online fights", Values = new[] { "1", "0" }, Labels = new[] { "Shown, with the input delay", "Hidden" } },
                 // (v0.5.0, signed-in players only) what the launcher sends after a game: a crash's report, and the
@@ -2111,7 +2111,7 @@ namespace OpenSmash.Launcher
             _iniValues["direct"] = direct.StartsWith("off", StringComparison.OrdinalIgnoreCase) ? "off" : "on";
             string p2pFile = GameFolder.ConfigFile(_repo, "online_p2p.txt");
             string p2p = File.Exists(p2pFile) ? FirstLine(p2pFile) : SettingDefaults.OfFile("online_p2p.txt");
-            _iniValues["p2p"] = p2p.StartsWith("p2p", StringComparison.OrdinalIgnoreCase) || p2p.StartsWith("on", StringComparison.OrdinalIgnoreCase) || p2p.StartsWith("1", StringComparison.Ordinal) ? "p2p" : "relay";
+            _iniValues["p2p"] = p2p.StartsWith("relay", StringComparison.OrdinalIgnoreCase) || p2p.StartsWith("off", StringComparison.OrdinalIgnoreCase) || p2p.StartsWith("0", StringComparison.Ordinal) ? "relay" : "p2p";
             _iniValues["name"] = FirstLine(GameFolder.ConfigFile(_repo, "online_name.txt"));
             // (Europe, North America East or South America: "auto" shows as the region it plays on, written only when one is picked)
             _iniValues["region"] = OpenSmash.Core.OnlineSettings.RegionShown(_repo);
@@ -2362,7 +2362,7 @@ namespace OpenSmash.Launcher
             if (_changed.Contains("direct"))
                 SetFirstLine(GameFolder.ConfigFile(_repo, "online_direct.txt"), _iniValues.GetValueOrDefault("direct", "on"));
             if (_changed.Contains("p2p"))
-                SetFirstLine(GameFolder.ConfigFile(_repo, "online_p2p.txt"), _iniValues.GetValueOrDefault("p2p", "relay"));
+                SetFirstLine(GameFolder.ConfigFile(_repo, "online_p2p.txt"), _iniValues.GetValueOrDefault("p2p", "p2p"));
             try
             {
                 if (_changed.Contains("reports"))
