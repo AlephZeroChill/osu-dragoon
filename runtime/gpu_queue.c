@@ -219,8 +219,12 @@ static DWORD WINAPI gpu_thread(LPVOID unused) {
             }
         }
         __atomic_store_n(&done, done + 1, __ATOMIC_RELEASE);
+        int drained = done == queued && !j->hide;
         WakeAllConditionVariable(&progress);
         ReleaseSRWLockExclusive(&lock);
+        /* (Vulkan early-submit: kick recorded GPU work to the card as soon as the queue drains rather
+         * than leaving the GPU idle until vsync_thread calls present at the next refresh) */
+        if (drained) { extern void gfx_flush_hook(void); gfx_flush_hook(); }
     }
 }
 

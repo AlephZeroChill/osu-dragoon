@@ -140,7 +140,11 @@ def main(argv=None):
         refresh_plugins(folder)
     except (OSError, SystemExit, subprocess.CalledProcessError) as e:
         msg = e.strerror if isinstance(e, OSError) and e.strerror else str(e)
-        show(f"OpenSmash could not be put into {folder}: {msg}")
+        text = f"OpenSmash could not be put into {folder}: {msg}"
+        if update_only:
+            print(text, file=sys.stderr, flush=True)
+        else:
+            show(text)
         return 1
     if update_only:
         print(f"updated {changed} file(s) in {folder}", flush=True)

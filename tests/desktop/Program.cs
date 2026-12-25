@@ -343,6 +343,7 @@ try
     ChangeChecks.Controller(root);
     HdrChecks.Run(root,screenshot==null?null:Path.GetDirectoryName(screenshot));
     FinishedSetupChecks.Run(root,screenshot==null?null:Path.GetDirectoryName(screenshot));
+    DragoonUpdateChecks.Run(root);
     UpstreamChecks.Run(root);
     ThemeChecks.Run(root);
     ThemePresetChecks.Run(root);

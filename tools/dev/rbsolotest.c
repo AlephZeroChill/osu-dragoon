@@ -98,7 +98,7 @@ static int verbose;
 #define GO 100
 #define TOTAL 4000
 static int games, delay, fight_len = 3000, lockstep_only;
-static double way, jitter, loss;
+static double way, jitter, loss, catch_frame_ms;
 static u32 rs = 4711; static u32 rnd(void) { rs = rs * 1664525u + 1013904223u; return rs >> 8; }
 static u64 mix(u64 h, u64 v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); return h * 0xff51afd7ed558ccdull; }
 static u64 after[GAMES][TOTAL + 200]; static u32 ran[GAMES];
@@ -204,10 +204,21 @@ static void receive(void) {
         if (k->wire_len >= 16 && k->msg_id == 129) {
             u16 ack_next; memcpy(&ack_next, k->wire + 8, 2);
             if ((i16)(ack_next - ld16(st + 38728)) > 0) st16(st + 38728, ack_next);
-            if (k->wire[12] & 1) {   /* echo 0x82 ping back to sender with our own next ack */
+            if (k->wire[12] & 1) {   /* echo 0x82 ping back verbatim (as real Smash does: hdr+8 is sender's own ack_next) */
                 u8 pong[16]; memcpy(pong, k->wire, 16);
-                u16 my_next = ld16(SELF + 2); memcpy(pong + 8, &my_next, 2);
                 queue_wire_pkt(me, k->from, 130, pong, 16, 0);
+                /* DUP_PONGS=<n>: also send n delayed duplicate 0x82 echoes (+60, +160, +300 ms) without perturbing rnd()/last_due */
+                static int dup_pongs = -1;
+                if (dup_pongs < 0) { const char *e = getenv("DUP_PONGS"); dup_pongs = e && *e ? atoi(e) : 0; }
+                if (dup_pongs > 0 && npk > 0) {
+                    Pkt base = pk[npk - 1];
+                    for (int d = 1; d <= dup_pongs; d++) {
+                        if (npk == pk_cap) pk = realloc(pk, sizeof *pk * (size_t)(pk_cap = pk_cap ? 2 * pk_cap : 256));
+                        pk[npk] = base;
+                        pk[npk].at = base.at + 40.0 * d + 20.0 * d * d;
+                        npk++;
+                    }
+                }
             }
             u32 cnt = k->wire[11], off = 16;
             for (u32 j = 0; j < cnt && off + 18 <= k->wire_len; j++) {
@@ -426,6 +437,7 @@ static void pass(void) {   /* one turn of the main loop */
             u32 f = ld32(TOY + 8); waits[me]++;
             if (f > GO + 300 && f < (u32)(GO + fight_len)) fight_waits[me]++;
         }
+        if (solo && rb_fast > 0 && catch_frame_ms > 0) clock_now += catch_frame_ms;
         step();
     } while (solo && safe_point());
 }
@@ -437,6 +449,7 @@ int main(int argc, char **argv) {
     const char *mode = argv[7]; verbose = getenv("VERBOSE") != NULL;
     lockstep_only = !strcmp(mode, "lockstep"); bug_packets = !strcmp(mode, "packets"); bug_pads = !strcmp(mode, "pads");
     bug_checks = !strcmp(mode, "checks"); bug_end = !strcmp(mode, "end"); bug_sent_clock = !strcmp(mode, "sent_clock");
+    if (getenv("CATCH_FRAME_MS")) catch_frame_ms = atof(getenv("CATCH_FRAME_MS"));
     const double period[GAMES] = {1000.0 / 60 / (1 + (argc > 8 ? atof(argv[8]) : 0) / 100), 1000.0 / 60 * 1.0004, 1000.0 / 60 * 0.9998, 1000.0 / 60 * 1.0002};
     double next[GAMES] = {0, 7, 12, 4};
     if (getenv("SEED")) for (int i = 0; i < GAMES; i++) next[i] = rnd() % 200;
@@ -449,6 +462,7 @@ int main(int argc, char **argv) {
         if (clock_now > 200000) break;
         receive(); stretch = 0; pass();
         next[g] += period[g] + (g ? 0 : stretch);
+        while (catch_frame_ms > 0 && next[g] < clock_now) next[g] += period[g];
         {   static double next_stall = -1; static u32 sq = 12345;
             const char *st = getenv("STALLS"); double ev, ms;
             if (g == 1 && st && sscanf(st, "%lf:%lf", &ev, &ms) == 2 && ev > 0) {

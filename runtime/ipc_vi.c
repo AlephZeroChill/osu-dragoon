@@ -325,7 +325,7 @@ enum { DOUBLE_LATE_MOST = 6, DOUBLE_REST_MS = 5000, DOUBLE_DRAIN_MS = 1000 };
 static int double_turns, double_drain;   /* (under the queue's lock) */
 static volatile int double_now;           /* (this refresh: on, in a fight, not resting) */
 static u64 double_rest_until, double_late_from, double_drained_at, double_let_go, double_lates, double_rests, double_drains;
-static int double_late;
+static int double_late, double_prev_late;
 static int double_on(void) {
     static int on = -1;
     if (on < 0) {
@@ -366,11 +366,12 @@ static void double_refresh(void) {   /* (vsync thread, at a refresh, before its 
     int on = game_fight_on() && now >= double_rest_until && rt_refresh_mult <= 1 && !display_runahead();
     if (!on) {
         if (double_now) { double_now = 0; WakeAllConditionVariable(&queue.freed); }
+        double_prev_late = 0;
         return;
     }
     int newest = -1, let_go = 0, queued = 0;
     queue_lock();
-    if (!double_now) { double_turns = 0; double_now = 1; double_drained_at = 0; }
+    if (!double_now) { double_turns = 0; double_now = 1; double_drained_at = 0; double_late = 0; double_prev_late = 1; }
     for (int i = 0; i < SLOTS; i++) queued += queue.slots[i].state == QUEUED;
     for (int i = 0; i < SLOTS; i++)
         if (queue.slots[i].state == QUEUED && (newest < 0 || queue.slots[i].queued_at > queue.slots[newest].queued_at) && vi_slot_drawn(i)) newest = i;
@@ -386,11 +387,19 @@ static void double_refresh(void) {   /* (vsync thread, at a refresh, before its 
     if (let_go) { double_let_go += (u64)let_go; WakeAllConditionVariable(&queue.freed); kernel_signal_event(queue.buffer_event); }
     if (newest < 0) {   /* (none queued, or not drawn yet) */
         double_lates++;
-        if (now - double_late_from > 1000) { double_late_from = now; double_late = 0; }
-        if (++double_late >= DOUBLE_LATE_MOST) {
-            double_rest_until = now + DOUBLE_REST_MS; double_late = 0;
-            if (++double_rests <= 5) fprintf(stderr, "[display] SSBU_VI_DOUBLE: pictures come late, one waits again for %d s\n", DOUBLE_REST_MS / 1000);
+        /* Count distinct late episodes rather than every empty refresh during a single stall (e.g. a
+         * fight-start rollback save or shader/JIT hitch produces 6 consecutive empty refreshes, which
+         * otherwise tripped DOUBLE_REST_MS and added +16.7 ms of 3-buffer queuing for 5 full seconds). */
+        if (!double_prev_late) {
+            if (now - double_late_from > 1000) { double_late_from = now; double_late = 0; }
+            if (++double_late >= DOUBLE_LATE_MOST) {
+                double_rest_until = now + DOUBLE_REST_MS; double_late = 0;
+                if (++double_rests <= 5) fprintf(stderr, "[display] SSBU_VI_DOUBLE: pictures come late, one waits again for %d s\n", DOUBLE_REST_MS / 1000);
+            }
         }
+        double_prev_late = 1;
+    } else {
+        double_prev_late = 0;
     }
     static u64 said;
     if (now - said >= 30000) {
@@ -685,15 +694,18 @@ static int ll_hold_on(void) {
         v = !(e && *e == '0');
         net = !(n && *n == '0');
     }
-    int rb_net_fight_now(void);   /* (hle_rb_core.c) */
-    int now = v && (!rb_on || (net && rb_net_fight_now()));
-    if (now != said) {   /* (said at the first refresh, and at each change: a net fight's start and end) */
+    int rb_net_fight_now(void), game_fight_on(void);   /* (hle_rb_core.c, hle_fight_test.c) */
+    int in_net = rb_net_fight_now();
+    int now = v && !display_runahead() && (!rb_on || (in_net ? net : game_fight_on()));
+    if (now != said) {   /* (said at the first refresh, and at each change: a fight's start and end) */
         said = now;
-        fprintf(stderr, "[display] low_latency: %s\n", now ? (rb_on ? "the game's next frame starts at the held signal (its buffer held too; a net fight)"
-                                                                : "the game's next frame starts at the held signal (its buffer held too)")
+        fprintf(stderr, "[display] low_latency: %s\n", now ? (rb_on ? (in_net ? "the game's next frame starts at the held signal (its buffer held too; a net fight)"
+                                                                             : "the game's next frame starts at the held signal (its buffer held too; offline fight)")
+                                                                   : "the game's next frame starts at the held signal (its buffer held too)")
                                                       : !v ? "the signal only (SSBU_LOW_LATENCY_HOLD=0)"
-                                                      : !net ? "the signal only (savestates on; SSBU_LOW_LATENCY_HOLD_NET=0)"
-                                                      : "the signal only (savestates on: run-ahead, or not in a net fight)");
+                                                      : display_runahead() ? "the signal only (run-ahead)"
+                                                      : in_net && !net ? "the signal only (savestates on; SSBU_LOW_LATENCY_HOLD_NET=0)"
+                                                      : "the signal only (savestates on: not in a fight)");
     }
     return now;
 }

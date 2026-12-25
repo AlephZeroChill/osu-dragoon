@@ -81,7 +81,7 @@ extern u64 gfx_stat_clears, gfx_stat_presented, gfx_stat_blits;   /* (gpu_d3d11.
     X(GetPhysicalDeviceFeatures2)
 #define VK_DEVICE_FUNCS(X) X(GetDeviceQueue) X(DeviceWaitIdle) X(QueueSubmit) X(QueueWaitIdle) \
     X(CreateCommandPool) X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) X(ResetCommandBuffer) \
-    X(CreateFence) X(WaitForFences) X(ResetFences) X(CreateSemaphore) X(DestroySemaphore) \
+    X(CreateFence) X(WaitForFences) X(GetFenceStatus) X(ResetFences) X(CreateSemaphore) X(DestroySemaphore) \
     X(CreateImage) X(DestroyImage) X(GetImageMemoryRequirements) X(BindImageMemory) \
     X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) X(BindBufferMemory) \
     X(AllocateMemory) X(FreeMemory) X(MapMemory) X(UnmapMemory) \
@@ -258,16 +258,19 @@ static VkImage make_image(const VkImageCreateInfo *ici, Alloc *a) {
  * parameters), its buffer views and descriptor sets: all of it taken again once the GPU is done with
  * the frame. */
 #define MAX_FRAMES 3
+#define MAX_SUB 8
 #define BLOCK_SIZE (32ull << 20)
 #define MAX_BLOCKS 64
 #define MAX_POOLS 64
 typedef struct Grave { VkImage image; VkBuffer buffer; VkImageView view; Alloc alloc; VkBufferView bview; } Grave;
 typedef struct Block { VkBuffer buf; VkDeviceMemory mem; u8 *map; VkDeviceSize size, used; } Block;
 typedef struct Frame {
-    VkCommandBuffer cmd;
-    VkFence done;
+    VkCommandBuffer cmds[MAX_SUB];
+    VkFence fences[MAX_SUB];
+    VkCommandBuffer cmd;          /* active command buffer: cmds[nsub] while recording */
     VkSemaphore acquired;
-    int recording, submitted;
+    int recording, in_frame;
+    u32 nsub;                     /* submissions sent in this slot (0..MAX_SUB), each with fences[k] */
     Grave *graves;   /* released once this frame's work is done */
     u32 ngraves, graves_cap;
     Block blocks[MAX_BLOCKS];
@@ -276,11 +279,12 @@ typedef struct Frame {
     u32 nviews, views_cap;
     VkDescriptorPool pools[MAX_POOLS];
     u32 npools, pool_at;
-    u64 serial;   /* (frames begun before it, and it) */
+    u64 serial;      /* (frames begun before it, and it: upload / descriptor lifetime) */
+    u64 cmd_serial;  /* (command buffers begun before it, and it: bound pipeline / dynamic state) */
 } Frame;
 static Frame frames[MAX_FRAMES];
 static u32 nframes = 2, frame_at;
-static u64 frame_serial;
+static u64 frame_serial, cmd_serial_seq;
 static VkCommandPool pool;
 
 static u64 vk_stat_draws, vk_stat_drawn, vk_stat_skip_shader, vk_stat_skip_target, vk_stat_skip_topology, vk_stat_skip_other;
@@ -472,9 +476,12 @@ static VkQueryPool ft_pool;
 static double ft_period;   /* (ns a tick) */
 static u64 ft_mask = ~0ull;   /* (the queue's timestampValidBits) */
 static u32 ft_bits = 64;
-static u8 ft_written[MAX_FRAMES], ft_present[MAX_FRAMES];
+static u8 ft_written[MAX_FRAMES][MAX_SUB], ft_present[MAX_FRAMES];
 static long long ft_submit_qpc[MAX_FRAMES];
-static double ft_sum[MAX_FRAMES];   /* (the slot's frame's parts so far: flush_wait's stay in the slot) */
+static double ft_sum[MAX_FRAMES];   /* (the slot's frame's parts so far: early submits + present) */
+static u64 vk_stat_early_submits, vk_stat_early_done_at_present, vk_stat_early_pending_at_present;
+static double ft_pres_sum;
+static u64 ft_pres_n;
 static PFN_vkGetCalibratedTimestampsEXT ft_calibrate;
 #ifdef _WIN32
 static u64 ft_cal_gpu;
@@ -482,22 +489,22 @@ static long long ft_cal_qpc, ft_qpc_freq;
 static u32 ft_cal_age;
 #endif
 static void ft_begin(Frame *f) {
-    if (!ft_pool) return;
-    u32 slot = (u32)(f - frames);
-    vkCmdResetQueryPool(f->cmd, ft_pool, slot * 2, 2);
-    vkCmdWriteTimestamp(f->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ft_pool, slot * 2);
-    ft_written[slot] = 1;
-    ft_present[slot] = 0;
+    if (!ft_pool || f->nsub >= MAX_SUB) return;
+    u32 slot = (u32)(f - frames), q = (slot * MAX_SUB + f->nsub) * 2;
+    vkCmdResetQueryPool(f->cmd, ft_pool, q, 2);
+    vkCmdWriteTimestamp(f->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ft_pool, q);
+    ft_written[slot][f->nsub] = 1;
 }
-static void ft_end(Frame *f) {   /* (submit: its last command) */
-    if (!ft_pool) return;
-    u32 slot = (u32)(f - frames);
-    if (ft_written[slot] != 1) return;
-    vkCmdWriteTimestamp(f->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ft_pool, slot * 2 + 1);
-    ft_written[slot] = 2;
-#ifdef _WIN32
-    LARGE_INTEGER q; QueryPerformanceCounter(&q); ft_submit_qpc[slot] = q.QuadPart;
-#endif
+static void ft_end(Frame *f, int is_present) {   /* (submit_sub: its last command) */
+    if (!ft_pool || f->nsub >= MAX_SUB) return;
+    u32 slot = (u32)(f - frames), q = (slot * MAX_SUB + f->nsub) * 2;
+    if (ft_written[slot][f->nsub] != 1) return;
+    vkCmdWriteTimestamp(f->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ft_pool, q + 1);
+    ft_written[slot][f->nsub] = 2;
+    if (is_present) {
+        ft_present[slot] = 1;
+        LARGE_INTEGER now; QueryPerformanceCounter(&now); ft_submit_qpc[slot] = now.QuadPart;
+    }
 }
 static long long ft_end_qpc(u64 end) {   /* (the GPU's tick on the performance counter's clock; 0: not known) */
 #ifdef _WIN32
@@ -517,56 +524,85 @@ static long long ft_end_qpc(u64 end) {   /* (the GPU's tick on the performance c
     return 0;
 #endif
 }
-static void ft_read(Frame *f) {   /* (cmd(), the slot's fence waited for) */
+static void ft_read(Frame *f, u32 count, int emit) {   /* (cmd() / flush_wait(), once fences waited for) */
     if (!ft_pool) return;
     u32 slot = (u32)(f - frames);
-    if (ft_written[slot] != 2) { ft_written[slot] = 0; return; }
-    ft_written[slot] = 0;
-    u64 r[4];   /* (begin, its availability, end, its availability) */
-    if (vkGetQueryPoolResults(device, ft_pool, slot * 2, 2, sizeof r, r, 2 * sizeof *r, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != VK_SUCCESS ||
-        !r[1] || !r[3]) { ft_sum[slot] = 0; return; }   /* (the frame untimed) */
-    u64 t0 = r[0] & ft_mask, t1 = r[2] & ft_mask;
-    ft_sum[slot] += (double)((t1 - t0) & ft_mask) * ft_period / 1e6;
-    if (!ft_present[slot]) return;
-    gpu_frame_time_push(ft_sum[slot], ft_submit_qpc[slot], ft_end_qpc(t1));
+    u64 last_t1 = 0;
+    double last_ms = 0;
+    int have_t1 = 0;
+    for (u32 k = 0; k < count && k < MAX_SUB; k++) {
+        if (ft_written[slot][k] != 2) { ft_written[slot][k] = 0; continue; }
+        ft_written[slot][k] = 0;
+        u64 r[4];
+        u32 q = (slot * MAX_SUB + k) * 2;
+        if (vkGetQueryPoolResults(device, ft_pool, q, 2, sizeof r, r, 2 * sizeof *r, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != VK_SUCCESS ||
+            !r[1] || !r[3]) continue;
+        u64 t0 = r[0] & ft_mask, t1 = r[2] & ft_mask;
+        double part = (double)((t1 - t0) & ft_mask) * ft_period / 1e6;
+        ft_sum[slot] += part;
+        last_t1 = t1;
+        last_ms = part;
+        have_t1 = 1;
+    }
+    if (!emit || !ft_present[slot]) return;
+    if (have_t1) { ft_pres_sum += last_ms; ft_pres_n++; }
+    gpu_frame_time_push(ft_sum[slot], ft_submit_qpc[slot], have_t1 ? ft_end_qpc(last_t1) : 0);
     ft_sum[slot] = 0;
+    ft_present[slot] = 0;
 }
-static void ft_forget(Frame *f) { u32 slot = (u32)(f - frames); ft_written[slot] = 0; ft_sum[slot] = 0; }   /* (a part left behind in a slot: a new swap chain) */
+static void ft_forget(Frame *f) {
+    u32 slot = (u32)(f - frames);
+    memset(ft_written[slot], 0, sizeof ft_written[slot]);
+    ft_present[slot] = 0;
+    ft_sum[slot] = 0;
+}   /* (a part left behind in a slot: a new swap chain) */
 
 /* The frame's command buffer, begun the first time it is asked for (after the GPU is done with the
  * slot's previous work, whose graves, upload memory, views and descriptor sets are then taken back). */
 static VkCommandBuffer cmd(void) {
     Frame *f = &frames[frame_at];
     if (f->recording) return f->cmd;
-    if (f->submitted) {
+    if (!f->in_frame) {
+        if (f->nsub > 0) {
+            u64 t0 = rt_clock_ns();
+            check(vkWaitForFences(device, f->nsub, f->fences, VK_TRUE, UINT64_MAX), "waiting for a frame");
+            vk_ns_wait += rt_clock_ns() - t0;
+            gpu_time_read(f, (rt_clock_ns() - t0) / 1e6);
+            ft_read(f, f->nsub, 1);
+            f->nsub = 0;
+        }
+        for (u32 i = 0; i < f->nviews; i++) vkDestroyBufferView(device, f->views[i], NULL);
+        f->nviews = 0;
+        for (u32 i = 0; i < f->ngraves; i++) {
+            Grave *g = &f->graves[i];
+            if (g->view) vkDestroyImageView(device, g->view, NULL);
+            if (g->bview) vkDestroyBufferView(device, g->bview, NULL);
+            if (g->image) vkDestroyImage(device, g->image, NULL);
+            if (g->buffer) vkDestroyBuffer(device, g->buffer, NULL);
+            dev_free(&g->alloc);
+        }
+        f->ngraves = 0;
+        for (u32 i = 0; i < f->nblocks; i++) f->blocks[i].used = 0;
+        slabs_rewind(frame_at);
+        for (u32 i = 0; i < f->npools; i++) vkResetDescriptorPool(device, f->pools[i], 0);
+        f->pool_at = 0;
+        f->serial = ++frame_serial;
+        f->in_frame = 1;
+    }
+    if (f->nsub >= MAX_SUB) {
         u64 t0 = rt_clock_ns();
-        check(vkWaitForFences(device, 1, &f->done, VK_TRUE, UINT64_MAX), "waiting for a frame");
+        check(vkWaitForFences(device, f->nsub, f->fences, VK_TRUE, UINT64_MAX), "waiting for a frame");
         vk_ns_wait += rt_clock_ns() - t0;
-        f->submitted = 0;
-        gpu_time_read(f, (rt_clock_ns() - t0) / 1e6);
-        ft_read(f);
+        ft_read(f, f->nsub, 0);
+        f->nsub = 0;
     }
-    for (u32 i = 0; i < f->nviews; i++) vkDestroyBufferView(device, f->views[i], NULL);
-    f->nviews = 0;
-    for (u32 i = 0; i < f->ngraves; i++) {
-        Grave *g = &f->graves[i];
-        if (g->view) vkDestroyImageView(device, g->view, NULL);
-        if (g->bview) vkDestroyBufferView(device, g->bview, NULL);
-        if (g->image) vkDestroyImage(device, g->image, NULL);
-        if (g->buffer) vkDestroyBuffer(device, g->buffer, NULL);
-        dev_free(&g->alloc);
-    }
-    f->ngraves = 0;
-    for (u32 i = 0; i < f->nblocks; i++) f->blocks[i].used = 0;
-    slabs_rewind(frame_at);
-    for (u32 i = 0; i < f->npools; i++) vkResetDescriptorPool(device, f->pools[i], 0);
-    f->pool_at = 0;
-    f->serial = ++frame_serial;
+    f->cmd = f->cmds[f->nsub];
     vkResetCommandBuffer(f->cmd, 0);
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL};
     check(vkBeginCommandBuffer(f->cmd, &bi), "starting a frame's commands");
     f->recording = 1;
-    gpu_time_begin(f);
+    f->cmd_serial = ++cmd_serial_seq;
+    if (f->nsub == 0) gpu_time_begin(f);
     ft_begin(f);
     return f->cmd;
 }
@@ -1407,24 +1443,43 @@ static const char *capture_path(char *path, size_t size) {
 }
 
 /* ---- frames shown ------------------------------------------------------------------------------- */
-static void submit(VkSemaphore wait, VkSemaphore signal) {
+static int vk_early_submit_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("SSBU_VK_EARLY_SUBMIT");
+        on = !(e && *e == '0');
+    }
+    return on;
+}
+static void submit_sub(VkSemaphore wait, VkSemaphore signal, int is_present) {
     Frame *f = &frames[frame_at];
     end_rendering();
     if (!f->recording) cmd();
-    gpu_time_mark(f, f->cmd, 1);
-    ft_end(f);
+    if (is_present) gpu_time_mark(f, f->cmd, 1);
+    ft_end(f, is_present);
     check(vkEndCommandBuffer(f->cmd), "ending a frame's commands");
     f->recording = 0;
-    vkResetFences(device, 1, &f->done);
+    VkFence fence = f->fences[f->nsub];
+    vkResetFences(device, 1, &fence);
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, wait ? 1u : 0u, &wait, &stage, 1, &f->cmd, signal ? 1u : 0u, &signal};
-    check(vkQueueSubmit(queue, 1, &si, f->done), "submitting a frame");
-    f->submitted = 1;
+    check(vkQueueSubmit(queue, 1, &si, fence), "submitting a frame");
+    f->nsub++;
+}
+static int vk_gated;   /* (the first present's shader loading done: what is made from here on is made during play) */
+static void vk_flush_early(void) {
+    if (!vk_early_submit_on() || !vk_gated || gpu_time_on()) return;
+    enter();
+    Frame *f = &frames[frame_at];
+    if (f->recording && f->nsub < MAX_SUB - 2) {
+        submit_sub(VK_NULL_HANDLE, VK_NULL_HANDLE, 0);
+        vk_stat_early_submits++;
+    }
+    leave();
 }
 
 static void pipeline_cache_tick(void);
 static void vk_warm_gate(void);   /* (the shader loading at the first present) */
-static int vk_gated;   /* (the first present's shader loading done: what is made from here on is made during play) */
 static void residents_retire(void);
 static void vk_present_(u64 guest, u32 width, u32 height);
 static void trial_passed(void);
@@ -1459,10 +1514,20 @@ static void vk_present_(u64 guest, u32 width, u32 height) {
     if (swapchain && wanted_mode() != present_mode) recreate = 1;
     if (recreate) {
         /* (the frame's work so far goes first: making a swap chain waits for the GPU) */
-        if (frames[frame_at].recording) { submit(VK_NULL_HANDLE, VK_NULL_HANDLE); ft_forget(&frames[frame_at]); frame_at = (frame_at + 1) % nframes; }
+        if (frames[frame_at].recording) submit_sub(VK_NULL_HANDLE, VK_NULL_HANDLE, 0);
+        if (frames[frame_at].in_frame) { ft_forget(&frames[frame_at]); frames[frame_at].in_frame = 0; frame_at = (frame_at + 1) % nframes; }
         make_swapchain();
     }
     Frame *f = &frames[frame_at];
+    if (f->nsub > 0) {   /* (non-blocking check: did early-submitted game work already finish before this refresh?) */
+        int all_done = 1;
+        for (u32 k = 0; k < f->nsub; k++) if (vkGetFenceStatus(device, f->fences[k]) != VK_SUCCESS) { all_done = 0; break; }
+        if (all_done) vk_stat_early_done_at_present++;
+        else vk_stat_early_pending_at_present++;
+    }
+    /* (submit any remaining game draws before vkAcquireNextImageKHR so f->acquired only gates the final compose/copy) */
+    if (vk_early_submit_on() && vk_gated && !gpu_time_on() && f->recording && f->nsub < MAX_SUB - 1)
+        submit_sub(VK_NULL_HANDLE, VK_NULL_HANDLE, 0);
     VkCommandBuffer c = outside();
     uint32_t index = 0;
     VkResult ar = swapchain ? vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, f->acquired, VK_NULL_HANDLE, &index) : VK_ERROR_OUT_OF_DATE_KHR;
@@ -1542,8 +1607,7 @@ static void vk_present_(u64 guest, u32 width, u32 height) {
             vkCmdBlitImage(c, src->image, VK_IMAGE_LAYOUT_GENERAL, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_LINEAR);
         }
         image_layout(c, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-        submit(f->acquired, swap_ready[index]);
-        if (ft_pool) ft_present[f - frames] = 1;
+        submit_sub(f->acquired, swap_ready[index], 1);
         VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, NULL, 1, &swap_ready[index], 1, &swapchain, &index, NULL};
         static int gated;
         if (!gated) {   /* (the first present: the warm start's pipelines made first, vk_warm_gate) */
@@ -1559,14 +1623,14 @@ static void vk_present_(u64 guest, u32 width, u32 height) {
         if ((pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR) && !shown++) display_show_window();
     } else {
         vk_stat_presents_skipped++;
-        submit(VK_NULL_HANDLE, VK_NULL_HANDLE);
-        if (ft_pool) ft_present[f - frames] = 1;
+        submit_sub(VK_NULL_HANDLE, VK_NULL_HANDLE, 1);
         if (!shown) display_show_window();   /* (a window with no size yet: shown, so it gets one) */
     }
     if (nshots) {
-        check(vkWaitForFences(device, 1, &f->done, VK_TRUE, UINT64_MAX), "waiting for a picture");
+        check(vkWaitForFences(device, f->nsub, f->fences, VK_TRUE, UINT64_MAX), "waiting for a picture");
         for (int i = 0; i < nshots; i++) readback_save(&shot[i]);
     }
+    f->in_frame = 0;
     frame_at = (frame_at + 1) % nframes;
     /* A new picture shape (gpu_display.c, display_aspect_take): the 16:9-shaped targets made again at its width.
      * A new render scale (menu, window size; never inside an online fight, where a hitch is both players'):
@@ -2119,14 +2183,15 @@ static Resident *input_buffer(u64 va, u64 size) {
 
 /* The frame's work so far submitted and waited for (results to read back: learning, flushes). The
  * frame's upload memory may be read until cmd() begins again. */
-static void submit(VkSemaphore wait, VkSemaphore signal);
 static void flush_wait(void) {
     Frame *f = &frames[frame_at];
-    if (!f->recording) return;
-    submit(VK_NULL_HANDLE, VK_NULL_HANDLE);
+    if (f->recording) submit_sub(VK_NULL_HANDLE, VK_NULL_HANDLE, 0);
+    if (!f->nsub) return;
     u64 t0 = rt_clock_ns();
-    check(vkWaitForFences(device, 1, &f->done, VK_TRUE, UINT64_MAX), "waiting for results");
+    check(vkWaitForFences(device, f->nsub, f->fences, VK_TRUE, UINT64_MAX), "waiting for results");
     vk_ns_wait += rt_clock_ns() - t0;
+    ft_read(f, f->nsub, 0);
+    f->nsub = 0;
     vk_stat_flushes++;
 }
 
@@ -6125,7 +6190,7 @@ static void vk_draw_(const u32 *regs, const CbBinding cb[STAGES][18], int indexe
         vk_stat_passes++;
     }
     /* (state the command buffer already has is not set again: bound) */
-    if (bound.serial != frames[frame_at].serial) { memset(&bound, 0, sizeof bound); bound.serial = frames[frame_at].serial; }
+    if (bound.serial != frames[frame_at].cmd_serial) { memset(&bound, 0, sizeof bound); bound.serial = frames[frame_at].cmd_serial; }
     if (bound.pipe != pipe) { vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); bound.pipe = pipe; }
     uint32_t dyn_off[2] = {(uint32_t)poff, (uint32_t)poff};
     if (!bound.have || !memo_on() || bound.sets[0] != sets[0] || bound.poff != (u32)poff || (ps && bound.sets[1] != sets[1])) {
@@ -6987,6 +7052,12 @@ static void vk_status_lines(void) {
             vk_stat_residents_made, vk_stat_resident_refills, vk_stat_residents_retired, vk_stat_resident_copies, vk_stat_resident_flushed,
             vk_stat_learned, vk_stat_flushes, vk_ns_draw / 1e9, vk_ns_dispatch / 1e9, vk_ns_present / 1e9, vk_ns_wait / 1e9,
             vk_stat_local_blocks);
+    if (ft_pres_n) {
+        fprintf(stderr, "[status] vulkan early-submit: %llu early submits; at present: %llu already done on GPU, %llu still in flight; present-submit GPU avg %.2f ms (%llu frames)\n",
+                (unsigned long long)vk_stat_early_submits, (unsigned long long)vk_stat_early_done_at_present,
+                (unsigned long long)vk_stat_early_pending_at_present, ft_pres_sum / (double)ft_pres_n, (unsigned long long)ft_pres_n);
+        ft_pres_sum = 0; ft_pres_n = 0;
+    }
     present_spacing_report();
     {
         char said[300];
@@ -7140,6 +7211,7 @@ static const GfxBackend VULKAN = {
     .stream_wrote = vk_stream_wrote,
     .guest_wrote = vk_wrote,
     .stream_end = vk_stream_end,
+    .flush = vk_flush_early,
     .gpu_unmapped = vk_gpu_unmapped,
     .guest_unmapped = vk_guest_unmapped,
     .draw_logging = vk_draw_logging,
@@ -7284,12 +7356,13 @@ static const GfxBackend *start_undo(void) {
 #endif
         pool = VK_NULL_HANDLE;
         for (u32 i = 0; i < MAX_FRAMES; i++) {
-            if (frames[i].done) vkDestroyFence(device, frames[i].done, NULL);
+            for (u32 k = 0; k < MAX_SUB; k++) if (frames[i].fences[k]) vkDestroyFence(device, frames[i].fences[k], NULL);
             if (frames[i].acquired) vkDestroySemaphore(device, frames[i].acquired, NULL);
         }
         memset(frames, 0, sizeof frames);
         frame_at = 0;
         frame_serial = 0;
+        cmd_serial_seq = 0;
         if (default_sampler) vkDestroySampler(device, default_sampler, NULL);
         if (default_compare) vkDestroySampler(device, default_compare, NULL);
         default_sampler = default_compare = VK_NULL_HANDLE;
@@ -7672,17 +7745,24 @@ static const GfxBackend *start_backend(char *why, size_t size, int automatic) {
     VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, queue_family};
     if (vkCreateCommandPool(device, &pci, NULL, &pool) != VK_SUCCESS) { snprintf(why, size, "%s: no command pool", card); return start_undo(); }
     for (u32 i = 0; i < MAX_FRAMES; i++) {
-        VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+        VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, MAX_SUB};
         VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0};
         VkSemaphoreCreateInfo sem = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, NULL, 0};
-        if (vkAllocateCommandBuffers(device, &cai, &frames[i].cmd) != VK_SUCCESS || vkCreateFence(device, &fci, NULL, &frames[i].done) != VK_SUCCESS ||
+        if (vkAllocateCommandBuffers(device, &cai, frames[i].cmds) != VK_SUCCESS ||
             vkCreateSemaphore(device, &sem, NULL, &frames[i].acquired) != VK_SUCCESS) {
             snprintf(why, size, "%s: cannot make the frames' command buffers", card);
             return start_undo();
         }
+        frames[i].cmd = frames[i].cmds[0];
+        for (u32 k = 0; k < MAX_SUB; k++) {
+            if (vkCreateFence(device, &fci, NULL, &frames[i].fences[k]) != VK_SUCCESS) {
+                snprintf(why, size, "%s: cannot make the frames' fences", card);
+                return start_undo();
+            }
+        }
     }
     if (gpu_timestamps_on() && timestamp_bits && limits.timestampPeriod > 0) {   /* (the GPU's time per frame, ft_begin) */
-        VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_TIMESTAMP, MAX_FRAMES * 2, 0};
+        VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_TIMESTAMP, MAX_FRAMES * MAX_SUB * 2, 0};
         if (vkCreateQueryPool(device, &qi, NULL, &ft_pool) != VK_SUCCESS) ft_pool = VK_NULL_HANDLE;
         ft_period = limits.timestampPeriod;
         ft_bits = timestamp_bits;

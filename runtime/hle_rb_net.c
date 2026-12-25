@@ -149,6 +149,25 @@ uint32_t rbn_confirmed(void) {
     for (int p = 0; p < nplayers; p++) if (p != local_player && known_up_to(p) < c) c = known_up_to(p);
     return c;
 }
+int rbn_pads_kept(uint32_t first) {
+    if (!first) return 0;
+    if (local_newest >= first) {
+        if (local_newest - first >= RBN_RING) return 0;
+        for (uint32_t f = first; f <= local_newest; f++) if (local_at[f & MASK] != f) return 0;
+    }
+    for (int p = 0; p < nplayers; p++) {
+        if (p == local_player) continue;
+        const Remote *r = &remote[p];
+        if (r->gone_none) continue;
+        uint32_t end = r->newest;
+        if (r->gone && r->gone < end) end = r->gone;
+        if (end >= first) {
+            if (end - first >= RBN_RING) return 0;
+            for (uint32_t f = first; f <= end; f++) if (r->at[f & MASK] != f) return 0;
+        }
+    }
+    return 1;
+}
 /* SSBU_RB_MAXBACK=<n> (1..16): how far past a peer's newest pad the game runs before it waits (default RBN_MAX_BACK) */
 int rbn_max_back(void) {
     static int max_back = -1;
@@ -300,12 +319,12 @@ int rbn_auto_v5_delay(long eff_us, int bump, int old) {
     return old > d ? old : d;
 }
 int rbn_own_auto_delay(double rtt_ms) {
-    if (rtt_ms < 0) return 3;
+    if (rtt_ms < 0) return 2;
     const double frame = 1001.0 / 60;
     double in_game = rtt_ms + frame;
     int d = in_game < 90 ? 1 : in_game < 140 ? 2 : in_game < 190 ? 3 : 4;
     while (d < 8 && in_game / (2 * frame) - 0.5 - d > 3) d++;   /* (a steady link rolls back about trip / 2 frames - 0.5 - d) */
-    return d + 1;   /* (its engines' frame: the picture is shown a frame sooner than the rule was made for) */
+    return d;
 }
 int rbn_hello_parse(const uint8_t *b, size_t len, RbnHello *h) {
     /* (a version 1 hello, 16 bytes, is read far enough to say which version the other game speaks) */
