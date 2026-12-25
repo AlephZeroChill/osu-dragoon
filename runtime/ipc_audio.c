@@ -707,11 +707,13 @@ void audio_rb_load(const void *p) {
     audio.nreleased = s->nreleased;
     u64 dropped = 0, skip = 0;
     if (splice && s->wpos && audio.wpos - audio.skip >= s->wpos) {   /* (the mixer now at or past where it was at the save) */
-        /* When a deep rollback puts s->wpos behind or within half a lead of playback, keep up to
-         * one lead (~20 ms) queued ahead of rpos so the output device does not run dry during the
-         * catch-up. The re-mixed audio skips up to `cut`, keeping `wpos - skip == s->wpos` exact. */
+        /* When a deep rollback catch-up (not offline run-ahead) puts s->wpos behind or within half
+         * a lead of playback, keep up to one lead (~20 ms) queued ahead of rpos so the output device
+         * does not run dry during the catch-up. The re-mixed audio skips up to `cut`, keeping
+         * `wpos - skip == s->wpos` exact. */
+        int rb_vi_catchup(void);
         u64 floor = audio.rpos;
-        if (s->wpos < audio.rpos + audio.lead / 2) {
+        if (rb_vi_catchup() && s->wpos < audio.rpos + audio.lead / 2) {
             floor = audio.rpos + audio.lead;
             if (floor > audio.wpos) floor = audio.wpos;
         }
@@ -721,6 +723,7 @@ void audio_rb_load(const void *p) {
         audio.skip = skip;
         splice_loads++; splice_dropped += dropped; splice_skipped += skip;
     }
+    release_due();
     LeaveCriticalSection(&audio.lock);
     if (splice_loads && (splice_loads <= 3 || splice_loads % 200 == 0))
         fprintf(stderr, "[audio] rollback %lld: %.1f ms of sound queued since the save dropped, %.1f ms already heard left out of the run again "
