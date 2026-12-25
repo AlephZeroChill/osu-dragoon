@@ -997,7 +997,7 @@ void net_rb_counts(NetRbCounts *out) {
 #define GUESSES 16        /* ports guessed when a router hands them out in turn: those between its two, then its next ones */
 #define GUESS_SPAN 64     /* ...two ports this close (the lobby's and the PROBE's) say it does */
 #define GUESS_BUDGET 160  /* hellos to guessed ports, at most, per player and punching */
-#define CANDS (3 + 1 + GUESSES)
+#define CANDS (4 + 1 + GUESSES)   /* up to 4 lobby/addr base candidates + 1 learnt + GUESSES */
 enum { P_PUNCHING, P_DIRECT, P_RELAYED };
 enum { C_PUBLIC, C_LAN, C_PORT, C_LEARNT, C_GUESS };   /* where a candidate comes from */
 typedef struct Candidate {   /* an address a player may be reached at */
@@ -1240,6 +1240,21 @@ static void add_cand(Peer *q, u32 ip, u16 port_, int kind) {   /* (host order) o
     k->kind = kind;
 }
 
+static void remap_via(Peer *dst, const Peer *old, u64 t) {
+    if (dst->state != P_DIRECT) return;
+    if (old->via < 0 || old->via >= old->ncand) { dst->state = P_PUNCHING; dst->via = 0; dst->t0 = dst->next_hello = t; dst->guessed = 0; return; }
+    const Candidate *want = &old->cand[old->via];
+    for (int c = 0; c < dst->ncand; c++) {
+        if (same_addr(&dst->cand[c].at, &want->at)) { dst->via = c; return; }
+    }
+    if (dst->ncand < CANDS) {
+        dst->via = dst->ncand;
+        dst->cand[dst->ncand++] = *want;
+        return;
+    }
+    dst->state = P_PUNCHING; dst->via = 0; dst->t0 = dst->next_hello = t; dst->guessed = 0;
+}
+
 /* A PEERS from the lobby: the room's players now. One already known (same addresses, same secret)
  * keeps its path; a new one, or one at a new address, is punched to. */
 static void read_peers(const u8 *p, int n) {
@@ -1303,6 +1318,7 @@ static void read_peers(const u8 *p, int n) {
                 memcpy(q->cand, old->cand, sizeof q->cand[0] * (size_t)q->nlob);   /* (its hellos' nonces kept) */
                 for (int c = q->nlob; c < old->ncand; c++)                         /* (and the address learnt, if any) */
                     if (old->cand[c].kind == C_LEARNT && q->ncand < CANDS) q->cand[q->ncand++] = old->cand[c];
+                remap_via(q, old, t);
                 if (q->state != P_DIRECT) {   /* (more to try: punching again, the guesses' budget anew) */
                     q->state = P_PUNCHING;
                     q->t0 = t;
@@ -1653,6 +1669,7 @@ static void p2p_apply_addr_locked(P2pEntry *e, u32 pub_ip, u16 pub_port, u16 pub
             memcpy(fresh.cand, old.cand, sizeof fresh.cand[0] * (size_t)fresh.nlob);
             for (int c = fresh.nlob; c < old.ncand; c++)
                 if (old.cand[c].kind == C_LEARNT && fresh.ncand < CANDS) fresh.cand[fresh.ncand++] = old.cand[c];
+            remap_via(&fresh, &old, t);
             if (fresh.state != P_DIRECT) { fresh.state = P_PUNCHING; fresh.t0 = fresh.next_hello = t; fresh.guessed = 0; }
         }
     } else if (fresh.introduced) {

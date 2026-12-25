@@ -763,7 +763,7 @@ static int mk_load(int beside, u64 gmark, int age, void (*const *host)(void *), 
         mk_direct = 1;
         mk_new = !mk_kept;
         mk_later = mk_several = 0;
-        if (with < 0) mk_epoch++;   /* (`noted` says nothing) */
+        if (with < 0) { mk_epoch++; mk_noted_in = NULL; }   /* (`noted` says nothing; invalidate stale pointer) */
         mk_shares();
         if (with >= 0) { mk_record = slot_undo(with); mk_first(mk_kept ? mk_kept_part : mk_record_part, (mk_record->bn + MK_BATCH - 1) / MK_BATCH); }
         mk_with(host, nhost, arg);

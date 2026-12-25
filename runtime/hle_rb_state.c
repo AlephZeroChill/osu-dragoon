@@ -178,7 +178,8 @@ static void thread_on_scratch(void *p) {
     WaitForSingleObject(copy_ev, INFINITE);
     if (t->abort) { InterlockedIncrement(&copied); RtlRestoreContext(&t->now, NULL); }
     memcpy((void *)(uintptr_t)t->ld->saved.Rsp, t->ld->stack, t->ld->n);
-    if (t->ld->stopped == STOPPED_ASLEEP) t->awake = AWAKE_PARKS;
+    t->now = t->ld->saved;   /* keep t->now fresh if a new hold begins before rb_park_thread recaptures */
+    if (t->ld->stopped == STOPPED_ASLEEP) { t->in_park = 0; t->awake = AWAKE_PARKS; }
     InterlockedIncrement(&copied);   /* (after this, copy_ev may be reset: this thread no longer waits on it) */
     RtlRestoreContext(&t->ld->saved, NULL);
 }
@@ -2706,7 +2707,7 @@ void rb_ring_memory(char *buf, size_t size) {
 
 /* Keeps the newest `keep` states (the rest dropped). */
 static void ring_keep(int keep) {
-    while (ring_count > keep) { slot_free(slot_at(ring_count - 1)); ring_count--; }
+    while (ring_count > keep) { Slot *z = slot_at(ring_count - 1); ring_count--; slot_free(z); }
 }
 
 /* N states (1..64), before the first save. */
@@ -2729,7 +2730,7 @@ int rb_ring_find(u32 target, u32 *tag) {
 /* (the GO! freeze) every saved state let go; the copy of memory (the shadow) stays as at the last save, so the next save
  * copies only what changed since. A fight's states are of no use once it is over, and a state kept from before the
  * fight made the first save of the next one copy undo pages for all of memory (twopc14: 546 395 of them, 935 ms). */
-void rb_ring_drop(void) { while (ring_count) { slot_free(slot_at(ring_count - 1)); ring_count--; } }
+void rb_ring_drop(void) { while (ring_count) { Slot *z = slot_at(ring_count - 1); ring_count--; slot_free(z); } }
 /* (guest threads held, or nothing of the states touched yet) The deferred part of the last save done. */
 static void gdef_settle(void) {
     if (!gdef.on) return;
@@ -2899,7 +2900,7 @@ __declspec(noinline) int rb_save(Cpu *c, u64 frame) {
     if (drain_now) gpu_queue_drain();
     double t1 = now_ms();
     rb_save_parts[0] += tp - t0; rb_save_parts[1] += t1 - tp;
-    if (ring_count == ring_size) { slot_free(slot_at(ring_count - 1)); ring_count--; }   /* (the oldest) */
+    if (ring_count == ring_size) { Slot *z = slot_at(ring_count - 1); ring_count--; slot_free(z); }   /* (the oldest) */
     Slot *prev = ring_count ? slot_at(0) : NULL;
     Slot *s = &ring[ring_count ? (ring_head + 1) % ring_size : ring_head];
     s->freed = 0;
@@ -2997,6 +2998,7 @@ static void stacks_back(void) {
         memcpy((void *)(uintptr_t)ts->saved.Rsp, ts->stack, ts->n);
         if (ts->sleeps && ts->sleeps == t->sleeps && !t->replaced) continue;
         t->resume = ts->saved;
+        if (ts->stopped == STOPPED_PARKED) t->now = ts->saved;
         t->replaced = ts->stopped;
     }
 }

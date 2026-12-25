@@ -19,7 +19,8 @@
 typedef struct RbnPad { uint64_t buttons; int16_t lx, ly, rx, ry, lt, rt; } RbnPad;
 
 /* ---- the input queues ---- */
-void rbn_reset(int nplayers, int local, int delay);   /* a match starts: frames from 1 */
+void rbn_reset(int nplayers, int local, int delay);
+void rbn_start_at(uint32_t first_frame);   /* Sudden Death / mid-match start: mark frames < first_frame already settled */   /* a match starts: frames from 1 */
 int rbn_delay(void);
 void rbn_set_delay(int delay);
 RbnPad rbn_rest(RbnPad p);                             /* sticks and triggers as both sides store them */

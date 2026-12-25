@@ -313,7 +313,9 @@ static void early_pass(Cpu *c, int waits) {   /* (2: a look, rb_wait_point) */
 #ifdef SSBU_DRAGOON
     void rb_early_pass(int look);   /* (hle_rb_marked.h) */
     void kernel_rb_pass(void *kthread);
-    kernel_rb_pass(c->thread);
+    void kernel_rb_passed(void *kthread);
+    if (waits == 2) kernel_rb_passed(c->thread);   /* (+2: unpaired look preserves odd=running parity) */
+    else kernel_rb_pass(c->thread);                /* (+1: paired entry/exit at safe_point / runahead) */
     if (waits) rb_early_pass(waits == 2);
 #else
     (void)c; (void)waits;
@@ -1065,7 +1067,7 @@ static long long net_saves_real;   /* (catch-up saves at the newest all-real fra
 static long long net_rerun_saved, net_rerun_left;   /* (a catch-up's frames but its last: saved, left out - SSBU_RB_RERUN_LAZY) */
 static long long net_extra;   /* (rollbacks' frames before the wrong guess's, run again for want of a state there) */
 static long long net_saves_after_catch;   /* (catch-ups' last frames left unsaved) */
-static int catch_last; static u32 catch_from, catch_hash_from;
+static int catch_last, catch_from_wait; static u32 catch_from, catch_hash_from;
 static int rerun_keep_back(void) {   /* (SSBU_RB_RERUN_KEEP_BACK: see the catch-up's saves in net_step) */
     static int n = -1;
     if (n < 0) { const char *e = getenv("SSBU_RB_RERUN_KEEP_BACK"); n = e && *e ? atoi(e) : 8; if (n < 1) n = 1; }
@@ -2012,23 +2014,51 @@ static void net_receive(u32 key) {
         rbn_put_mismatch(bad);
     }
 }
-static void net_send(u32 key) {
+static u32 sd_burst_cursor;
+static double sd_burst_reset_ms;
+static void net_send_range(u32 key, u32 first, u32 last, int send_zero) {
     static RbnMsg m;
     static u8 buf[RBN_MSG_MAX];
     m.type = RBN_MSG_PADS; m.player = net_local; m.count = 0;
     memset(m.ack, 0, sizeof m.ack); memset(m.heard, 0, sizeof m.heard);
-    u32 low = ~0u;   /* (from the oldest frame of ours any player lacks: M7) */
     for (int p = 0; p < net_n; p++) if (p != net_local) {
-        if (net_acked_by[p] < low && !rbn_gone_after(p)) low = net_acked_by[p];   /* (not a gone player's: it acks no more) */
         m.ack[p] = rbn_remote_newest(p); m.heard[p] = net_heard[p];
     }
-    m.first = (low == ~0u ? 0 : low) + 1;
-    for (u32 f = m.first; f <= rbn_local_newest() && m.count < RBN_MAX_PADS; f++) rbn_local_get(f, &m.pads[m.count++]);
+    m.first = first;
+    for (u32 f = first; f <= last && m.count < RBN_MAX_PADS; f++) {
+        RbnPad pad = {0};
+        if (!send_zero && !rbn_local_get(f, &pad)) memset(&pad, 0, sizeof pad);
+        m.pads[m.count++] = pad;
+    }
     m.frame = key; m.behind = pace_behind;
     u64 h = 0;
     m.check_frame = net_final_frame(key, &h); m.check = (u32)h;
     size_t len = rbn_build(buf, sizeof buf, &m);
     if (len) { rbl_send(buf, (int)len); net_msgs_out++; net_bytes_s += (long long)len; net_msgs_s++; if ((long long)len > net_bytes_max_s) net_bytes_max_s = (long long)len; }
+}
+static void net_send(u32 key) {
+    u32 low = ~0u;   /* (from the oldest frame of ours any player lacks: M7) */
+    for (int p = 0; p < net_n; p++) if (p != net_local && net_acked_by[p] < low && !rbn_gone_after(p))
+        low = net_acked_by[p];   /* (not a gone player's: it acks no more) */
+    u32 first = (low == ~0u ? 0 : low) + 1;
+    u32 newest = rbn_local_newest();
+    if (net_key0 > 1 && first < net_key0) {
+        /* Sudden Death / mid-match start against an unpatched peer whose remote.newest starts at 0:
+         * burst consecutive 64-pad zero runs from `first` up to `net_key0 - 1` without waiting an
+         * RTT per chunk, while still sending live pads once the cursor reaches `net_key0`. */
+        double now = now_ms();
+        if (sd_burst_cursor < first) { sd_burst_cursor = first; sd_burst_reset_ms = now; }
+        else if (sd_burst_cursor >= net_key0 && now - sd_burst_reset_ms >= 120.0) { sd_burst_cursor = first; sd_burst_reset_ms = now; }
+        for (int burst = 0; burst < 16 && sd_burst_cursor < net_key0; burst++) {
+            u32 chunk_end = sd_burst_cursor + RBN_MAX_PADS - 1;
+            if (chunk_end >= net_key0) chunk_end = net_key0 - 1;
+            net_send_range(key, sd_burst_cursor, chunk_end, 1);
+            sd_burst_cursor = chunk_end + 1;
+        }
+        if (sd_burst_cursor >= net_key0 && newest >= net_key0) net_send_range(key, net_key0, newest, 0);
+        return;
+    }
+    net_send_range(key, first, newest, 0);
 }
 /* SSBU_RB_EARLY_SEND (default 1; 0 = as 0.5.3): this game's pad goes out at the frame's first read of it, not at the next safe
  * point. The main loop runs: safe point K, the pads read for logic frame K (~1 ms in), the frame's work, the wait for the
@@ -2714,6 +2744,9 @@ static void net_step(Cpu *c, u64 frame) {
             else memset(net_peer_check[p], 0, (1u << 20) * sizeof *net_peer_check[p]);
         }
         memset(net_acked_by, 0, sizeof net_acked_by); memset(net_heard, 0, sizeof net_heard); net_checked = key;
+        if (key > 1) rbn_start_at(key);   /* Sudden Death: treat pre-fight frames as settled so peers ack from key - 1 */
+        sd_burst_cursor = 0; sd_burst_reset_ms = 0;
+        catch_from_wait = 0;
         net_countdown = 0;
         /* (every count of the report from zero: it added up over a session's fights, twopc14) */
         net_rollbacks = net_rerun = net_waits = net_too_deep = net_saves_made = net_saves_skipped = net_saves_same = net_saves_sparse = net_saves_threads = net_saves_pending = net_older = 0;
@@ -2789,8 +2822,16 @@ static void net_step(Cpu *c, u64 frame) {
                 S.frames, key, f.rng_calls, g, (unsigned long long)f.rng, (unsigned long long)net_last_pad[0].buttons, net_last_pad[0].lx, net_last_pad[0].ly,
                 (unsigned long long)net_last_pad[1].buttons, net_last_pad[1].lx, net_last_pad[1].ly);
     }
+    int was_sp_catch = 0;
     if (rb_fast > 0 && InterlockedDecrement(&rb_fast) == 0) {
         rb_catchup = 0;
+        if (catch_from_wait) {
+            void vi_real_frame_gen_bump(void);
+            catch_from_wait = 0;
+            vi_real_frame_gen_bump();   /* wait-end rollback skipped fe_after on the aborted real frame */
+        } else {
+            was_sp_catch = 1;   /* safe-point rollback already called pace_frame(key) before rolling back */
+        }
         double ms = now_ms() - ring_load_t0;
         net_catch_ms += ms; if (ms > net_catch_max) net_catch_max = ms;
         if (catch_n < 16) catch_at[++catch_n] = ring_load_t0 + ms;
@@ -3021,7 +3062,8 @@ static void net_step(Cpu *c, u64 frame) {
             perf_frame_start();
         }
     } else if (net_mode == 2) {
-        pace_frame(key, lf_new, now_ms());   /* (after the save: this PC's own saves are part of its frame) */
+        if (!was_sp_catch) pace_frame(key, lf_new, now_ms());   /* (after the save: avoid double-counting safe-point rollbacks) */
+        else pace_excused = 1;
         /* this game's pad for the frame `delay` on; the peer's that came; ours to the peer; then the next
          * frame waits while it would run too far ahead of the peer's pads, or for the frame advantage */
         if (!early_send_on()) {
@@ -3034,7 +3076,7 @@ static void net_step(Cpu *c, u64 frame) {
         if (nw && net_sent_at[nw & (RBN_RING - 1)] != nw) { net_sent_at[nw & (RBN_RING - 1)] = nw; net_sent_ms[nw & (RBN_RING - 1)] = now_ms(); }
         net_receive(key);
         net_compare(key);
-        if (early_send_on() == 1 && early_key && early_key + 1 == key) early_skipped++;   /* (SSBU_RB_EARLY_SEND: sent at the frame's first read) */
+        if (early_send_on() == 1 && early_key && early_key + 1 == key) { if (!was_sp_catch) early_skipped++; }   /* (SSBU_RB_EARLY_SEND: sent at the frame's first read) */
         else net_send(key);
         net_gone_check(key, 0);
         rb_io_gate(key);   /* (SSBU_RB_IO_BARRIER: a guest thread's irreversible event let go here) */
@@ -3296,7 +3338,9 @@ void rb_wait_point(Cpu *c) {
     if (bn_on_ > 0) { bn_mark(kind == 2 ? "inwait" : "waitend-rb", key); if (kind != 2) bn_real_point(key); }
     rb_we_n[kind == 2]++;
     rb_load_anyframe = 1;
+    catch_from_wait = 1;
     net_rollback(c, 0, key, m);   /* (returns only if no state was loaded: the wrong guess is then the safe point's) */
+    catch_from_wait = 0;
     rb_load_anyframe = 0;
     rb_we_n[kind == 2]--; rb_we_n[3]++;
 }

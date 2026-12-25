@@ -50,6 +50,19 @@ void rbn_reset(int n, int local, int d) {
     local_newest = mismatch = 0;
     memset(N.hyst, 0, sizeof N.hyst);
 }
+void rbn_start_at(uint32_t first_frame) {
+    if (first_frame <= 1) return;
+    static const RbnPad none;
+    uint32_t prev = first_frame - 1;
+    local_pad[prev & MASK] = none;
+    local_at[prev & MASK] = prev;
+    local_newest = prev;
+    for (int p = 0; p < nplayers; p++) if (p != local_player) {
+        remote[p].pad[prev & MASK] = none;
+        remote[p].at[prev & MASK] = prev;
+        remote[p].newest = prev;
+    }
+}
 int rbn_delay(void) { return delay; }
 void rbn_set_delay(int d) { delay = d < 0 ? 0 : d > 15 ? 15 : d; }
 int rbn_players(void) { return nplayers; }
@@ -455,10 +468,11 @@ double rbn_sync_extra_ms(uint32_t frame, double frame_ms) {
                 if (step) {
                     /* Sudden peer stall (e.g. a vanilla peer's 30 s status dump): recover faster at
                      * half-window cadence without exceeding RBN_TS_MAX_MS, and re-evaluate at the next
-                     * half-window so we taper cleanly without overshooting. */
+                     * half-window so we taper cleanly without overshooting. Keep ts_left at 15 unless
+                     * even a full-window half-repayment would already saturate RBN_TS_MAX_MS. */
                     N.ts_extra = excess * 0.75 / RBN_TS_STEP_EVERY;
                     if (N.ts_extra > RBN_TS_MAX_MS) N.ts_extra = RBN_TS_MAX_MS;
-                    N.ts_left = RBN_TS_EVERY;
+                    N.ts_left = (full && excess / 2 / RBN_TS_EVERY >= RBN_TS_MAX_MS) ? RBN_TS_EVERY : RBN_TS_STEP_EVERY;
                     N.ts_step = 1;
                 } else {
                     N.ts_step = 0;
