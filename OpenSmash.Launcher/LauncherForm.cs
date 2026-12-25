@@ -359,7 +359,7 @@ namespace OpenSmash.Launcher
                 new SettingTab { Name = "Display", SettingKeys = new[] { "ui_language", "window", "window_size", "pacing" } },
                 new SettingTab { Name = "Graphics", SettingKeys = new[] { "render_scale", "gpu", "renderer", "overlay", "hide_cursor" } },
                 new SettingTab { Name = "Audio", SettingKeys = new[] { "volume" } },
-                new SettingTab { Name = "Online", SettingKeys = new[] { "name", "lobby", "region", "code", "server", "direct", "net_ping", "reports", "setup_reports", "telemetry" } },   // ("direct": This network (LAN) only - the official lobbies are relay only)
+                new SettingTab { Name = "Online", SettingKeys = new[] { "name", "lobby", "region", "code", "server", "direct", "p2p", "net_ping", "reports", "setup_reports", "telemetry" } },   // ("direct": This network (LAN) only - the official lobbies are relay only)
                 new SettingTab { Name = "Controllers", SettingKeys = new[] { "keyboard_player", "background", "remap", "pads" } },
                 new SettingTab { Name = "Theme", SettingKeys = new[] { "theme_preset", "theme_accent", "theme_background", "theme_text", "theme_save", "theme_reset" } },   // (as OpenSmash.Avalonia's: LauncherForm.Theme.cs)
                 new SettingTab { Name = "Update", SettingKeys = Array.Empty<string>() },
@@ -389,6 +389,7 @@ namespace OpenSmash.Launcher
                 new Setting { Key = "code", Label = "Lobby code", Text = true },
                 new Setting { Key = "server", Label = "Server", Text = true },
                 new Setting { Key = "direct", Label = "Direct connections", Values = new[] { "on", "off" }, Labels = new[] { "On", "Off" } },
+                new Setting { Key = "p2p", Label = "Match connection", Values = new[] { "relay", "p2p" }, Labels = new[] { "Relay", "P2P (Relay fallback)" } },
                 // (display.ini net_ping, SSBU_NET_PING: each other player's ping and the input delay in an online rollback fight)
                 new Setting { Key = "net_ping", Label = "Ping in online fights", Values = new[] { "1", "0" }, Labels = new[] { "Shown, with the input delay", "Hidden" } },
                 // (v0.5.0, signed-in players only) what the launcher sends after a game: a crash's report, and the
@@ -2108,6 +2109,9 @@ namespace OpenSmash.Launcher
             string directFile = GameFolder.ConfigFile(_repo, "online_direct.txt");
             string direct = File.Exists(directFile) ? FirstLine(directFile) : SettingDefaults.OfFile("online_direct.txt");
             _iniValues["direct"] = direct.StartsWith("off", StringComparison.OrdinalIgnoreCase) ? "off" : "on";
+            string p2pFile = GameFolder.ConfigFile(_repo, "online_p2p.txt");
+            string p2p = File.Exists(p2pFile) ? FirstLine(p2pFile) : SettingDefaults.OfFile("online_p2p.txt");
+            _iniValues["p2p"] = p2p.StartsWith("p2p", StringComparison.OrdinalIgnoreCase) || p2p.StartsWith("on", StringComparison.OrdinalIgnoreCase) || p2p.StartsWith("1", StringComparison.Ordinal) ? "p2p" : "relay";
             _iniValues["name"] = FirstLine(GameFolder.ConfigFile(_repo, "online_name.txt"));
             // (Europe, North America East or South America: "auto" shows as the region it plays on, written only when one is picked)
             _iniValues["region"] = OpenSmash.Core.OnlineSettings.RegionShown(_repo);
@@ -2151,7 +2155,7 @@ namespace OpenSmash.Launcher
         }
 
         // The files the Settings page shows, newest change first: the game's settings menu (Esc) writes the same ones.
-        static readonly string[] SettingsFiles = { "display.ini", "controllers.ini", "online_server.txt", "online_direct.txt", "online_name.txt", "launcher.ini" };
+        static readonly string[] SettingsFiles = { "display.ini", "controllers.ini", "online_server.txt", "online_direct.txt", "online_p2p.txt", "online_name.txt", "launcher.ini" };
         DateTime _settingsStamp;
 
         DateTime SettingsFilesStamp()
@@ -2201,7 +2205,7 @@ namespace OpenSmash.Launcher
             // (the Online rows: OpenSmash.Core.OnlineSettings, the same in every launcher. The official servers are relay
             // only: no Direct connections; the official lobby has no code and no server of one's own; the region is the
             // official lobby's - an install that names its own official server has none)
-            if (s.Key is "name" or "direct" or "code" or "server" or "region") return OpenSmash.Core.OnlineSettings.Shown(s.Key, lobby, _regionOverride);
+            if (s.Key is "name" or "direct" or "p2p" or "code" or "server" or "region") return OpenSmash.Core.OnlineSettings.Shown(s.Key, lobby, _regionOverride);
             return true;
         }
 
@@ -2357,6 +2361,8 @@ namespace OpenSmash.Launcher
                 SetFirstLine(GameFolder.ConfigFile(_repo, "online_name.txt"), _iniValues.GetValueOrDefault("name", "").Trim());
             if (_changed.Contains("direct"))
                 SetFirstLine(GameFolder.ConfigFile(_repo, "online_direct.txt"), _iniValues.GetValueOrDefault("direct", "on"));
+            if (_changed.Contains("p2p"))
+                SetFirstLine(GameFolder.ConfigFile(_repo, "online_p2p.txt"), _iniValues.GetValueOrDefault("p2p", "relay"));
             try
             {
                 if (_changed.Contains("reports"))

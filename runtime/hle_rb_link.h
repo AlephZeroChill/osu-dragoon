@@ -42,5 +42,6 @@ void rbl_relay_report(void);   /* (the fight's report) which way the messages we
 #define RBL_HERE_BYTES 6   /* (type | "HERE" | rollback's message version, RBN_VERSION) */
 void rbl_relay_here(unsigned ip, int version);
 double rbl_relay_heard_ago(unsigned ip);
+int rbl_relay_p2p_state(int p);   /* NET_P2P_* for rollback peer p (0: off / not via relay) */
 
 #endif

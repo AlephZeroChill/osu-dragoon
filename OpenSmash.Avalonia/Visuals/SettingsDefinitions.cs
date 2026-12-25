@@ -80,7 +80,7 @@ void InitializeSettings() {
                 new SettingTab { Name = "Display", SettingKeys = new[] { "window", "window_size", "pacing", "preload_shaders", "ui_language" } },
                 new SettingTab { Name = "Graphics", SettingKeys = new[] { "render_scale", "gpu", "renderer", "overlay", "hide_cursor" } },
                 new SettingTab { Name = "Audio", SettingKeys = new[] { "volume" } },
-                new SettingTab { Name = "Online", SettingKeys = new[] { "name", "lobby", "code", "server", "direct", "region", "net_ping" } },   // ("region": v0.5.0, after the original rows; "net_ping": v0.5.4)
+                new SettingTab { Name = "Online", SettingKeys = new[] { "name", "lobby", "code", "server", "direct", "p2p", "region", "net_ping" } },   // ("region": v0.5.0, after the original rows; "net_ping": v0.5.4; "p2p": Dragoon side channel)
                 new SettingTab { Name = "Controllers", SettingKeys = new[] { "keyboard_player", "background", "pads", "remap" } },
                 new SettingTab { Name = "Update", SettingKeys = Array.Empty<string>() },
                 new SettingTab { Name = "Storage", SettingKeys = Array.Empty<string>() },
@@ -114,6 +114,7 @@ void InitializeSettings() {
                 new Setting { Key = "code", Label = "Lobby code", Text = true },
                 new Setting { Key = "server", Label = "Server", Text = true },
                 new Setting { Key = "direct", Label = "Direct connections", Values = new[] { "on", "off" }, Labels = new[] { "On", "Off" } },
+                new Setting { Key = "p2p", Label = "Match connection", Values = new[] { "relay", "p2p" }, Labels = new[] { "Relay", "P2P (Relay fallback)" } },
                 // (v0.5.0: the official lobbies, one a region - OpenSmash.Core.ServerRegion; config/server_region.txt, the game's menu writes it too)
                 new Setting { Key = "region", Label = "Server region", Values = SettingDefaults.Choices["region"], Labels = SettingDefaults.RegionLabels },
                 // (display.ini net_ping, SSBU_NET_PING: each other player's ping and the input delay in an online rollback fight; as OpenSmash.Launcher/LauncherForm.cs)
@@ -131,7 +132,7 @@ void InitializeSettings() {
         public void RegionMeasured() => InvalidateVisual();
         // (the Online rows a lobby choice does not use are not shown at all - OpenSmash.Core.OnlineSettings: the official lobby
         // has no code, no server of one's own, no Direct connections; a server of one's own has no region)
-        bool SettingVisible(string key)=>key is "code" or "server" or "direct" or "region"
+        bool SettingVisible(string key)=>key is "code" or "server" or "direct" or "p2p" or "region"
             ? OpenSmash.Core.OnlineSettings.Shown(key, _iniValues.GetValueOrDefault("lobby", OpenSmash.Core.OnlineSettings.Official), Project == null || OpenSmash.Core.OfficialLobby.Override(Project.Root) != null)
             : key!="preload_shaders"||_shaderUi||ShadersPending();
 
@@ -143,7 +144,7 @@ void InitializeSettings() {
             // (the Online rows: OpenSmash.Core.OnlineSettings, the same in every launcher. The official servers are relay
             // only: no Direct connections; the official lobby has no code and no server of one's own; the region is the
             // official lobby's - an install that names its own official server has none)
-            if (s.Key is "name" or "direct" or "code" or "server" or "region")
+            if (s.Key is "name" or "direct" or "p2p" or "code" or "server" or "region")
                 return OpenSmash.Core.OnlineSettings.Shown(s.Key, lobby, Project == null || OpenSmash.Core.OfficialLobby.Override(Project.Root) != null);
             return true;
         }
@@ -325,6 +326,9 @@ void InitializeSettings() {
             string directFile = Project.ConfigFile("online_direct.txt");
             string direct = File.Exists(directFile) ? FirstLine(directFile) : SettingDefaults.OfFile("online_direct.txt");
             _iniValues["direct"] = direct.StartsWith("off", StringComparison.OrdinalIgnoreCase) ? "off" : "on";
+            string p2pFile = Project.ConfigFile("online_p2p.txt");
+            string p2p = File.Exists(p2pFile) ? FirstLine(p2pFile) : SettingDefaults.OfFile("online_p2p.txt");
+            _iniValues["p2p"] = p2p.StartsWith("p2p", StringComparison.OrdinalIgnoreCase) || p2p.StartsWith("on", StringComparison.OrdinalIgnoreCase) || p2p.StartsWith("1", StringComparison.Ordinal) ? "p2p" : "relay";
             _iniValues["name"] = FirstLine(Project.ConfigFile("online_name.txt"));
             // (Europe, North America East or South America: "auto" shows as the region it plays on, written only when one is picked)
             _iniValues["region"] = OpenSmash.Core.OnlineSettings.RegionShown(Project.Root);
@@ -383,6 +387,7 @@ void InitializeSettings() {
             if (serverReady && serverChanged) SetFirstLine(Project.ConfigFile("online_server.txt"), SettingDefaults.LineFromLobby(lobby, code, host));
             if (_changedSettings.Contains("name")) SetFirstLine(Project.ConfigFile("online_name.txt"), _iniValues.GetValueOrDefault("name", "").Trim());
             if (_changedSettings.Contains("direct")) SetFirstLine(Project.ConfigFile("online_direct.txt"), _iniValues.GetValueOrDefault("direct", SettingDefaults.OfFile("online_direct.txt")));
+            if (_changedSettings.Contains("p2p")) SetFirstLine(Project.ConfigFile("online_p2p.txt"), _iniValues.GetValueOrDefault("p2p", SettingDefaults.OfFile("online_p2p.txt")));
             bool regionChanged = _changedSettings.Contains("region");
             if (regionChanged) OpenSmash.Core.ServerRegion.SetSetting(Project.Root, _iniValues.GetValueOrDefault("region", OpenSmash.Core.ServerRegion.Auto));
             string launcherIni = Project.ConfigFile("launcher.ini");

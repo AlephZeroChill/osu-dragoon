@@ -187,6 +187,8 @@ static int configured = -1, hosting, logging;
 static char relay_text[256], room[NAME_LEN + 1] = "smash", name[NAME_LEN + 1] = "Player";
 static u16 port = NET_DEFAULT_PORT;
 static int direct_ok = 0, test_nat;   /* SSBU_NET_DIRECT=1 (never with the official lobby: v0.5.0; on in a private room: configure); SSBU_NET_TEST_NAT (tests) */
+static volatile LONG p2p_on;          /* SSBU_NET_P2P / config/online_p2p.txt: OpenSmash-Dragoon P2P side channel (0: Relay, 1: P2P with Relay fallback) */
+static volatile LONG p2p_pub_ip, p2p_pub_port, p2p_pub_port2, p2p_upnp_ip, p2p_addr_dirty;
 static int learn_ok = 1;              /* SSBU_NET_TEST_LEARN=0 (tests): as before, no address learnt from a hello */
 static volatile LONG sim_upnp;        /* SSBU_NET_TEST_UPNP=1 (tests), or a port mapping made: the simulated router forwards the game's port */
 static int proto_wanted = NET_PROTOCOL;   /* SSBU_NET_PROTOCOL: the version asked for first (proto: spoken now) */
@@ -411,6 +413,15 @@ static BOOL CALLBACK configure_once(PINIT_ONCE once, void *param, void **ctx) {
     if ((v = getenv("SSBU_NET_NAME")) && *v) snprintf(name, sizeof name, "%s", v);
     if ((v = getenv("SSBU_NET_LOG"))) logging = atoi(v) > 0 ? atoi(v) : 1;
     if ((v = getenv("SSBU_NET_DIRECT"))) direct_ok = !strcmp(v, "1");
+    if ((v = getenv("SSBU_NET_P2P")) && *v) {
+        p2p_on = !strcmp(v, "1") || !_stricmp(v, "on") || !_stricmp(v, "p2p");
+    } else {
+        char p2p_line[32];
+        if (settings_line_read(config_path(CONFIG_ONLINE_P2P), p2p_line, sizeof p2p_line))
+            p2p_on = !_strnicmp(p2p_line, "p2p", 3) || !_strnicmp(p2p_line, "on", 2) || p2p_line[0] == '1';
+        else
+            p2p_on = 0;
+    }
     /* (tests) SSBU_NET_TEST_NAT=1..4: a router of one kind between this game and the others (sim_out
      * below); SSBU_NET_TEST_BLOCK=<seconds after the game started>: drop every direct packet
      * from then on, as if a firewall closed the path (0: from the start) */
@@ -1010,6 +1021,30 @@ static SRWLOCK peers_lock = SRWLOCK_INIT;   /* (never held while calling hle_net
 static Peer peers[PEERS_MAX];
 static int npeers;
 static u32 peers_version;
+/* ---- P2P side channel (OpenSmash-Dragoon) ---------------------------------------------------
+ * Vanilla-compatible direct P2P upgrade during match negotiation over relay-only lobbies (and
+ * Quickplay / Battle Arenas on any lobby). Uses a two-step opt-in handshake on NET_RB_PORT (7701,
+ * or OLD_EOS_PORT 7702 when rollback is off): OFFER (random nonce, no IP) -> ADDR (STUN / mapped /
+ * LAN endpoints, only sent after receiving the peer's OFFER) -> T_PUNCH / T_DIRECT. Vanilla clients
+ * ignore OFFER; Relay-mode Dragoon clients answer DECLINE immediately; failed punches or silent
+ * paths fall back transparently to the lobby relay. */
+#define P2P_MAGIC0 10
+#define P2P_VER 1
+enum { P2P_K_OFFER = 1, P2P_K_DECLINE = 2, P2P_K_ADDR = 3, P2P_K_BYE = 4 };
+#define P2P_OFFER_BYTES 16
+#define P2P_DECLINE_BYTES 8
+#define P2P_ADDR_BYTES 40
+#define P2P_BYE_BYTES 16
+#define P2P_OFFER_MS 4000
+#define P2P_IDLE_MS 60000
+typedef struct P2pEntry {
+    Peer peer;
+    int active, got_offer, got_addr, declined, offer_expired;
+    u64 my_nonce, peer_nonce, offer_t0, next_offer, last_activity, last_addr_sent;
+    u32 sent_pub_ip;
+    u16 sent_pub_port, sent_pub_port2, sent_map_port, sent_lan_port;
+} P2pEntry;
+static P2pEntry p2p_peers[PEERS_MAX];
 static volatile LONG direct_not_in_room;    /* direct packets from a player not in this player's network */
 static int bound_loopback;
 static u32 local_ip;                        /* this player's own address and port (told to the lobby) */
@@ -1027,7 +1062,11 @@ static int nat_kind(u16 own, u16 seen, u16 second) {
     if (own && own == seen) return NAT_KEEPS;
     return second ? NAT_ONE_PORT : NAT_UNKNOWN;
 }
-static int my_nat(void) { return nat_kind(local_port, (u16)seen_port, (u16)seen_probe); }
+static int my_nat(void) {
+    u16 s1 = seen_port ? (u16)seen_port : (u16)p2p_pub_port;
+    u16 s2 = seen_port ? (u16)seen_probe : (u16)p2p_pub_port2;
+    return nat_kind(local_port, s1, s2);
+}
 static int changes_ports(int kind) { return kind == NAT_IN_TURN || kind == NAT_CHANGES; }
 enum { WHY_NONE, WHY_MINE, WHY_THEIRS, WHY_BOTH, WHY_BLOCKED };
 #define RETRY_MS 30000   /* relayed: its guessed ports once more this often (the path may open mid-match) */
@@ -1084,8 +1123,10 @@ static int why_relayed(const Peer *q, char *out, size_t n) {
         return WHY_BOTH;
     }
     if (mine) {
-        snprintf(out, n, "your router changes ports (symmetric NAT, outside port %ld for the lobby, %ld for another): turn on UPnP or NAT-PMP "
-                         "in your router (or forward a UDP port to this PC)", (long)seen_port, (long)seen_probe);
+        long p1 = seen_port ? (long)seen_port : (long)p2p_pub_port;
+        long p2 = seen_port ? (long)seen_probe : (long)p2p_pub_port2;
+        snprintf(out, n, "your router changes ports (symmetric NAT, outside port %ld for one destination, %ld for another): turn on UPnP or NAT-PMP "
+                         "in your router (or forward a UDP port to this PC)", p1, p2);
         return WHY_MINE;
     }
     if (theirs) {
@@ -1118,14 +1159,27 @@ static void hello(Peer *q, int c, u64 t) {
 }
 
 /* (peers_lock held) The introduced player whose secret a direct packet carries, if it came from
- * one of that player's addresses (which one: *cand); else NULL. */
-static Peer *peer_from(u64 secret, const struct sockaddr_in *from, int *cand) {
-    for (int i = 0; i < npeers; i++) {
-        Peer *q = &peers[i];
-        if (!q->introduced || q->secret != secret) continue;
-        for (int c = 0; c < q->ncand; c++)
-            if (same_addr(&q->cand[c].at, from)) { *cand = c; return q; }
-        return NULL;
+ * one of that player's addresses (which one: *cand; *from_p2p: 1 if side-channel peer); else NULL.
+ * Lobby-introduced peers strictly require packet version == proto; side-channel peers accept 2 or 3. */
+static Peer *peer_from(u64 secret, const struct sockaddr_in *from, int pver, int *cand, int *from_p2p) {
+    if (pver == proto) {
+        for (int i = 0; i < npeers; i++) {
+            Peer *q = &peers[i];
+            if (!q->introduced || q->secret != secret) continue;
+            for (int c = 0; c < q->ncand; c++)
+                if (same_addr(&q->cand[c].at, from)) { *cand = c; if (from_p2p) *from_p2p = 0; return q; }
+            return NULL;
+        }
+    }
+    if (p2p_on) {
+        for (int i = 0; i < PEERS_MAX; i++) {
+            if (!p2p_peers[i].active) continue;
+            Peer *q = &p2p_peers[i].peer;
+            if (!q->introduced || q->secret != secret) continue;
+            for (int c = 0; c < q->ncand; c++)
+                if (same_addr(&q->cand[c].at, from)) { *cand = c; if (from_p2p) *from_p2p = 1; return q; }
+            return NULL;
+        }
     }
     return NULL;
 }
@@ -1134,24 +1188,36 @@ static Peer *peer_from(u64 secret, const struct sockaddr_in *from, int *cand) {
  * candidates: its router gives this player another port than the lobby's. That address becomes (or
  * replaces) its learnt candidate - unless the direct path runs over the learnt one, or it was learnt
  * just now (no flapping). */
-static Peer *peer_learn(u64 secret, u32 ip, const struct sockaddr_in *from, u64 t, int *cand, Notes *ns) {
+static Peer *peer_learn_one(Peer *q, u64 secret, u32 ip, const struct sockaddr_in *from, u64 t, int *cand, Notes *ns) {
+    if (!q->introduced || q->secret != secret || q->ip != ip) return NULL;
+    int c = q->ncand;
+    for (int k = 0; k < q->ncand; k++) if (q->cand[k].kind == C_LEARNT) c = k;
+    if (c < q->ncand && ((q->state == P_DIRECT && q->via == c) || t - q->learnt_at < 2000)) return NULL;
+    if (c >= CANDS) return NULL;
+    char at[24];
+    memset(&q->cand[c], 0, sizeof q->cand[c]);
+    q->cand[c].at = *from;
+    q->cand[c].kind = C_LEARNT;
+    if (c == q->ncand) q->ncand++;
+    q->learnt_at = t;
+    *cand = c;
+    note(ns, "%s's hellos come from %s, not the address seen before (its router changes ports): answering there", q->name, addr_text(from, at));
+    return q;
+}
+static Peer *peer_learn(u64 secret, u32 ip, const struct sockaddr_in *from, int pver, u64 t, int *cand, Notes *ns) {
     if (!learn_ok) return NULL;
-    for (int i = 0; i < npeers; i++) {
-        Peer *q = &peers[i];
-        if (!q->introduced || q->secret != secret || q->ip != ip) continue;
-        int c = q->ncand;
-        for (int k = 0; k < q->ncand; k++) if (q->cand[k].kind == C_LEARNT) c = k;
-        if (c < q->ncand && ((q->state == P_DIRECT && q->via == c) || t - q->learnt_at < 2000)) return NULL;
-        if (c >= CANDS) return NULL;
-        char at[24];
-        memset(&q->cand[c], 0, sizeof q->cand[c]);
-        q->cand[c].at = *from;
-        q->cand[c].kind = C_LEARNT;
-        if (c == q->ncand) q->ncand++;
-        q->learnt_at = t;
-        *cand = c;
-        note(ns, "%s's hellos come from %s, not the address the lobby saw (its router changes ports): answering there", q->name, addr_text(from, at));
-        return q;
+    if (pver == proto) {
+        for (int i = 0; i < npeers; i++) {
+            Peer *q = peer_learn_one(&peers[i], secret, ip, from, t, cand, ns);
+            if (q) return q;
+        }
+    }
+    if (p2p_on) {
+        for (int i = 0; i < PEERS_MAX; i++) {
+            if (!p2p_peers[i].active) continue;
+            Peer *q = peer_learn_one(&p2p_peers[i].peer, secret, ip, from, t, cand, ns);
+            if (q) return q;
+        }
     }
     return NULL;
 }
@@ -1160,6 +1226,7 @@ static void clear_peers(void) {
     AcquireSRWLockExclusive(&peers_lock);
     npeers = 0;
     peers_version = 0;
+    memset(p2p_peers, 0, sizeof p2p_peers);
     ReleaseSRWLockExclusive(&peers_lock);
 }
 
@@ -1312,10 +1379,560 @@ static void peers_tick(u64 t) {
     print_notes(&ns);
 }
 
+/* ---- P2P side channel: STUN on client_sock, OFFER/ADDR/DECLINE/BYE handshake, punching ------ */
+static void local_address(void);
+static int is_room_peer(u32 ip);
+static void rb_lobby_send(u32 dst, const void *data, u32 len);
+static int lobby_has_rb(void);
+
+static u64 p2p_mix64(u64 h, const void *p, size_t n) {
+    const u8 *b = p;
+    for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 0x100000001b3ull;
+    return h;
+}
+static u64 p2p_derive_secret(u32 ip_a, u64 na, u32 ip_b, u64 nb) {
+    if (ip_a > ip_b) { u32 ti = ip_a; ip_a = ip_b; ip_b = ti; u64 tn = na; na = nb; nb = tn; }
+    u8 buf[24];
+    put32(buf, ip_a); put64(buf + 4, na);
+    put32(buf + 12, ip_b); put64(buf + 16, nb);
+    u64 h = p2p_mix64(0xcbf29ce484222325ull, "DP2P-SECRET-V1", 14);
+    h = p2p_mix64(h, buf, sizeof buf);
+    h ^= h >> 33; h *= 0xff51afd7ed558ccdull; h ^= h >> 33;
+    return h ? h : 1;
+}
+static void p2p_ip_label(u32 ip, char *out, size_t n) {
+    snprintf(out, n, "%u.%u.%u.%u", ip >> 24, ip >> 16 & 255, ip >> 8 & 255, ip & 255);
+}
+
+/* Client-side STUN on client_sock (two servers: primary + secondary for sequential symmetric NAT) */
+static struct sockaddr_in p2p_stun_at[2];
+static volatile LONG p2p_stun_resolved, p2p_stun_have[2], p2p_stun_got[2];
+static u8 p2p_stun_id[2][12];
+static u64 p2p_stun_next[2];
+static int p2p_stun_tries[2];
+
+static int p2p_parse_stun_target(const char *spec, struct sockaddr_in *out) {
+    if (!spec || !*spec || !_stricmp(spec, "off") || !strcmp(spec, "0")) return 0;
+    char host[128];
+    snprintf(host, sizeof host, "%s", spec);
+    u16 sport = 3478;
+    char *colon = strrchr(host, ':');
+    if (colon) { *colon = 0; if (atoi(colon + 1) > 0) sport = (u16)atoi(colon + 1); }
+    struct addrinfo hints = {0}, *res = NULL;
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    if (getaddrinfo(host, NULL, &hints, &res) || !res) return 0;
+    *out = *(struct sockaddr_in *)res->ai_addr;
+    freeaddrinfo(res);
+    out->sin_port = htons(sport);
+    return 1;
+}
+static DWORD WINAPI p2p_stun_resolve_thread(LPVOID unused) {
+    (void)unused;
+    SetThreadDescription(GetCurrentThread(), L"netplay p2p stun");
+    const char *e1 = getenv("SSBU_ONLINE_STUN"), *e2 = getenv("SSBU_ONLINE_STUN2");
+    const char *s1 = e1 && *e1 ? e1 : bound_loopback ? NULL : "stun.l.google.com:19302";
+    const char *s2 = e2 && *e2 ? e2 : bound_loopback ? NULL : "stun1.l.google.com:19302";
+    if (s1 && p2p_parse_stun_target(s1, &p2p_stun_at[0])) InterlockedExchange(&p2p_stun_have[0], 1);
+    if (s2 && p2p_parse_stun_target(s2, &p2p_stun_at[1])) InterlockedExchange(&p2p_stun_have[1], 1);
+    InterlockedExchange(&p2p_stun_resolved, 2);
+    return 0;
+}
+static void p2p_stun_reset(void) {
+    InterlockedExchange(&p2p_stun_got[0], 0);
+    InterlockedExchange(&p2p_stun_got[1], 0);
+    InterlockedExchange(&p2p_pub_ip, 0);
+    InterlockedExchange(&p2p_pub_port, 0);
+    InterlockedExchange(&p2p_pub_port2, 0);
+    p2p_stun_tries[0] = p2p_stun_tries[1] = 0;
+    p2p_stun_next[0] = p2p_stun_next[1] = 0;
+}
+static void p2p_stun_tick(u64 t) {
+    if (!joined || !lobby || !p2p_on || client_sock == INVALID_SOCKET) return;
+    if (!local_port) local_address();
+    if (!p2p_stun_resolved) {
+        if (InterlockedCompareExchange(&p2p_stun_resolved, 1, 0) == 0)
+            CloseHandle(CreateThread(NULL, 0, p2p_stun_resolve_thread, NULL, 0, NULL));
+        return;
+    }
+    if (p2p_stun_resolved < 2) return;
+    for (int i = 0; i < 2; i++) {
+        if (!p2p_stun_have[i]) continue;
+        if (p2p_stun_got[i]) {
+            if (t < p2p_stun_next[i]) continue;
+            p2p_stun_tries[i] = 0;
+        } else if (p2p_stun_tries[i] >= 4) {
+            if (t < p2p_stun_next[i]) continue;
+            p2p_stun_tries[i] = 0;
+        }
+        if (t < p2p_stun_next[i]) continue;
+        u8 req[20] = {0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42};
+        for (int k = 0; k < 12; k++) { unsigned r; rand_s(&r); p2p_stun_id[i][k] = (u8)r; }
+        memcpy(req + 8, p2p_stun_id[i], 12);
+        send_udp(client_sock, req, sizeof req, &p2p_stun_at[i]);
+        p2p_stun_tries[i]++;
+        p2p_stun_next[i] = t + (p2p_stun_tries[i] >= 4 ? 60000u : 500u);
+    }
+}
+static int p2p_stun_take(const u8 *p, int n) {
+    if (n < 20 || p[0] != 0x01 || p[1] != 0x01 || p[4] != 0x21 || p[5] != 0x12 || p[6] != 0xA4 || p[7] != 0x42) return 0;
+    int slot = -1;
+    for (int i = 0; i < 2; i++) if (p2p_stun_have[i] && !memcmp(p + 8, p2p_stun_id[i], 12)) { slot = i; break; }
+    if (slot < 0) return 0;
+    int len = p[2] << 8 | p[3];
+    for (int at = 20; at + 4 <= 20 + len && at + 4 <= n;) {
+        int type = p[at] << 8 | p[at + 1], alen = p[at + 2] << 8 | p[at + 3];
+        if ((type == 0x0020 || type == 0x0001) && alen >= 8 && at + 12 <= n && p[at + 5] == 1) {
+            u16 port_ = (u16)(p[at + 6] << 8 | p[at + 7]);
+            u32 ip = (u32)p[at + 8] << 24 | (u32)p[at + 9] << 16 | (u32)p[at + 10] << 8 | p[at + 11];
+            if (type == 0x0020) { port_ ^= 0x2112; ip ^= 0x2112A442u; }
+            int changed = 0;
+            if (slot == 0) {
+                if ((u32)p2p_pub_ip != ip || (u16)p2p_pub_port != port_) changed = 1;
+                InterlockedExchange(&p2p_pub_ip, (LONG)ip);
+                InterlockedExchange(&p2p_pub_port, (LONG)port_);
+            } else {
+                if (!p2p_pub_ip) {
+                    InterlockedExchange(&p2p_pub_ip, (LONG)ip);
+                    InterlockedExchange(&p2p_pub_port, (LONG)port_);
+                    changed = 1;
+                } else if ((u16)p2p_pub_port2 != port_) {
+                    InterlockedExchange(&p2p_pub_port2, (LONG)port_);
+                    changed = 1;
+                }
+            }
+            InterlockedExchange(&p2p_stun_got[slot], 1);
+            p2p_stun_next[slot] = now_ms() + 60000u;
+            if (changed) {
+                InterlockedExchange(&p2p_addr_dirty, 1);
+                char ip_s[20]; p2p_ip_label(ip, ip_s, sizeof ip_s);
+                fprintf(stderr, "[net] p2p: STUN%s says %s:%u\n", slot ? "2" : "", ip_s, port_);
+            }
+            return 1;
+        }
+        at += 4 + ((alen + 3) & ~3);
+    }
+    return 1;
+}
+
+/* Signaling ALWAYS travels over the lobby relay (never T_DIRECT). Uses NET_RB_PORT (7701) when
+ * rollback is active, or OLD_EOS_PORT (7702, silently dropped by vanilla OpenSmash) when rollback
+ * is off, so vanilla clients never have seen_note() tripped when rollback is disabled here. */
+static void p2p_send_relayed(u32 dst, const u8 *msg, u32 len) {
+    if (!joined || !lobby || client_sock == INVALID_SOCKET || !dst || !len || len > 256) return;
+    u16 vport = rb_sink ? NET_RB_PORT : OLD_EOS_PORT;
+    int rb = lobby_has_rb(), in_room = is_room_peer(dst);
+    if (vport == NET_RB_PORT && rb && !in_room) {
+        rb_lobby_send(dst, msg, len);
+        return;
+    }
+    u8 pkt[4 + 12 + 256];
+    header(pkt, T_DATA);
+    put32(pkt + 4, my_ip);
+    put32(pkt + 8, dst);
+    put16(pkt + 12, vport);
+    put16(pkt + 14, vport);
+    memcpy(pkt + 16, msg, len);
+    send_udp(client_sock, pkt, 16 + (int)len, &relay_at);
+}
+static void p2p_build_offer(u8 out[P2P_OFFER_BYTES], u64 my_nonce) {
+    out[0] = P2P_MAGIC0; memcpy(out + 1, "DP2P", 4); out[5] = P2P_VER; out[6] = P2P_K_OFFER; out[7] = 0;
+    put64(out + 8, my_nonce);
+}
+static void p2p_build_decline(u8 out[P2P_DECLINE_BYTES]) {
+    out[0] = P2P_MAGIC0; memcpy(out + 1, "DP2P", 4); out[5] = P2P_VER; out[6] = P2P_K_DECLINE; out[7] = 1;
+}
+static void p2p_build_bye(u8 out[P2P_BYE_BYTES], u64 my_nonce) {
+    out[0] = P2P_MAGIC0; memcpy(out + 1, "DP2P", 4); out[5] = P2P_VER; out[6] = P2P_K_BYE; out[7] = 0;
+    put64(out + 8, my_nonce);
+}
+static void p2p_local_endpoints(u32 *pub_ip, u16 *pub_port, u16 *pub_port2, u16 *mport, u32 *lip, u16 *lport) {
+    if (!local_port) local_address();
+    u32 pip = (u32)p2p_pub_ip;
+    u16 p1 = (u16)p2p_pub_port, p2 = (u16)p2p_pub_port2;
+    u16 mp = map_state == 2 ? (u16)map_port : 0;
+    if (!pip && p2p_upnp_ip) { pip = (u32)p2p_upnp_ip; if (!p1) p1 = mp ? mp : local_port; }
+    *pub_ip = pip; *pub_port = p1; *pub_port2 = p2; *mport = mp; *lip = local_ip; *lport = local_port;
+}
+static void p2p_build_addr(u8 out[P2P_ADDR_BYTES], P2pEntry *e) {
+    u32 pip, lip; u16 p1, p2, mp, lp;
+    p2p_local_endpoints(&pip, &p1, &p2, &mp, &lip, &lp);
+    u8 flags = (pip && p1 ? 1 : 0) | (p2 ? 2 : 0) | (mp ? 4 : 0) | (lip && lp ? 8 : 0);
+    out[0] = P2P_MAGIC0; memcpy(out + 1, "DP2P", 4); out[5] = P2P_VER; out[6] = P2P_K_ADDR; out[7] = flags;
+    put64(out + 8, e->my_nonce);
+    put64(out + 16, e->peer_nonce);
+    put32(out + 24, pip);
+    put16(out + 28, p1);
+    put16(out + 30, p2);
+    put16(out + 32, mp);
+    put32(out + 34, lip);
+    put16(out + 38, lp);
+    e->sent_pub_ip = pip; e->sent_pub_port = p1; e->sent_pub_port2 = p2; e->sent_map_port = mp; e->sent_lan_port = lp;
+}
+static int p2p_addr_changed(const P2pEntry *e) {
+    u32 pip, lip; u16 p1, p2, mp, lp;
+    p2p_local_endpoints(&pip, &p1, &p2, &mp, &lip, &lp);
+    return e->sent_pub_ip != pip || e->sent_pub_port != p1 || e->sent_pub_port2 != p2 ||
+           e->sent_map_port != mp || e->sent_lan_port != lp;
+}
+/* (peers_lock held) 1 if ip is already introduced by the lobby's T_PEERS */
+static int p2p_in_lobby_direct(u32 ip) {
+    for (int i = 0; i < npeers; i++) if (peers[i].ip == ip && peers[i].introduced) return 1;
+    return 0;
+}
+/* (peers_lock held) Find an active side-channel entry for ip, or allocate one (evicting the stalest) */
+static P2pEntry *p2p_find_locked(u32 ip) {
+    for (int i = 0; i < PEERS_MAX; i++) if (p2p_peers[i].active && p2p_peers[i].peer.ip == ip) return &p2p_peers[i];
+    return NULL;
+}
+static P2pEntry *p2p_ensure_locked(u32 ip, u64 t, int *created) {
+    P2pEntry *e = p2p_find_locked(ip);
+    if (e) { e->last_activity = t; if (created) *created = 0; return e; }
+    int slot = -1, oldest = 0;
+    for (int i = 0; i < PEERS_MAX; i++) {
+        if (!p2p_peers[i].active) { slot = i; break; }
+        if (p2p_peers[i].last_activity < p2p_peers[oldest].last_activity) oldest = i;
+    }
+    e = &p2p_peers[slot >= 0 ? slot : oldest];
+    memset(e, 0, sizeof *e);
+    e->active = 1;
+    e->peer.ip = ip;
+    p2p_ip_label(ip, e->peer.name, sizeof e->peer.name);
+    for (int i = 0; i < npeers; i++) if (peers[i].ip == ip && peers[i].name[0]) { snprintf(e->peer.name, sizeof e->peer.name, "%s", peers[i].name); break; }
+    e->peer.state = P_RELAYED;
+    e->my_nonce = random64() | 1;
+    e->offer_t0 = e->next_offer = e->last_activity = t;
+    if (created) *created = 1;
+    return e;
+}
+
+static void p2p_apply_addr_locked(P2pEntry *e, u32 pub_ip, u16 pub_port, u16 pub_port2, u16 mport, u32 lan_ip_, u16 lan_port_, u64 t, Notes *ns) {
+    Peer old = e->peer;
+    int had_intro = old.introduced;
+    Peer fresh;
+    memset(&fresh, 0, sizeof fresh);
+    fresh.ip = old.ip;
+    memcpy(fresh.name, old.name, sizeof fresh.name);
+    fresh.secret = old.secret;
+    fresh.port2 = pub_port2;
+    if (pub_ip && pub_port) add_cand(&fresh, pub_ip, pub_port, C_PUBLIC);
+    {
+        u32 my_pip = (u32)p2p_pub_ip ? (u32)p2p_pub_ip : (u32)p2p_upnp_ip;
+        if (lan_ip_ && lan_port_ && (!pub_ip || !my_pip || pub_ip == my_pip)) add_cand(&fresh, lan_ip_, lan_port_, C_LAN);
+    }
+    if (pub_ip && mport) add_cand(&fresh, pub_ip, mport, C_PORT);
+    if (pub_ip && lan_port_) add_cand(&fresh, pub_ip, lan_port_, C_PORT);
+    fresh.nlob = fresh.ncand;
+    int d = (int)pub_port2 - (int)pub_port, step = d < 0 ? -1 : 1;
+    if (pub_ip && pub_port && pub_port2 && d && d >= -GUESS_SPAN && d <= GUESS_SPAN) {
+        for (int g = (int)pub_port + step; g != (int)pub_port2 && fresh.ncand < fresh.nlob + GUESSES / 4; g += step)
+            add_cand(&fresh, pub_ip, (u16)g, C_GUESS);
+        for (int g = 1; g <= 3 && fresh.ncand < fresh.nlob + GUESSES / 2; g++) {   /* (ports allocated just before STUN1) */
+            int guess = (int)pub_port - d * g;
+            if (guess <= 0 || guess >= 65536) break;
+            add_cand(&fresh, pub_ip, (u16)guess, C_GUESS);
+        }
+        for (int g = 1; fresh.ncand < fresh.nlob + GUESSES; g++) {
+            int guess = (int)pub_port2 + d * g;
+            if (guess <= 0 || guess >= 65536) break;
+            add_cand(&fresh, pub_ip, (u16)guess, C_GUESS);
+        }
+    }
+    fresh.introduced = fresh.secret && fresh.ncand > 0;
+    fresh.in_direct = old.in_direct; fresh.in_relayed = old.in_relayed; fresh.dropped = old.dropped;
+    fresh.out_direct = old.out_direct; fresh.out_relayed = old.out_relayed; fresh.rtt = old.rtt;
+    int same = had_intro && fresh.introduced && old.secret == fresh.secret && old.nlob == fresh.nlob;
+    for (int c = 0; same && c < fresh.nlob; c++) same = same_addr(&old.cand[c].at, &fresh.cand[c].at);
+    if (same) {
+        fresh.state = old.state; fresh.via = old.via; fresh.t0 = old.t0; fresh.last_ack = old.last_ack;
+        fresh.next_hello = old.next_hello; fresh.acks_at = old.acks_at; fresh.acks = old.acks;
+        fresh.rounds = old.rounds; fresh.guessed = old.guessed; fresh.why = old.why; fresh.learnt_at = old.learnt_at;
+        fresh.ever_direct = old.ever_direct; fresh.given_up = old.given_up; fresh.next_retry = old.next_retry;
+        if (old.port2 == fresh.port2) {
+            fresh.ncand = old.ncand;
+            memcpy(fresh.cand, old.cand, sizeof fresh.cand);
+        } else {
+            memcpy(fresh.cand, old.cand, sizeof fresh.cand[0] * (size_t)fresh.nlob);
+            for (int c = fresh.nlob; c < old.ncand; c++)
+                if (old.cand[c].kind == C_LEARNT && fresh.ncand < CANDS) fresh.cand[fresh.ncand++] = old.cand[c];
+            if (fresh.state != P_DIRECT) { fresh.state = P_PUNCHING; fresh.t0 = fresh.next_hello = t; fresh.guessed = 0; }
+        }
+    } else if (fresh.introduced) {
+        char at[24];
+        fresh.state = P_PUNCHING;
+        fresh.t0 = fresh.next_hello = t;
+        InterlockedIncrement(&stat_introduced);
+        note(ns, "p2p: %s exchanged endpoints (%s%s%s); punching through", fresh.name, addr_text(&fresh.cand[0].at, at),
+             fresh.ncand > 1 && fresh.cand[1].kind == C_LAN ? ", LAN" : "",
+             fresh.ncand > fresh.nlob ? ", guessing sequential ports" : "");
+    } else {
+        fresh.state = P_RELAYED;
+    }
+    e->peer = fresh;
+    if (e->peer.introduced && e->peer.state == P_PUNCHING && !same) {
+        for (int c = 0; c < e->peer.nlob; c++) hello(&e->peer, c, t);
+        e->peer.next_hello = t + 100;
+    }
+}
+
+/* Rate-limited DECLINE when P2P is toggled off here (Relay mode) */
+static struct { u32 ip; u64 at; } p2p_declined_sent[8];
+static int p2p_should_decline(u32 src, u64 t) {
+    int k = 0;
+    for (int i = 0; i < 8; i++) {
+        if (p2p_declined_sent[i].ip == src) {
+            if (t - p2p_declined_sent[i].at < 2000) return 0;
+            p2p_declined_sent[i].at = t;
+            return 1;
+        }
+        if (p2p_declined_sent[i].at < p2p_declined_sent[k].at) k = i;
+    }
+    p2p_declined_sent[k].ip = src; p2p_declined_sent[k].at = t;
+    return 1;
+}
+
+/* Intercept a DP2P side-channel packet from T_DATA or T_RB. 1: consumed here (never the game's or rollback's). */
+static int p2p_take(u32 src, u16 dport, const u8 *data, u32 len) {
+    if ((dport != NET_RB_PORT && dport != OLD_EOS_PORT) || len < 8 || data[0] != P2P_MAGIC0 || memcmp(data + 1, "DP2P", 4) || data[5] != P2P_VER)
+        return 0;
+    if (!joined || !lobby || !src || src == my_ip) return 1;
+    int kind = data[6];
+    u64 t = now_ms();
+    if (!p2p_on) {
+        if ((kind == P2P_K_OFFER || kind == P2P_K_ADDR) && p2p_should_decline(src, t)) {
+            u8 dec[P2P_DECLINE_BYTES];
+            p2p_build_decline(dec);
+            p2p_send_relayed(src, dec, sizeof dec);
+            char a[20]; p2p_ip_label(src, a, sizeof a);
+            fprintf(stderr, "[net] p2p: %s offered P2P, declined (Relay mode here)\n", a);
+        }
+        return 1;
+    }
+    Notes ns = {0};
+    u8 send_offer[P2P_OFFER_BYTES], send_addr[P2P_ADDR_BYTES];
+    int do_offer = 0, do_addr = 0;
+    AcquireSRWLockExclusive(&peers_lock);
+    if (p2p_in_lobby_direct(src)) { ReleaseSRWLockExclusive(&peers_lock); return 1; }
+    if (kind == P2P_K_OFFER && len >= P2P_OFFER_BYTES) {
+        u64 their_nonce = get64(data + 8);
+        if (their_nonce) {
+            int created = 0;
+            P2pEntry *e = p2p_ensure_locked(src, t, &created);
+            int reset = e->declined || (e->peer_nonce && e->peer_nonce != their_nonce);
+            if (reset) {
+                e->declined = 0; e->got_addr = 0; e->offer_expired = 0;
+                e->my_nonce = random64() | 1;
+                e->peer.introduced = 0; e->peer.state = P_RELAYED; e->peer.ncand = 0;
+                e->last_addr_sent = 0;
+            }
+            if (!e->got_offer || reset) {
+                e->peer_nonce = their_nonce;
+                e->got_offer = 1;
+                e->peer.secret = p2p_derive_secret(my_ip, e->my_nonce, src, their_nonce);
+                p2p_build_offer(send_offer, e->my_nonce); do_offer = 1;
+                p2p_build_addr(send_addr, e); do_addr = 1; e->last_addr_sent = t;
+                note(&ns, "p2p: %s offered P2P; exchanging endpoints", e->peer.name);
+            } else if (t - e->last_addr_sent >= 400 || p2p_addr_changed(e)) {
+                p2p_build_addr(send_addr, e); do_addr = 1; e->last_addr_sent = t;
+            }
+        }
+    } else if (kind == P2P_K_DECLINE && len >= P2P_DECLINE_BYTES) {
+        P2pEntry *e = p2p_find_locked(src);
+        if (e && !e->declined) {
+            e->declined = 1;
+            e->peer.introduced = 0;
+            e->peer.state = P_RELAYED;
+            note(&ns, "p2p: %s is in Relay mode; using the lobby relay", e->peer.name);
+        }
+    } else if (kind == P2P_K_ADDR && len >= P2P_ADDR_BYTES) {
+        u64 their_nonce = get64(data + 8), echo_nonce = get64(data + 16);
+        P2pEntry *e = p2p_find_locked(src);
+        if (e && their_nonce && echo_nonce == e->my_nonce) {
+            if (!e->got_offer || e->peer_nonce != their_nonce) {
+                e->peer_nonce = their_nonce;
+                e->got_offer = 1;
+                e->declined = 0;
+                e->peer.secret = p2p_derive_secret(my_ip, e->my_nonce, src, their_nonce);
+            }
+            e->got_addr = 1;
+            e->last_activity = t;
+            u32 pip = get32(data + 24), lip = get32(data + 34);
+            u16 p1 = get16(data + 28), p2 = get16(data + 30), mp = get16(data + 32), lp = get16(data + 38);
+            p2p_apply_addr_locked(e, pip, p1, p2, mp, lip, lp, t, &ns);
+            if (!e->last_addr_sent || p2p_addr_changed(e)) {
+                p2p_build_addr(send_addr, e); do_addr = 1; e->last_addr_sent = t;
+            }
+        }
+    } else if (kind == P2P_K_BYE && len >= P2P_BYE_BYTES) {
+        u64 their_nonce = get64(data + 8);
+        P2pEntry *e = p2p_find_locked(src);
+        if (e && (!e->peer_nonce || !their_nonce || e->peer_nonce == their_nonce)) {
+            int was_direct = e->peer.state == P_DIRECT;
+            e->declined = 1;
+            e->peer.introduced = 0;
+            e->peer.state = P_RELAYED;
+            if (was_direct) note(&ns, "p2p: %s switched to Relay; falling back to the lobby relay", e->peer.name);
+        }
+    }
+    ReleaseSRWLockExclusive(&peers_lock);
+    if (do_offer) p2p_send_relayed(src, send_offer, sizeof send_offer);
+    if (do_addr) p2p_send_relayed(src, send_addr, sizeof send_addr);
+    print_notes(&ns);
+    return 1;
+}
+
+static void p2p_tick(u64 t) {
+    if (!joined || !lobby) return;
+    p2p_stun_tick(t);
+    if (!p2p_on) return;
+    int dirty = InterlockedExchange(&p2p_addr_dirty, 0) != 0;
+    Notes ns = {0};
+    struct { u32 dst; u8 buf[P2P_ADDR_BYTES]; u32 len; } out[PEERS_MAX];
+    int nout = 0;
+    AcquireSRWLockExclusive(&peers_lock);
+    for (int i = 0; i < PEERS_MAX; i++) {
+        P2pEntry *e = &p2p_peers[i];
+        if (!e->active) continue;
+        if (t - e->last_activity > P2P_IDLE_MS) {
+            e->active = 0;
+            continue;
+        }
+        if (p2p_in_lobby_direct(e->peer.ip)) {
+            e->active = 0;
+            continue;
+        }
+        if (!e->declined && !e->got_offer && !e->offer_expired) {
+            if (t - e->offer_t0 >= P2P_OFFER_MS) {
+                e->offer_expired = 1;
+                note(&ns, "p2p: no P2P answer from %s (vanilla client or Relay); using the lobby relay", e->peer.name);
+            } else if (t >= e->next_offer && nout < PEERS_MAX) {
+                e->next_offer = t + 250;
+                out[nout].dst = e->peer.ip;
+                p2p_build_offer(out[nout].buf, e->my_nonce);
+                out[nout].len = P2P_OFFER_BYTES;
+                nout++;
+            }
+        } else if (e->got_offer && !e->declined && (dirty || !e->last_addr_sent || (!e->got_addr && t - e->last_addr_sent >= 400))) {
+            if (e->last_addr_sent && !p2p_addr_changed(e) && e->got_addr) {
+                /* endpoints unchanged and peer already sent theirs */
+            } else if (nout < PEERS_MAX) {
+                out[nout].dst = e->peer.ip;
+                p2p_build_addr(out[nout].buf, e);
+                out[nout].len = P2P_ADDR_BYTES;
+                e->last_addr_sent = t;
+                nout++;
+            }
+        }
+        Peer *q = &e->peer;
+        if (!q->introduced) continue;
+        if (q->state == P_DIRECT && t - q->last_ack >= USABLE_MS) {
+            q->state = P_RELAYED;
+            q->t0 = t;
+            note(&ns, "p2p: direct path to %s went quiet; falling back to the lobby relay", q->name);
+        } else if (q->state == P_PUNCHING && t - q->t0 >= PUNCH_MS) {
+            char why[240];
+            q->state = P_RELAYED;
+            q->why = why_relayed(q, why, sizeof why);
+            q->next_retry = t + RETRY_MS;
+            if (!q->ever_direct && !q->given_up) { q->given_up = 1; InterlockedIncrement(&stat_relayed[q->why]); }
+            note(&ns, "p2p: no direct path to %s: %s; through the lobby's relay", q->name, why);
+        }
+        if (t >= q->next_hello) {
+            q->next_hello = t + (q->state == P_PUNCHING ? 100 : q->state == P_DIRECT || t - q->t0 < PUNCH_MS ? 400 : 5000);
+            q->rounds++;
+            int retry = q->state == P_RELAYED && t >= q->next_retry;
+            if (q->state == P_DIRECT) hello(q, q->via, t);
+            else
+                for (int c = 0; c < q->ncand; c++) {
+                    if (q->cand[c].kind == C_GUESS) {
+                        if (!retry && (q->state != P_PUNCHING || (q->rounds & 1) || q->guessed >= GUESS_BUDGET)) continue;
+                        q->guessed++;
+                    }
+                    hello(q, c, t);
+                }
+            if (retry) q->next_retry = t + RETRY_MS;
+        }
+    }
+    ReleaseSRWLockExclusive(&peers_lock);
+    for (int i = 0; i < nout; i++) p2p_send_relayed(out[i].dst, out[i].buf, out[i].len);
+    print_notes(&ns);
+}
+
+int net_p2p_enabled(void) { configure(); return p2p_on != 0; }
+void net_p2p_peer(u32 ip) {
+    configure();
+    if (!p2p_on || !joined || !lobby || !ip || ip == my_ip || (ip & NET_MASK) != NET_SUBNET ||
+        ip == NET_GATEWAY || ip == 0x0A0DFFFEu || ip == NET_BROADCAST) return;
+    u64 t = now_ms();
+    u8 offer[P2P_OFFER_BYTES];
+    int send_now = 0;
+    AcquireSRWLockExclusive(&peers_lock);
+    if (!p2p_in_lobby_direct(ip)) {
+        int created = 0;
+        P2pEntry *e = p2p_ensure_locked(ip, t, &created);
+        if (created) {
+            p2p_build_offer(offer, e->my_nonce);
+            e->next_offer = t + 250;
+            send_now = 1;
+        }
+    }
+    ReleaseSRWLockExclusive(&peers_lock);
+    if (send_now) p2p_send_relayed(ip, offer, sizeof offer);
+}
+void net_p2p_forget(u32 ip) {
+    struct { u32 dst; u8 buf[P2P_BYE_BYTES]; } byes[PEERS_MAX];
+    int nbyes = 0;
+    AcquireSRWLockExclusive(&peers_lock);
+    for (int i = 0; i < PEERS_MAX; i++) {
+        P2pEntry *e = &p2p_peers[i];
+        if (!e->active || (ip && e->peer.ip != ip)) continue;
+        if (e->got_offer && !e->declined && nbyes < PEERS_MAX) {
+            byes[nbyes].dst = e->peer.ip;
+            p2p_build_bye(byes[nbyes].buf, e->my_nonce);
+            nbyes++;
+        }
+        e->active = 0;
+    }
+    ReleaseSRWLockExclusive(&peers_lock);
+    for (int i = 0; i < nbyes; i++) p2p_send_relayed(byes[i].dst, byes[i].buf, P2P_BYE_BYTES);
+}
+void net_p2p_set(int on) {
+    configure();
+    LONG prev = InterlockedExchange(&p2p_on, on ? 1 : 0);
+    if (prev == (on ? 1 : 0)) return;
+    if (!on) {
+        fprintf(stderr, "[net] p2p: switched to Relay mode (falling back to the lobby relay)\n");
+        net_p2p_forget(0);
+    } else {
+        fprintf(stderr, "[net] p2p: enabled (P2P side channel with Relay fallback)\n");
+        InterlockedExchange(&p2p_addr_dirty, 1);
+        u32 recent[8];
+        int n = net_recent_peers(recent, 8, 15000);
+        for (int i = 0; i < n; i++) net_p2p_peer(recent[i]);
+    }
+}
+int net_p2p_state(u32 ip) {
+    configure();
+    if (!p2p_on || !ip) return NET_P2P_OFF;
+    u64 t = now_ms();
+    int st = NET_P2P_OFF;
+    AcquireSRWLockShared(&peers_lock);
+    P2pEntry *e = p2p_find_locked(ip);
+    if (e) {
+        if (e->declined) st = NET_P2P_DECLINED;
+        else if (e->peer.introduced && usable(&e->peer, t)) st = NET_P2P_DIRECT;
+        else if (e->peer.introduced && e->peer.state == P_PUNCHING) st = NET_P2P_PUNCHING;
+        else if (e->peer.introduced || e->offer_expired) st = NET_P2P_RELAYED;
+        else st = NET_P2P_OFFERING;
+    }
+    ReleaseSRWLockShared(&peers_lock);
+    return st;
+}
+
 /* A packet from another player, straight (not from the relay). */
 static void direct_packet(const u8 *p, int n, const struct sockaddr_in *from) {
     u64 t = now_ms();
-    int c = 0;
+    int c = 0, from_p2p = 0;
     if (t >= test_block_at || !lobby || n < DIRECT_HEAD) return;
     u64 secret = get64(p + 4);
     if (p[3] == T_DIRECT && n >= DIRECT_HEAD + 12) {
@@ -1324,16 +1941,17 @@ static void direct_packet(const u8 *p, int n, const struct sockaddr_in *from) {
         u16 sport = get16(b + 8), dport = get16(b + 10);
         int ok = 0;
         AcquireSRWLockShared(&peers_lock);
-        Peer *q = peer_from(secret, from, &c);
+        Peer *q = peer_from(secret, from, p[2], &c, &from_p2p);
         if (q) {
             ok = q->ip == src && (dst == my_ip || dst == NET_BROADCAST || dst == 0xFFFFFFFFu) &&
                  sport != NET_LDN_PORT && dport != NET_LDN_PORT;
             InterlockedIncrement(ok ? &q->in_direct : &q->dropped);
+            if (ok && from_p2p) ((P2pEntry *)q)->last_activity = t;
         }
         ReleaseSRWLockShared(&peers_lock);
         if (ok && dport == OLD_EOS_PORT) return;
         if (ok && rb_take(src, dport, b + 12, (u32)(n - DIRECT_HEAD - 12), &rb_in_direct)) return;   /* (rollback's: the pair's secret is the proof) */
-        if (ok && ldn_in_network(src)) vsock_deliver(src, sport, dst, dport, b + 12, (u32)(n - DIRECT_HEAD - 12));
+        if (ok && (from_p2p || ldn_in_network(src))) vsock_deliver(src, sport, dst, dport, b + 12, (u32)(n - DIRECT_HEAD - 12));
         else if (ok) InterlockedIncrement(&direct_not_in_room);
         return;
     }
@@ -1343,8 +1961,8 @@ static void direct_packet(const u8 *p, int n, const struct sockaddr_in *from) {
     u64 echo = get64(p + 21);
     Notes ns = {0};
     AcquireSRWLockExclusive(&peers_lock);
-    Peer *q = peer_from(secret, from, &c);
-    if (!q && !ack && to_ip == my_ip) q = peer_learn(secret, from_ip, from, t, &c, &ns);   /* (a hello from a port the lobby never saw) */
+    Peer *q = peer_from(secret, from, p[2], &c, &from_p2p);
+    if (!q && !ack && to_ip == my_ip) q = peer_learn(secret, from_ip, from, p[2], t, &c, &ns);   /* (a hello from a port the lobby never saw) */
     if (q && q->ip == from_ip && to_ip == my_ip) {
         Candidate *k = &q->cand[c];
         if (ack) {   /* (an answer to one of our latest hellos there, from there: the path works both ways) */
@@ -1381,8 +1999,13 @@ static void direct_packet(const u8 *p, int n, const struct sockaddr_in *from) {
 }
 
 static void count_relayed_in(u32 src) {
+    u64 t = now_ms();
     AcquireSRWLockShared(&peers_lock);
     for (int i = 0; i < npeers; i++) if (peers[i].ip == src) InterlockedIncrement(&peers[i].in_relayed);
+    for (int i = 0; i < PEERS_MAX; i++) if (p2p_peers[i].active && p2p_peers[i].peer.ip == src) {
+        InterlockedIncrement(&p2p_peers[i].peer.in_relayed);
+        p2p_peers[i].last_activity = t;
+    }
     ReleaseSRWLockShared(&peers_lock);
 }
 
@@ -1424,6 +2047,27 @@ void net_send(u32 src_ip, u16 src_port, u32 dst_ip, u16 dst_port, const void *da
             } else {
                 relayed++;
                 InterlockedIncrement(&q->out_relayed);
+            }
+        }
+        if (p2p_on) {
+            for (int i = 0; i < PEERS_MAX && nd < PEERS_MAX; i++) {
+                P2pEntry *e = &p2p_peers[i];
+                if (!e->active) continue;
+                Peer *q = &e->peer;
+                if (!broadcast && q->ip != dst_ip) continue;
+                e->last_activity = t;
+                int dup = 0;
+                for (int k = 0; k < nd; k++) if (direct[k].ip == q->ip) { dup = 1; break; }
+                if (dup) continue;
+                if (usable(q, t)) {
+                    direct[nd].at = q->cand[q->via].at;
+                    direct[nd].secret = q->secret;
+                    direct[nd++].ip = q->ip;
+                    InterlockedIncrement(&q->out_direct);
+                } else {
+                    relayed++;
+                    InterlockedIncrement(&q->out_relayed);
+                }
             }
         }
         ReleaseSRWLockShared(&peers_lock);
@@ -1472,6 +2116,11 @@ void net_rb_send(u32 dst, const void *data, u32 len) {
         InterlockedIncrement64(&rb_out_data);
         return;
     }
+    if (dst && p2p_on && net_p2p_state(dst) == NET_P2P_DIRECT) {   /* (side-channel P2P: straight even on protocol v3 W_RB) */
+        net_send(my_ip, NET_RB_PORT, dst, NET_RB_PORT, data, len);
+        InterlockedIncrement64(&rb_out_data);
+        return;
+    }
     int rb = lobby_has_rb(), in_room = dst ? is_room_peer(dst) : 1;
     if (in_room || !rb) {   /* (straight there, or the lobby's DATA within the room) */
         net_send(my_ip, NET_RB_PORT, to, NET_RB_PORT, data, len);
@@ -1498,6 +2147,7 @@ void net_note_peer(u32 ip) {
     }
     noted[k].ip = ip; noted[k].at = t; noted[k].order = ++noted_order;
     ReleaseSRWLockExclusive(&noted_lock);
+    net_p2p_peer(ip);
 }
 int net_recent_peers(u32 *out, int max, u32 within_ms) { return net_match_peers(out, max, within_ms, within_ms); }
 int net_match_peers(u32 *out, int max, u32 within_ms, u32 apart_ms) {
@@ -1798,11 +2448,17 @@ static DWORD WINAPI map_thread(LPVOID unused) {
     if (!ext && !testing) {   /* (UPnP: as for a hosted room) */
         char pub[64] = "";
         lan_address();
-        if (upnp_add(lp, "SSBU netplay (online lobby)", pub, sizeof pub) == 1) { ext = lp; snprintf(map_how, sizeof map_how, "UPnP"); }
+        if (upnp_add(lp, "SSBU netplay (online lobby)", pub, sizeof pub) == 1) {
+            ext = lp; snprintf(map_how, sizeof map_how, "UPnP");
+            unsigned a, b, cc, d;
+            if (pub[0] && !unreachable_address(pub) && sscanf(pub, "%u.%u.%u.%u", &a, &b, &cc, &d) == 4)
+                InterlockedExchange(&p2p_upnp_ip, (LONG)(a << 24 | b << 16 | cc << 8 | d));
+        }
     }
     if (ext) {
         InterlockedExchange(&map_port, ext);
         InterlockedExchange(&map_state, 2);
+        InterlockedExchange(&p2p_addr_dirty, 1);
         InterlockedExchange(&sim_upnp, 1);   /* (tests: the simulated router forwards the port now) */
         atexit(map_close);
         fprintf(stderr, "[net] %s: the router forwards outside UDP port %u to this game's port %u: direct paths even where it changes ports\n",
@@ -1821,11 +2477,12 @@ static DWORD WINAPI map_thread(LPVOID unused) {
 }
 static void map_start(void) {   /* (client thread: joined a lobby, local_port known) */
     if (map_state || !local_port) return;
+    if (!direct_ok && !p2p_on) return;   /* (may be toggled on later via net_p2p_set) */
     const char *u = getenv("SSBU_NET_UPNP"), *gw = getenv("SSBU_NET_TEST_GATEWAY");
     u32 lobby_ip = ntohl(relay_at.sin_addr.s_addr);
     int testing = gw && *gw;
     int nearby = bound_loopback || (lobby_ip >> 24) == 127 || (lobby_ip >> 24) == 10 || (lobby_ip >> 20) == 0xAC1 || (lobby_ip >> 16) == 0xC0A8;
-    if (!direct_ok || (!testing && ((u && !strcmp(u, "0")) || nearby))) { map_state = 3; return; }
+    if (!testing && ((u && !strcmp(u, "0")) || nearby)) { map_state = 3; return; }
     map_state = 1;
     CloseHandle(CreateThread(NULL, 0, map_thread, NULL, 0, NULL));
 }
@@ -2789,13 +3446,14 @@ static DWORD WINAPI client_thread(LPVOID unused) {
             fprintf(stderr, "[net] lost the relay %s; reconnecting\n", relay_text);
             if (lan_mode) { lan_wait(); last_join = 0; }   /* (the next host heard on this network: the lost one is heard no more) */
         }
-        if (joined && t - last_tick >= 50) { peers_tick(t); last_tick = t; }
+        if (joined && t - last_tick >= 50) { peers_tick(t); p2p_tick(t); last_tick = t; }
         if (joined) v3_tick(t);
         struct sockaddr_in from;
         int n = net_recv(buf, sizeof buf, &from);
+        if (n >= 20 && p2p_stun_take(buf, n)) continue;
         if (n < 4 || buf[0] != MAGIC0 || buf[1] != MAGIC1) continue;
         if (!same_addr(&from, &relay_at)) {   /* (another player, straight) */
-            if (buf[2] == proto && joined) direct_packet(buf, n, &from);
+            if ((buf[2] == proto || buf[2] == NET_PROTOCOL || buf[2] == NET_PROTOCOL_V3) && joined) direct_packet(buf, n, &from);
             continue;
         }
         heard = 1;
@@ -2803,6 +3461,7 @@ static DWORD WINAPI client_thread(LPVOID unused) {
         switch (buf[3]) {
         case T_DATA:
             if (n >= 16 && joined) {
+                if (p2p_take(get32(buf + 4), get16(buf + 14), buf + 16, (u32)(n - 16))) break;
                 if (get16(buf + 14) == OLD_EOS_PORT) break;
                 if (get16(buf + 12) != NET_LDN_PORT) count_relayed_in(get32(buf + 4));
                 if (!rb_take(get32(buf + 4), get16(buf + 14), buf + 16, (u32)(n - 16), &rb_in_relayed))
@@ -2811,7 +3470,7 @@ static DWORD WINAPI client_thread(LPVOID unused) {
             break;
         case T_WELCOME:
             if (n < 26 || get64(buf + 4) != nonce) break;
-            if (!joined) { clear_peers(); v3_new_start(); }   /* (a new start: the lobby counts PEERS from 1 again) */
+            if (!joined) { clear_peers(); p2p_stun_reset(); v3_new_start(); }   /* (a new start: the lobby counts PEERS from 1 again) */
             my_ip = get32(buf + 12);
             cookie = get64(buf + 16);
             InterlockedExchange(&lobby, buf[24] & W_LOBBY);
@@ -2902,7 +3561,10 @@ static DWORD WINAPI client_thread(LPVOID unused) {
             if (n >= 4 + MATCH_STATE_SIZE && lobby_has(W_MATCH)) match_state(buf + 4);
             break;
         case T_RB:   /* (source u32, message: from a player of this lobby code, through the lobby) */
-            if (n > 8 && lobby_has(W_RB)) rb_take(get32(buf + 4), NET_RB_PORT, buf + 8, (u32)(n - 8), &rb_in_lobby);
+            if (n > 8 && lobby_has(W_RB)) {
+                if (!p2p_take(get32(buf + 4), NET_RB_PORT, buf + 8, (u32)(n - 8)))
+                    rb_take(get32(buf + 4), NET_RB_PORT, buf + 8, (u32)(n - 8), &rb_in_lobby);
+            }
             break;
         }
     }
@@ -2995,6 +3657,22 @@ int net_peer_quality(NetPeerQ *out, int max) {
         int quiet = q->last_ack && t - q->last_ack > 2000 && direct;
         o->quality = quiet ? 2 : !direct ? 1 : q->rtt <= 60 ? 0 : q->rtt <= 120 ? 1 : 2;
     }
+    if (p2p_on) {
+        for (int i = 0; i < PEERS_MAX && n < max; i++) {
+            if (!p2p_peers[i].active) continue;
+            const Peer *q = &p2p_peers[i].peer;
+            int dup = 0;
+            for (int j = 0; j < npeers; j++) if (peers[j].ip == q->ip) { dup = 1; break; }
+            if (dup) continue;
+            NetPeerQ *o = &out[n++];
+            snprintf(o->name, sizeof o->name, "%s", q->name);
+            int direct = usable(q, t);
+            o->relayed = !direct;
+            o->rtt_ms = direct ? (int)q->rtt : -1;
+            int quiet = q->last_ack && t - q->last_ack > 2000 && direct;
+            o->quality = quiet ? 2 : !direct ? 1 : q->rtt <= 60 ? 0 : q->rtt <= 120 ? 1 : 2;
+        }
+    }
     ReleaseSRWLockShared(&peers_lock);
     return n;
 }
@@ -3052,6 +3730,20 @@ void net_status(char *out, size_t n) {
             relayed_mine |= peers[i].why == WHY_MINE || peers[i].why == WHY_BOTH;
             int w = snprintf(out + l, n - l, "%s%s %s", i ? ", " : "\nRoom: ", peers[i].name, peer_state(&peers[i], t, st));
             l = w < 0 ? n - 1 : l + (size_t)w < n ? l + (size_t)w : n - 1;
+        }
+        if (p2p_on) {
+            int shown = 0;
+            for (int i = 0; i < PEERS_MAX && l + 1 < n; i++) {
+                if (!p2p_peers[i].active) continue;
+                const Peer *q = &p2p_peers[i].peer;
+                char st[48];
+                relayed_mine |= q->why == WHY_MINE || q->why == WHY_BOTH;
+                const char *ps = p2p_peers[i].declined ? "relayed (peer on Relay)"
+                               : q->introduced ? peer_state(q, t, st)
+                               : p2p_peers[i].offer_expired ? "relayed" : "relayed (negotiating P2P)";
+                int w = snprintf(out + l, n - l, "%s%s %s", shown++ ? ", " : "\nP2P: ", q->name, ps);
+                l = w < 0 ? n - 1 : l + (size_t)w < n ? l + (size_t)w : n - 1;
+            }
         }
         ReleaseSRWLockShared(&peers_lock);
         if (relayed_mine && l + 1 < n)   /* (what turns direct paths on) */

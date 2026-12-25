@@ -42,6 +42,7 @@ namespace OpenSmash.Core
             "code" => lobby == "private" || lobby == "custom" || lobby == "host",
             "server" => lobby == "custom",
             "direct" => OwnRoom(lobby),
+            "p2p" => lobby != "offline",
             "region" => OfficialServer(lobby) && !regionOverride,
             _ => true,
         };

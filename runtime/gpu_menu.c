@@ -236,7 +236,7 @@ enum {
     R_LOBBY, R_MATCH_FIND, R_MATCH_CANCEL, R_ROOMS,
     R_UI_LANGUAGE, R_LANGUAGE, R_VOLUME, R_UW_ONLINE, R_OPEN_LOGS, R_RESTART, R_QUIT, R_REMAP_BACK, R_MODS_STATE, R_MOD_CODE, R_MODS_OFF, R_LAN_ROOMS,
     R_KEYS, R_KEYS_BACK, R_KEYS_RESET, R_RENDERER, R_ROOMS_PREV, R_ROOMS_NEXT, R_ROOMS_GAME_PAGE, R_RUNAHEAD, R_NET_ROLLBACK, R_NET_DELAY, R_NET_REGION,
-    R_FRAMERATE, R_MOTION,
+    R_FRAMERATE, R_MOTION, R_NET_P2P,
     R_PADSEL_FIRST = 300, /* + the controller's place (PAD_SLOTS at most): opens its settings */
     R_REMAP_FIRST = 100,  /* + console button */
     R_MOD_FIRST = 200,    /* + the mod's place in mods.json (MENU_MODS at most) */
@@ -246,7 +246,7 @@ enum {
     R_ASSIGN, R_ASSIGN_BACK, R_ASSIGN_WAIT, R_REMAP_RESET, R_STICKS_RESET, R_RUMBLE_RESET, R_CTRLS, R_CTRLS_BACK,
     R_ROOM_FIRST = 600    /* + the room's place on the page of rooms shown (ROOM_PAGE at most); the plain ids before R_REMAP_FIRST (100) stay under it */
 };
-_Static_assert(R_MOTION < R_REMAP_FIRST, "the plain row ids must stay under R_REMAP_FIRST");
+_Static_assert(R_NET_P2P < R_REMAP_FIRST, "the plain row ids must stay under R_REMAP_FIRST");
 #define IS_KEY(id) ((id) >= R_KEY_FIRST && (id) < R_KEY_FIRST + PAD_KEYS)
 #define IS_REMAP(id) ((id) >= R_REMAP_FIRST && (id) < R_REMAP_FIRST + 16)
 
@@ -328,7 +328,7 @@ static volatile LONG osk_state;
 static char osk_title[160], osk_text[1024];
 static int osk_max = 32, osk_min, osk_scripted; /* (osk_scripted: SSBU_MENU_OSK's, nobody waits for it) */
 
-static struct { int mode; char custom[128], code[40], name[40], host_room[40]; int direct, protocol, rollback; } net;
+static struct { int mode; char custom[128], code[40], name[40], host_room[40]; int direct, p2p, protocol, rollback; } net;
 enum { NET_PUBLIC, NET_PRIVATE, NET_CUSTOM, NET_OFFLINE, NET_LAN, NET_HOST, NET_MODE_COUNT };
 /* (the first choice is the official lobby: relay only, one server a region - net_region.c. OpenSmash 0.5.0: Epic Online
  * Services are gone, and an "eos" line in online_server.txt reads as the official lobby, net_relay.c) */
@@ -362,6 +362,9 @@ static void net_load(void)
     settings_line_read(config_path(CONFIG_ONLINE_NAME), net.name, sizeof net.name);
     char direct[16] = "";
     net.direct = !(settings_line_read(config_path(CONFIG_ONLINE_DIRECT), direct, sizeof direct) && !_strnicmp(direct, "off", 3));
+    char p2p[16] = "";
+    net.p2p = settings_line_read(config_path(CONFIG_ONLINE_P2P), p2p, sizeof p2p) &&
+              (!_strnicmp(p2p, "p2p", 3) || !_strnicmp(p2p, "on", 2) || p2p[0] == '1');
     char rollback[16] = "";   /* (net_relay.c's net_rollback_default reads it the same way) */
     net.rollback = !(settings_line_read(config_path(CONFIG_ONLINE_ROLLBACK), rollback, sizeof rollback) && !_strnicmp(rollback, "off", 3));   /* (on by default: net_relay.c) */
     char protocol[16] = "";   /* (net_relay.c reads it the same way) */
@@ -1458,6 +1461,9 @@ static void build(void)
         r = add(R_NET_DIRECT, K_CHOICE, W_RESTART, "Direct connections",
                 "Private rooms and This network (LAN) only. On: players connect to each other directly (less lag), and a room on this network is announced. Off: everything goes through the host's game. The official lobbies never use direct connections.");
         snprintf(r->value, sizeof r->value, "%s", on_off(net.direct));
+        r = add(R_NET_P2P, K_CHOICE, W_NOW, "Match connection",
+                "P2P: tries a direct connection with other OpenSmash-Dragoon players during match negotiation (shares your IP with that opponent only; falls back to Relay for vanilla players, Relay-mode players, or when hole punching fails). Relay: always through the lobby. Takes effect at once.");
+        snprintf(r->value, sizeof r->value, "%s", net.p2p ? ui_text("P2P (Relay fallback)") : ui_text("Relay"));
         r = add(R_NET_DELAY, K_CHOICE, W_NOW, "Input delay",
                 "The frames before your inputs count online (Auto: chosen from the connection). A number is yours alone, the other player keeps theirs. Fewer frames mean more rollbacks on a slow connection; with rollback netcode off, the match stutters instead. Counts from the next match.");
         {
@@ -2041,6 +2047,11 @@ static void change(const Row *row, int dir)
     case R_NET_DIRECT:
         net.direct = !net.direct;
         settings_line_write(config_path(CONFIG_ONLINE_DIRECT), net.direct ? "on" : "off");
+        break;
+    case R_NET_P2P:
+        net.p2p = !net.p2p;
+        settings_line_write(config_path(CONFIG_ONLINE_P2P), net.p2p ? "p2p" : "relay");
+        net_p2p_set(net.p2p);
         break;
     case R_NET_DELAY: /* Auto, 0 .. 25, round */
     {
