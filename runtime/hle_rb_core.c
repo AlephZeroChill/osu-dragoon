@@ -1500,7 +1500,7 @@ static int own_delay_pick(void) {
     const char *e = getenv("SSBU_RB_OWN_DELAY");
     int want = e && *e ? (*e >= '0' && *e <= '9' ? atoi(e) : -1) : net_online ? online_delay_setting() : -1;
     net_own_fixed = want >= 0;
-    return want < 0 ? (net_own_auto > 0 ? net_own_auto : net_delay) : want < 1 ? 1 : want > 15 ? 15 : want;
+    return want < 0 ? (net_own_auto > 0 ? net_own_auto : net_delay) : want > 15 ? 15 : want;
 }
 /* (hle_hid.c) the other PC's player's controller slot, in net mode: connected here as a Pro Controller always */
 int rb_slot_remote(u32 id) { return net_mode == 2 && net_local >= 0 && id < (u32)net_n && id != (u32)net_local; }
@@ -1878,7 +1878,17 @@ static void net_resync(u32 f, u32 key) {
      * states kept: a wrong guess left uncorrected is joined by one run again, however long. Checked here, before the
      * mismatch is put: in net_step it would have taken the place of a wrong guess's own, never rolled back then) */
     u32 found = 0;
-    if (net_resync_same > 0 && f > 0 && key > f && rb_ring_find(f - 1, &found) >= 0 && key - found > (u32)net_resync_deep) {
+    int found_age = f > 0 && key > f ? rb_ring_find(f - 1, &found) : -1;
+    if (found_age >= 0 && !rbn_pads_kept(found + 1)) {
+        net_resync_seen = seen;
+        net_resync_hopeless = f + 1;
+        net_resync_impossible++;
+        if (net_resync_impossible <= 5)
+            fprintf(stderr, "[rb] net mode: RESYNC IMPOSSIBLE: the newest state before logic frame %u is %u (%u frames back), outside the %d-frame pad ring: "
+                    "replaying from it would drop inputs, so the games go on apart\n", f, found, key - found, RBN_RING);
+        return;
+    }
+    if (net_resync_same > 0 && found_age >= 0 && key - found > (u32)net_resync_deep) {
         net_resync_seen = seen;
         if (++net_resync_too_deep <= 3)
             fprintf(stderr, "[rb] net mode: RESYNC LEFT OUT: the games differ from logic frame %u, the newest state before it is %u, %u frames before this game's %u (at most %d, SSBU_RB_RESYNC_DEPTH)\n",
@@ -2041,9 +2051,11 @@ static void net_early_send(u32 key) {
     if (!early_send_on() || !S.in_fight || !net_armed || !net_got || net_done || rb_catchup || net_resync_pending) return;
     if (GetCurrentThreadId() != S.thread || key != pr_sp_lf || key == early_key || key < net_key0) return;
     early_key = key;
-    rbn_local(key + 1, net_live == 1 ? net_live_pad : net_pad(net_local, key + 1));
+    /* Queue for key + delay (not key + 1 + delay): live input read during frame key applies after
+     * exactly `delay` frames, matching rbn_local()'s contract and solo rollback. */
+    rbn_local(key, net_live == 1 ? net_live_pad : net_pad(net_local, key));
     u32 nw = rbn_local_newest();
-    if (net_sent_at[nw & (RBN_RING - 1)] != nw) { net_sent_at[nw & (RBN_RING - 1)] = nw; net_sent_ms[nw & (RBN_RING - 1)] = now_ms(); }
+    if (nw && net_sent_at[nw & (RBN_RING - 1)] != nw) { net_sent_at[nw & (RBN_RING - 1)] = nw; net_sent_ms[nw & (RBN_RING - 1)] = now_ms(); }
     net_send(key);
     early_sends++;
 }
@@ -2901,6 +2913,14 @@ static void net_step(Cpu *c, u64 frame) {
         if (loop_early && lazy && rb_fast <= 0 && net_mode == 1) net_deliver(key, 0);
     }
     int skip_save = lazy && rb_fast <= 0 && net_remote_low() >= key + 1;   /* (every other player's: M7) */
+    /* Periodic anchor state during long clean stretches (no guessed frames): keeps a recent savestate well inside
+     * RBN_RING (256) and SSBU_RB_RESYNC_DEPTH (90) so a resync never replays stale/dropped pads or hundreds of frames. */
+    {   static int anchor_every = -1;
+        if (anchor_every < 0) { const char *e = getenv("SSBU_RB_ANCHOR_EVERY"); anchor_every = e && *e ? atoi(e) : 60; if (anchor_every < 0) anchor_every = 0; }
+        if (skip_save && anchor_every > 0 && net_mode == 2 && !solo_live && lf_new &&
+            (!rb_ring_count() || (key > rb_ring_tag(0) && key - rb_ring_tag(0) >= (u32)anchor_every)))
+            skip_save = 0;
+    }
     /* SSBU_RB_NET_SAVE_EVERY=<n> (default 2): a state at least every n-th logic frame while pads are guessed, not every
      * one. A wrong guess at m then loads the newest state at m - 1 or before (rb_ring_find): at most n - 1 frames more
      * run again, and only on a rollback, while a save is paid at every guessed frame (a save cost 6.7 ms on average,
@@ -2947,6 +2967,7 @@ static void net_step(Cpu *c, u64 frame) {
      * spared a save of every page its frames wrote (7-9 ms at 120 ms one way). SSBU_RB_RERUN_LAST_SAVE=1: saved. Also when the
      * catch-up kept no state of its own (the default, above): the next frame saves; SSBU_RB_RERUN_LAST_DEFER=0: saved
      * then, as before.) */
+    int was_catch_last = catch_last;
     {   static int last_save = -1;
         if (last_save < 0) { const char *e = getenv("SSBU_RB_RERUN_LAST_SAVE"); last_save = e && *e == '1'; }
         static int last_defer = -1;
@@ -2979,7 +3000,7 @@ static void net_step(Cpu *c, u64 frame) {
     }
     if (rb_fast > 0) return;
     if (solo_live) {
-        if (catch_last && solo_take_rolled_same()) {
+        if (was_catch_last && solo_take_rolled_same()) {
             /* (rolled back to solo_done at rb_solo_handler: this safe point already ran on the first pass;
              * skip solo_frame so the next frame K runs with rb_fast == 0 and hits vi_double_wait()) */
             pace_end_ms = now_ms();
@@ -2994,9 +3015,14 @@ static void net_step(Cpu *c, u64 frame) {
         pace_frame(key, lf_new, now_ms());   /* (after the save: this PC's own saves are part of its frame) */
         /* this game's pad for the frame `delay` on; the peer's that came; ours to the peer; then the next
          * frame waits while it would run too far ahead of the peer's pads, or for the frame advantage */
-        rbn_local(key, net_live == 1 ? net_live_pad : net_pad(net_local, key));
+        if (!early_send_on()) {
+            rbn_local(key, net_live == 1 ? net_live_pad : net_pad(net_local, key));
+        } else if (key > net_key0 && early_key < key - 1) {
+            /* (early_send queues frame key at its first pad read; fill key - 1 here only if that frame skipped pad reads) */
+            rbn_local(key - 1, net_live == 1 ? net_live_pad : net_pad(net_local, key - 1));
+        }
         u32 nw = rbn_local_newest();
-        if (net_sent_at[nw & (RBN_RING - 1)] != nw) { net_sent_at[nw & (RBN_RING - 1)] = nw; net_sent_ms[nw & (RBN_RING - 1)] = now_ms(); }
+        if (nw && net_sent_at[nw & (RBN_RING - 1)] != nw) { net_sent_at[nw & (RBN_RING - 1)] = nw; net_sent_ms[nw & (RBN_RING - 1)] = now_ms(); }
         net_receive(key);
         net_compare(key);
         if (early_send_on() == 1 && early_key && early_key + 1 == key) early_skipped++;   /* (SSBU_RB_EARLY_SEND: sent at the frame's first read) */
@@ -3158,6 +3184,14 @@ static void net_rollback(Cpu *c, u64 frame, u32 key, u32 m) {
                     "the games go on apart\n", net_resync_min, m - 1, m, found);
         rb_release_held(); return;
     }
+    if (net_mode == 2 && !solo_live && !rbn_pads_kept(found + 1)) {
+        if (net_resync_pending && m == net_resync_last) { net_resync_pending = 0; net_resync_impossible++; if (net_resync_same > 0) net_resync_same--; net_resync_hopeless = m + 1; }
+        else net_impossible++;
+        if (++net_too_deep <= 5)
+            fprintf(stderr, "[rb] net mode: ROLLBACK IMPOSSIBLE: state %u (%u frames before %u) is outside the %d-frame pad ring: "
+                    "replaying from it would drop inputs\n", found, key - found, key, RBN_RING);
+        rb_release_held(); return;
+    }
     int depth = (int)(key - found);
     net_extra += (long long)(m - 1 - found);   /* (frames run again only because no state was kept at m - 1) */
     if (net_resync_pending) { net_resync_pending = 0; net_resync_key = key; }
@@ -3184,6 +3218,7 @@ static void net_rollback(Cpu *c, u64 frame, u32 key, u32 m) {
     for (int older = age + 1; older <= age + 3; older++) {
         u32 tag = rb_ring_tag(older);
         if (!tag || tag < net_key0) break;
+        if (net_mode == 2 && !solo_live && !rbn_pads_kept(tag + 1)) break;
         int d = (int)(key - tag);
         net_rollbacks++; net_rerun += d; net_depth[d < 15 ? d : 15]++; net_older++;
         for (u32 f = tag + 1; f <= key; f++) if (f - net_key0 < 1u << 20) net_final[f - net_key0] = 0;
@@ -3279,6 +3314,10 @@ static int net_pad_for(u32 id, u32 key, u64 *buttons, i32 *lx, i32 *ly, i32 *rx,
         net_live_pad = rbn_rest(l);
     }
     if (net_mode == 2 && (int)id == net_local && rb_fast <= 0) net_early_send(key);   /* (SSBU_RB_EARLY_SEND) */
+    if (net_mode == 2 && (int)id == net_local && rb_fast <= 0 && rbn_local_newest() < key) {
+        /* Guard 0-frame delay / skipped early-send: never read `none` for `key` and later fill `local_pad[key]` with a different pad. */
+        rbn_local(key, net_live == 1 ? net_live_pad : net_pad(net_local, key));
+    }
     if ((int)id >= (net_mode == 2 ? net_n : 2)) return 0;
     RbnPad p = net_mode == 2 ? rbn_get((int)id, key, NULL) : id == 0 ? net_pad(0, key) : rbn_get(1, key, NULL);
     {   /* (tests, #389: SSBU_RB_TEST_SPLIT=<logic frame>[,<frames>]: on player 1's game, those frames

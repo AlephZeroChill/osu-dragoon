@@ -21,8 +21,8 @@ class EarlySend(unittest.TestCase):
         c = core()
         f = c[c.index('static void net_early_send(u32 key) {'):]
         f = f[:f.index('\n}\n')]
-        # the safe point K + 1 queues rbn_local(K + 1, ...) with the pad read in frame K: the early send queues the same
-        self.assertIn('rbn_local(key + 1, net_live == 1 ? net_live_pad : net_pad(net_local, key + 1));', f)
+        # early send queues rbn_local(key, ...) for key + delay (matching solo rollback and rbn_local's contract)
+        self.assertIn('rbn_local(key, net_live == 1 ? net_live_pad : net_pad(net_local, key));', f)
         self.assertIn('rbn_local(key, net_live == 1 ? net_live_pad : net_pad(net_local, key));', c)
         # only a real pass of the frame after the safe point, on the safe point's thread, once a frame
         for cond in ('GetCurrentThreadId() != S.thread', 'key != pr_sp_lf', 'key == early_key', 'rb_catchup', 'net_done'):

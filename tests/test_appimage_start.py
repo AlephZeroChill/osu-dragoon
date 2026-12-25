@@ -140,6 +140,16 @@ class Start(unittest.TestCase):
         self.assertEqual(self.read('tools/a.py'), 'v3')
         self.assertIn('v0.6.4-dragoon.3', self.read('build-linux/shipped.txt'))
 
+    def test_update_only_error_does_not_open_gui_dialog(self):
+        from unittest import mock
+        os.makedirs(self.home)
+        pathlib.Path(self.home, 'thesis.txt').write_text('not an appimage folder')
+        one = self.package('one', {'tools/a.py': 'v2'})
+        with mock.patch.object(self.start, 'PACKAGE', one), \
+                mock.patch.dict(os.environ, {'OPENSMASH_HOME': self.home}), \
+                mock.patch.object(self.start, 'show', side_effect=AssertionError('must not block on GUI dialog')):
+            self.assertEqual(self.start.main(['--update-only']), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

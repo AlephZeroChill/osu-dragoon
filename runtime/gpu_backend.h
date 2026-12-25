@@ -28,6 +28,7 @@ typedef struct GfxBackend {
     void (*stream_wrote)(u64 va, u64 bytes);
     void (*guest_wrote)(u64 va, u64 bytes);
     void (*stream_end)(void);
+    void (*flush)(void);   /* (NULL: none; Vulkan submits recorded work early when the GPU queue drains) */
     void (*gpu_unmapped)(u64 va, u64 size);
     void (*guest_unmapped)(u64 addr, u64 size);
     int (*draw_logging)(void);
@@ -52,6 +53,7 @@ static inline void gfx_resident_written(u64 va, u64 bytes) { gfx_backend.residen
 static inline void gfx_stream_wrote(u64 va, u64 bytes) { gfx_backend.stream_wrote(va, bytes); }
 static inline void gfx_guest_wrote(u64 va, u64 bytes) { gfx_backend.guest_wrote(va, bytes); }
 static inline void gfx_stream_end(void) { gfx_backend.stream_end(); }
+static inline void gfx_flush(void) { if (gfx_backend.flush) gfx_backend.flush(); }
 static inline void gfx_gpu_unmapped(u64 va, u64 size) { gfx_backend.gpu_unmapped(va, size); }
 static inline void gfx_guest_unmapped(u64 addr, u64 size) { gfx_backend.guest_unmapped(addr, size); }
 static inline int gfx_draw_logging(void) { return gfx_backend.draw_logging(); }
@@ -88,6 +90,7 @@ void gfx_stream_wrote(u64 va, u64 bytes);
  * bytes 0: somewhere unknown). */
 void gfx_guest_wrote(u64 va, u64 bytes);
 void gfx_stream_end(void);   /* (after each submission) */
+static inline void gfx_flush(void) {}
 /* Memory taken away (hle_nv.c, once the GPU thread's queued work has run): the GPU mapping of
  * [va, va + size) changed or went, or guest memory [addr, addr + size) the GPU may read is
  * about to be decommitted. What the back end made from it and keeps is dropped. */

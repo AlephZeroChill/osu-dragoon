@@ -20,20 +20,26 @@ public sealed partial class MainWindow
     sealed record ShippedMeta(string Runtime, string Commit, string Tag, string Repo);
 
     DragoonRelease? _dragoonRelease;
+    DateTime _dragoonCheckedAtUtc;
+    string _dragoonLastError = "";
 
-    // Remove *.old executables/DLLs renamed aside during an earlier in-app update on Windows.
-    static void CleanupOldUpdateFiles(Project p)
+    // Remove *.old / stale *.upd files left behind by an earlier in-app update (including subdirectories under build/ and deps/).
+    internal static void CleanupOldUpdateFiles(Project p)
     {
         try
         {
-            string[] dirs = [p.Root, p.PathIn("build"), p.PathIn("deps", "python")];
-            foreach (string dir in dirs)
+            if (Directory.Exists(p.Root))
+            {
+                foreach (string pattern in new[] { "*.old", "*.upd" })
+                    foreach (string file in Directory.EnumerateFiles(p.Root, pattern, SearchOption.TopDirectoryOnly))
+                        try { File.Delete(file); } catch (Exception) { }
+            }
+            foreach (string dir in new[] { p.PathIn("build"), p.PathIn("deps") })
             {
                 if (!Directory.Exists(dir)) continue;
-                foreach (string file in Directory.EnumerateFiles(dir, "*.old"))
-                {
-                    try { File.Delete(file); } catch (Exception) { }
-                }
+                foreach (string pattern in new[] { "*.old", "*.upd" })
+                    foreach (string file in Directory.EnumerateFiles(dir, pattern, SearchOption.AllDirectories))
+                        try { File.Delete(file); } catch (Exception) { }
             }
         }
         catch (Exception) { }
@@ -119,9 +125,10 @@ public sealed partial class MainWindow
         return Regex.IsMatch(first, @"^[0-9a-fA-F]{64}$") ? first.ToLowerInvariant() : null;
     }
 
-    static bool SameReleaseCommit(string localCommit, string releaseCommit)
+    internal static bool SameReleaseCommit(string localCommit, string releaseCommit)
     {
         if (localCommit.Length < 7 || releaseCommit.Length < 7) return false;
+        if (!localCommit.All(Uri.IsHexDigit) || !releaseCommit.All(Uri.IsHexDigit)) return false;
         return localCommit.StartsWith(releaseCommit, StringComparison.OrdinalIgnoreCase)
             || releaseCommit.StartsWith(localCommit, StringComparison.OrdinalIgnoreCase);
     }
@@ -143,6 +150,7 @@ public sealed partial class MainWindow
         _updateBusy = true;
         _updateStatus = "checking";
         _dragoonRelease = null;
+        _dragoonLastError = "";
         Surface.SetUpdateResult("checking", "");
         string localShown = meta.Tag.Length > 0 ? meta.Tag : meta.Commit;
         string remoteShown = "", message = "";
@@ -155,6 +163,7 @@ public sealed partial class MainWindow
             if (response.StatusCode == HttpStatusCode.NotFound)
             {
                 _updateStatus = "uptodate";
+                _dragoonCheckedAtUtc = DateTime.UtcNow;
                 message = "No binary release has been published on GitHub yet.";
             }
             else
@@ -194,10 +203,12 @@ public sealed partial class MainWindow
                     behind = 1;
                     message = $"Release {tag} is available ({asset.Value.Name}). Your saves, mods, and settings are preserved.";
                 }
+                _dragoonCheckedAtUtc = DateTime.UtcNow;
             }
         }
         catch (Exception error)
         {
+            _dragoonLastError = error.Message;
             // At boot, offline/rate-limited checks shouldn't alarm the user; show clearly on manual check.
             if (atBoot)
             {
@@ -219,16 +230,24 @@ public sealed partial class MainWindow
             && !Surface.GameRunning && !Surface.OperationRunning && !Surface.HasPrompt)
         {
             string choice = await Surface.ShowUpdatePrompt();
-            if (choice == "update" && !_closed) await ApplyDragoonUpdate();
+            if (choice == "update" && !_closed) await ApplyDragoonUpdate(fromPrompt: true);
         }
     }
 
-    async Task ApplyDragoonUpdate()
+    async Task ApplyDragoonUpdate(bool fromPrompt = false)
     {
         if (_closed || _updateBusy || Surface.OperationRunning || Surface.GameRunning || _project == null) return;
-        // Always refresh from GitHub so a launcher left open for hours installs the actual latest release.
-        await CheckDragoonUpdate();
-        if (_dragoonRelease == null) return;
+        // Refresh from GitHub if no release is cached or the check is older than 5 minutes, avoiding redundant calls on immediate clicks.
+        if (_dragoonRelease == null || DateTime.UtcNow - _dragoonCheckedAtUtc > TimeSpan.FromMinutes(5))
+        {
+            await CheckDragoonUpdate();
+            if (_dragoonRelease == null)
+            {
+                if (fromPrompt && !_closed && _dragoonLastError.Length > 0)
+                    Surface.Alert("UPDATE DID NOT FINISH", "Could not reach GitHub for the latest release:\n" + _dragoonLastError);
+                return;
+            }
+        }
         var p = _project;
         var rel = _dragoonRelease;
         _updateBusy = true;
@@ -251,8 +270,13 @@ public sealed partial class MainWindow
                 using var shaReq = new HttpRequestMessage(HttpMethod.Get, rel.Sha256Url);
                 shaReq.Headers.UserAgent.ParseAdd("OpenSmash-Launcher/1.0");
                 using var shaRes = await Http.SendAsync(shaReq);
-                if (shaRes.IsSuccessStatusCode) expectedSha = ParseSha256Digest(await shaRes.Content.ReadAsStringAsync());
+                shaRes.EnsureSuccessStatusCode();
+                expectedSha = ParseSha256Digest(await shaRes.Content.ReadAsStringAsync());
+                if (expectedSha == null)
+                    throw new InvalidOperationException($"Checksum file for {rel.AssetName} did not contain a valid SHA-256 digest.");
             }
+            if (expectedSha == null)
+                throw new InvalidOperationException($"Release {rel.Tag} provides no SHA-256 checksum for {rel.AssetName}.");
             using (var req = new HttpRequestMessage(HttpMethod.Get, rel.DownloadUrl))
             {
                 req.Headers.UserAgent.ParseAdd("OpenSmash-Launcher/1.0");
@@ -365,10 +389,14 @@ public sealed partial class MainWindow
             Surface.Alert("UPDATE DID NOT FINISH", failure + "\n\nYour existing install, save, mods and settings were left intact.");
             return;
         }
-        await CheckDragoonUpdate();
         if (!_closed)
         {
             if (launcherReplaced && TryRestartUpdatedLauncher(p)) return;
+            var installed = ReadShippedMeta(p);
+            string shown = installed.Tag.Length > 0 ? installed.Tag : rel.Tag;
+            _updateStatus = "uptodate";
+            _dragoonCheckedAtUtc = DateTime.UtcNow;
+            Surface.SetUpdateResult("uptodate", $"OpenSmash {shown} is up to date.", shown, rel.Tag, 0);
             Surface.Alert("OPENSMASH UPDATED", launcherReplaced
                 ? $"Updated to {rel.Tag}. Your save, mods and settings were kept. Close and reopen the launcher to use the updated launcher."
                 : $"Updated to {rel.Tag}. Your save, mods and settings were kept.");
@@ -401,11 +429,12 @@ public sealed partial class MainWindow
     {
         string? host = Environment.GetEnvironmentVariable("APPIMAGE");
         if (string.IsNullOrWhiteSpace(host) || !File.Exists(host)) return;
+        string? tmp = null;
         try
         {
             string fullHost = Path.GetFullPath(host);
             if (fullHost.Equals(Path.GetFullPath(newAppImage), StringComparison.Ordinal)) return;
-            string tmp = fullHost + ".upd";
+            tmp = fullHost + ".upd";
             File.Copy(newAppImage, tmp, overwrite: true);
             if (!OperatingSystem.IsWindows())
                 File.SetUnixFileMode(tmp, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
@@ -415,13 +444,25 @@ public sealed partial class MainWindow
         catch (Exception)
         {
             // Read-only location or external mount: ~/.local/share/OpenSmash is still updated.
+            try { if (tmp != null && File.Exists(tmp)) File.Delete(tmp); } catch (Exception) { }
         }
     }
 
-    static void ApplyDragoonZip(string zipPath, string root)
+    internal static void ApplyDragoonZip(string zipPath, string root)
     {
         string[] keepDirs = ["save", "mods", "config", "dump", "reports", "screenshots", "album", "captures"];
         var keepConfigs = new HashSet<string>(Project.ConfigNames.Concat(["netplay_address.txt", "online_ticket.txt"]), StringComparer.OrdinalIgnoreCase);
+        string manifestPath = Path.Combine(root, "build", "dragoon_files.txt");
+        var previous = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (File.Exists(manifestPath))
+        {
+            foreach (string line in File.ReadLines(manifestPath))
+            {
+                string norm = line.Trim().Replace('\\', '/');
+                if (norm.Length > 0 && !norm.StartsWith('/') && !norm.Split('/').Contains("..")) previous.Add(norm);
+            }
+        }
+        var written = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         using var archive = ZipFile.OpenRead(zipPath);
         string? prefix = null;
         var entries = archive.Entries.Where(e => !string.IsNullOrEmpty(e.Name)).ToList();
@@ -443,10 +484,22 @@ public sealed partial class MainWindow
             string top = rel.Split('/')[0];
             if (keepDirs.Any(k => k.Equals(top, StringComparison.OrdinalIgnoreCase))) continue;
             string dest = Path.Combine(root, rel.Replace('/', Path.DirectorySeparatorChar));
-            if (!rel.Contains('/') && keepConfigs.Contains(top) && File.Exists(dest)) continue;
+            if (!rel.Contains('/') && keepConfigs.Contains(top) && File.Exists(dest))
+            {
+                written.Add(rel);
+                continue;
+            }
             Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
             string tmp = dest + ".upd";
-            entry.ExtractToFile(tmp, overwrite: true);
+            try
+            {
+                entry.ExtractToFile(tmp, overwrite: true);
+            }
+            catch
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch (Exception) { }
+                throw;
+            }
             try
             {
                 File.Move(tmp, dest, overwrite: true);
@@ -454,8 +507,9 @@ public sealed partial class MainWindow
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
                 // On Windows a running executable cannot be overwritten in place, but can be renamed aside.
-                string old = dest + ".old";
-                try { if (File.Exists(old)) File.Delete(old); } catch (Exception) { }
+                // Use a unique .old name so an earlier still-locked .old file cannot fail the update.
+                string old = dest + "." + Environment.ProcessId + ".old";
+                if (File.Exists(old)) old = dest + "." + Guid.NewGuid().ToString("N")[..8] + ".old";
                 File.Move(dest, old, overwrite: true);
                 try
                 {
@@ -468,6 +522,20 @@ public sealed partial class MainWindow
                     throw;
                 }
             }
+            written.Add(rel);
         }
+        foreach (string gone in previous)
+        {
+            if (written.Contains(gone)) continue;
+            string top = gone.Split('/')[0];
+            if (keepDirs.Any(k => k.Equals(top, StringComparison.OrdinalIgnoreCase))) continue;
+            if (!gone.Contains('/') && keepConfigs.Contains(top)) continue;
+            string path = Path.Combine(root, gone.Replace('/', Path.DirectorySeparatorChar));
+            try { if (File.Exists(path)) File.Delete(path); } catch (Exception) { }
+        }
+        Directory.CreateDirectory(Path.GetDirectoryName(manifestPath)!);
+        string manifestTmp = manifestPath + ".upd";
+        File.WriteAllLines(manifestTmp, written.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+        File.Move(manifestTmp, manifestPath, overwrite: true);
     }
 }

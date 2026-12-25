@@ -379,5 +379,69 @@ class RelayLinkTests(unittest.TestCase):
         self.assertGreater(server.lobby.counts['rollback relayed'], 80)
 
 
+PADS_KEPT_TEST = r"""
+#include <stdio.h>
+#include "hle_rb_net.h"
+/* rbn_pads_kept(first): rollback/resync must refuse any state whose frames would read overwritten RBN_RING slots. */
+int main(void) {
+    static const RbnPad none;
+    RbnPad a = none, b = none;
+    a.buttons = 1; b.buttons = 2;
+    rbn_reset(2, 0, 3);
+    for (uint32_t f = 1; f <= 3414; f++) {
+        rbn_local(f, a);
+        rbn_remote(1, f, b);
+    }
+    /* local_newest = 3417, remote[1].newest = 3414, RBN_RING = 256 -> oldest kept local frame is 3417 - 255 = 3162 */
+    printf("deep_2702=%d\n", rbn_pads_kept(2702));
+    printf("edge_3161=%d\n", rbn_pads_kept(3161));
+    printf("edge_3162=%d\n", rbn_pads_kept(3162));
+    printf("recent_3400=%d\n", rbn_pads_kept(3400));
+    printf("zero=%d\n", rbn_pads_kept(0));
+    /* remote ahead of local by 20 frames -> remote constrains the ring too */
+    for (uint32_t f = 3415; f <= 3437; f++) rbn_remote(1, f, b);
+    /* remote[1].newest = 3437 -> oldest kept remote frame is 3437 - 255 = 3182 */
+    printf("remote_3181=%d\n", rbn_pads_kept(3181));
+    printf("remote_3182=%d\n", rbn_pads_kept(3182));
+    printf("auto=-1:%d,30:%d,100:%d,150:%d,200:%d,260:%d,400:%d\n",
+           rbn_own_auto_delay(-1), rbn_own_auto_delay(30), rbn_own_auto_delay(100),
+           rbn_own_auto_delay(150), rbn_own_auto_delay(200), rbn_own_auto_delay(260), rbn_own_auto_delay(400));
+    return 0;
+}
+"""
+
+
+@unittest.skipUnless(HAVE_CLANG, 'needs clang-cl on Windows (deps\\llvm, or Visual Studio\'s C++ Clang tools), or clang')
+class PadsKeptTests(unittest.TestCase):
+    def test_rbn_pads_kept_bounds(self):
+        folder = tempfile.mkdtemp(prefix='rbn kept ')
+        try:
+            src = os.path.join(folder, 'kept.c')
+            with open(src, 'w', encoding='utf-8') as f:
+                f.write(PADS_KEPT_TEST)
+            if os.name == 'nt':
+                exe = os.path.join(folder, 'kept.exe')
+                cmd = [cc.CLANG, '/nologo', '/O2', *cc.LINK_FLAGS, *cc.BASE_CFLAGS, '/I', str(ROOT / 'runtime'), src,
+                       str(ROOT / 'runtime/hle_rb_net.c'), '/Fe' + exe, '/Fo' + folder + os.sep, '/link', *cc.LINK_OPTIONS]
+            else:
+                exe = os.path.join(folder, 'kept')
+                cmd = ['clang', '-O2', '-w', '-I', str(ROOT / 'runtime'), src, str(ROOT / 'runtime/hle_rb_net.c'), '-o', exe]
+            r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            out = subprocess.run([exe], capture_output=True, text=True, timeout=60).stdout.splitlines()
+            self.assertEqual(out, [
+                "deep_2702=0",
+                "edge_3161=0",
+                "edge_3162=1",
+                "recent_3400=1",
+                "zero=0",
+                "remote_3181=0",
+                "remote_3182=1",
+                "auto=-1:2,30:1,100:2,150:3,200:4,260:5,400:8",
+            ])
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -32,6 +32,7 @@ static const GfxBackend D3D11 = {
     .stream_wrote = d3d11_stream_wrote,
     .guest_wrote = d3d11_guest_wrote,
     .stream_end = d3d11_stream_end,
+    .flush = NULL,
     .gpu_unmapped = d3d11_gpu_unmapped,
     .guest_unmapped = d3d11_guest_unmapped,
     .draw_logging = d3d11_draw_logging,
@@ -110,6 +111,7 @@ static void start_resident_flush(u64 va, u64 bytes) { start(); gfx_backend.resid
 static void start_resident_written(u64 va, u64 bytes) { start(); gfx_backend.resident_written(va, bytes); }
 static void start_stream_wrote(u64 va, u64 bytes) { start(); gfx_backend.stream_wrote(va, bytes); }
 static void start_guest_wrote(u64 va, u64 bytes) { start(); gfx_backend.guest_wrote(va, bytes); }
+void gfx_flush_hook(void) { if (gfx_backend.flush) gfx_backend.flush(); }
 static void start_stream_end(void) { start(); gfx_backend.stream_end(); }
 /* the questions: as a back end not started yet (Direct3D 11's answers before its start) */
 static void unstarted_unmapped(u64 va, u64 size) { (void)va; (void)size; }   /* (nothing kept yet) */

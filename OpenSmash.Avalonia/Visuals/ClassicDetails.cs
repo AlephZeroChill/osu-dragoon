@@ -167,7 +167,7 @@ public sealed partial class ClassicSurface
     public void SetStorageResult(string text) { _storageText=text;_storageBusy=false;InvalidateVisual(); }
     public void SetUpdateResult(string state,string message,string local="",string head="",int behind=0)
     {_updateState=state;_updateMessage=message;_updateLocal=local;_updateHead=head;_updateBehind=behind;_updateChecking=state=="checking";_updateApplying=state=="updating";InvalidateVisual();}
-    static string ShortCommit(string value)=>value.Length>8?value[..8]:value;
+    internal static string ShortCommit(string value)=>value.Length==40&&value.All(Uri.IsHexDigit)?value[..8]:value;
     public void SetMods(string json)
     {
         using var doc=JsonDocument.Parse(json);

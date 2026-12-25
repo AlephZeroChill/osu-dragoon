@@ -131,6 +131,43 @@ class SoloTests(unittest.TestCase):
         self.assertLessEqual(solo[2], alone[2] + 4, out)
         self.assertGreater(solo[3], 99.5, out)
 
+    def test_duplicate_pongs_do_not_inflate_rtt(self):
+        # Duplicate/retransmitted 0x82 echoes arriving +60/+160/+300 ms late must be ignored after the
+        # first reply per station so SO.trip_est matches the clean baseline rather than inflating.
+        code0, out0, _ = self.run_one(80, 4, 0, 8, 5, 2, 'solo', 0, seed=5, extra_env={'DUP_PONGS': '0'})
+        self.assertEqual(code0, 0, out0)
+        code, out, solo = self.run_one(80, 4, 0, 8, 5, 2, 'solo', 0, seed=5, extra_env={'DUP_PONGS': '3'})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(solo[1], 0, out)
+        self.assertEqual(solo[2], 0, out)
+        t0 = int(re.search(r'trip (-?\d+)', out0)[1])
+        t3 = int(re.search(r'trip (-?\d+)', out)[1])
+        p0 = int(re.search(r'pongs (\d+)', out0)[1])
+        p3 = int(re.search(r'pongs (\d+)', out)[1])
+        self.assertEqual(t3, t0, f'duplicate pongs changed trip_est ({t0} -> {t3}): {out}')
+        self.assertEqual(p3, p0, f'duplicate pongs were counted multiple times ({p0} -> {p3}): {out}')
+
+    def test_high_jitter_adapts_cushion_for_peer(self):
+        # Under heavy one-way jitter (45 ms), jitter-aware eff_target keeps stock-lockstep peer waits
+        # well below the fixed 1.5-frame target baseline (~15/match) while staying bit-identical.
+        waits = []
+        for seed in range(1, 9):
+            code, out, solo = self.run_one(105, 45, 2, 8, 5, 2, 'solo', 0, seed=seed)
+            self.assertEqual(code, 0, out)
+            waits.append(solo[2])
+        self.assertLess(sum(waits) / len(waits), 9.0, f'mean peer waits {sum(waits)/len(waits):.2f}: {waits}')
+
+    def test_slow_catchup_keeps_sending_to_peer(self):
+        # When rollback catch-ups take real wall-clock time (10 ms/frame), rb_solo_hle_step keeps 0x81 sends
+        # and on-schedule live pad reads alive during rb_fast > 0 so peer waits stay well below the silent baseline (~146).
+        waits = []
+        for seed in range(1, 7):
+            code, out, solo = self.run_one(105, 15, 2, 8, 4, 2, 'solo', 0, seed=seed, extra_env={'CATCH_FRAME_MS': '10.0'})
+            self.assertEqual(code, 0, out)
+            self.assertEqual(solo[1], 0, out)
+            waits.append(solo[2])
+        self.assertLess(sum(waits) / len(waits), 130.0, f'mean peer waits {sum(waits)/len(waits):.2f}: {waits}')
+
     def test_stall_load_does_not_silence_sends(self):
         # After a peer stall, kernel_rb_load() rewinds the fixed guest clock (rb_vtick) back to the pre-stall save.
         # Carrying host-side SO.sent136/144 across the load (mode='sent_clock', legacy guest step) puts the last-send
