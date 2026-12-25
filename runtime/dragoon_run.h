@@ -60,6 +60,12 @@ const RtModule *dragoon_boot_module(const char *exefs, u32 index, u8 **image, u6
 const RtModule *dragoon_module(const char *path, char *why, size_t n);
 /* A module's tables parsed directly from an NRO image in memory (nn::ro::LoadModule without pre-extracting NROs). */
 const RtModule *dragoon_nro_from_memory(const u8 *raw, u64 raw_size, u64 base, char *why, size_t n);
+/* Parse an NRO image (from memory or a file), synthesizing DWARF unwind tables when absent (Skyline plugins).
+ * image_out receives a malloc'd buffer ready for map_module() (caller frees after mapping). */
+const RtModule *dragoon_nro_load(const u8 *raw, u64 raw_size, u64 base, const char *name_override, int own_exports,
+                                 u8 **image_out, u64 *image_size_out, char *why, size_t n);
+const RtModule *dragoon_nro_from_file(const char *path, u64 base, const char *name_override, int own_exports,
+                                      u8 **image_out, u64 *image_size_out, char *why, size_t n);
 
 /* What tools/dragoon.py compiles in: a number for the set of native functions that there are, which a plugin's file must
  * have too, and the code patches of the game's program (tools/recomp.py CODE_PATCHES) by build id, with the word there. */

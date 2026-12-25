@@ -442,12 +442,16 @@ def main(argv):
         if cmd == "hdr-only":
             if len(argv) < 3 or argv[2] not in ("on", "off"):
                 raise mods.Error("hdr-only on|off")
-            changed = hdr.set_only(tree, argv[2] == "on", log)   # (ARCropolis' workspace switched: tools/arc_workspace.py)
+            on = argv[2] == "on"
+            changed = hdr.set_only(tree, on, log)   # (ARCropolis' workspace switched: tools/arc_workspace.py)
             if changed:   # (the first time, or HDR's files changed: shown to ARCropolis, then its workspace made active)
                 normalize_picks(tree)
                 mods.apply(tree, log)
                 import arc_workspace
-                arc_workspace.activate(tree.root, argv[2] == "on", log)
+                arc_workspace.activate(tree.root, on, log)
+            if on:
+                why = hdr.plugins_reason(tree)
+                return result(True, changed=changed, ready=why is None)
             return result(True, changed=changed)
         if cmd == "install":
             if len(argv) < 3:

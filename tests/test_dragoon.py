@@ -654,20 +654,73 @@ class Tools(unittest.TestCase):
             cmds = skyline.link_commands(self.tree, 4)
             self.assertEqual([os.path.basename(c[1]) for c in cmds], ["dragoon.py"])
             self.assertEqual(skyline.cache_mod_plugins(self.tree, 4), [])
-            # Unprepared mod plugin (e.g. HDR) triggers game_link_reason and reports built=False via dragoon.ready
+            # Dragoon loads raw .nro plugins directly at runtime (synthesizing unwind tables): no .module.bin or DLL build needed
             plugin_src = os.path.join(self.tree, "mods", "hdr", "plugin.nro")
+            self.assertEqual(skyline.plugin_state(self.tree, "hdr", ["plugin.nro"])[0]["built"], False)
             self.put("mods/hdr/plugin.nro", "nro", when=1000)
-            self.put("dump/nro/hdr.nro", "nro", when=1000)
             self.put("dump/skyline/plugins.json", '{"deadbeef": {"module": "hdr", "mod": "hdr", "file": "mods/hdr/plugin.nro"}}\n')
             with mock.patch.object(skyline, "turned_on", lambda t: [("hdr", plugin_src)]), \
                     mock.patch.object(skyline, "nro_build_id", lambda p: "deadbeef"):
-                self.assertEqual(skyline.plugin_state(self.tree, "hdr", ["plugin.nro"])[0]["built"], False)
-                self.assertIn("hdr's plugin isn't in the game", skyline.game_link_reason(self.tree, mods=True))
-                self.put("dump/modules/modules.txt", "main\nsubsdk0\nsdk\nhdr\n")
-                with open(os.path.join(self.tree, "dump", "modules", "hdr.module.bin"), "wb") as f:
-                    f.write(struct.pack("<8sQ", dragoon.MAGIC, 0x1234) + b"more")
                 self.assertEqual(skyline.plugin_state(self.tree, "hdr", ["plugin.nro"])[0]["built"], True)
                 self.assertIsNone(skyline.game_link_reason(self.tree, mods=True))
+
+    def test_prepare_skips_lua2cpp_and_reuses_unchanged_plugins(self):
+        exefs = os.path.join(self.tree, "dump", "exefs")
+        nro_dir = os.path.join(self.tree, "dump", "nro")
+        out_dir = os.path.join(self.tree, "dump", "modules")
+        os.makedirs(exefs, exist_ok=True)
+        for n in ("main", "subsdk0", "sdk"):
+            self.put(f"dump/exefs/{n}", "NSO0")
+
+        def make_nro(name, bid_byte):
+            p = os.path.join(nro_dir, name + ".nro")
+            raw = bytearray(0x80)
+            raw[0x10:0x14] = b"NRO0"
+            raw[0x40] = bid_byte
+            with open(p, "wb") as f:
+                f.write(raw)
+            os.utime(p, (1000, 1000))
+            return p
+
+        p_alpha = make_nro("alpha", 0xAA)
+        make_nro("lua2cpp_mario", 0xBB)
+        self.put("dump/nro/bases.txt", "alpha 40000000 40001000 AA\nlua2cpp_mario 40001000 40002000 BB\n")
+        written = []
+
+        def fake_write(path, name, out, runtime, bases, nro):
+            written.append((name, bases[name]))
+            with open(path, "rb") as f:
+                bid = f.read(0x60)[0x40:0x60].hex().rstrip("0").upper() or "0"
+            text = name.encode() + b"\0" + bid.encode() + b"\0"
+            head = struct.pack("<8sQQQQQ10I", dragoon.MAGIC, runtime, bases[name], 0x1000, 0x1000, 0,
+                               0, len(name) + 1, 0, 0, 0, 0, 0, 0, len(text), 0)
+            for ext, data in ((".module.bin", head + text), (".reloc.bin", b"\0" * 0x1000)):
+                dest = os.path.join(out, name + ext)
+                with open(dest, "wb") as f:
+                    f.write(data)
+                os.utime(dest, (2000, 2000))
+            return ""
+
+        with mock.patch.dict(dragoon.recomp.MODULES, {"main": 0x7100000000, "subsdk0": 0x7108000000, "sdk": 0x7109000000}, clear=True), \
+                mock.patch.object(dragoon.recomp, "NRO_DIR", nro_dir), \
+                mock.patch.object(dragoon, "runtime_id", return_value=0x1234), \
+                mock.patch.object(dragoon, "size_in_memory", return_value=0x1000), \
+                mock.patch.object(dragoon, "write_module", side_effect=fake_write):
+            dragoon.prepare(exefs, out_dir, nro=nro_dir, jobs=1)
+            self.assertEqual([n for n, _ in written], ["alpha"])
+            with open(os.path.join(out_dir, "modules.txt"), encoding="utf-8") as f:
+                self.assertEqual(f.read().splitlines(), ["alpha"])
+
+            # Second run with nothing changed: zero plugins rebuilt
+            written.clear()
+            dragoon.prepare(exefs, out_dir, nro=nro_dir, jobs=1)
+            self.assertEqual(written, [])
+
+            # Replacing alpha.nro with a different build_id (even with an older mtime) invalidates cache
+            make_nro("alpha", 0xCC)
+            os.utime(p_alpha, (500, 500))
+            dragoon.prepare(exefs, out_dir, nro=nro_dir, jobs=1)
+            self.assertEqual([n for n, _ in written], ["alpha"])
 
 
 if __name__ == "__main__":

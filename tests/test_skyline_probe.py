@@ -278,5 +278,43 @@ int main(void) {
             self.assertEqual(ran.returncode, 0)
 
 
+class DragoonProbeSkipTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="skyline dragoon probe ")
+        self.addCleanup(self.tmp.cleanup)
+        self.tree = Path(self.tmp.name)
+        (self.tree / "skyline/plugins").mkdir(parents=True)
+        (self.tree / "skyline/plugins/libarcropolis.nro").write_bytes(b"NRO0 arcropolis")
+        (self.tree / "skyline/plugins/libthe_csk_collection.nro").write_bytes(b"NRO0 add_chara_db_entry_info")
+        (self.tree / "mods/hdr").mkdir(parents=True)
+        (self.tree / "mods/hdr/plugin.nro").write_bytes(b"NRO0 hdr smashline")
+
+    def test_dragoon_with_arcropolis_skips_probe_without_csk_caller(self):
+        plugs = [
+            ("(standard) libarcropolis.nro", str(self.tree / "skyline/plugins/libarcropolis.nro")),
+            ("(standard) libthe_csk_collection.nro", str(self.tree / "skyline/plugins/libthe_csk_collection.nro")),
+            ("hdr", str(self.tree / "mods/hdr/plugin.nro")),
+        ]
+        with mock.patch.object(skyline.dragoon(), "built_with_it", return_value=True), \
+             mock.patch.object(skyline, "turned_on", return_value=plugs):
+            self.assertFalse(skyline.needs_probe(str(self.tree)))
+
+    def test_dragoon_still_probes_when_mod_calls_csk(self):
+        csk_mod = self.tree / "mods/waluigi/plugin.nro"
+        csk_mod.parent.mkdir(parents=True)
+        csk_mod.write_bytes(b"NRO0 calls add_chara_db_entry_info here")
+        plugs = [
+            ("(standard) libarcropolis.nro", str(self.tree / "skyline/plugins/libarcropolis.nro")),
+            ("waluigi", str(csk_mod)),
+        ]
+        with mock.patch.object(skyline.dragoon(), "built_with_it", return_value=True), \
+             mock.patch.object(skyline, "turned_on", return_value=plugs):
+            self.assertTrue(skyline.needs_probe(str(self.tree)))
+
+    def test_non_dragoon_always_probes(self):
+        with mock.patch.object(skyline.dragoon(), "built_with_it", return_value=False):
+            self.assertTrue(skyline.needs_probe(str(self.tree)))
+
+
 if __name__ == "__main__":
     unittest.main()

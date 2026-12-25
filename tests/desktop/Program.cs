@@ -342,6 +342,7 @@ try
     Check(unbuilt.Surface.CurrentView=="installer:setup","placing the launcher beside an unbuilt project shows the installer");unbuilt.Close();
     ChangeChecks.Controller(root);
     HdrChecks.Run(root,screenshot==null?null:Path.GetDirectoryName(screenshot));
+    NativeHdrChecks.Run(root);
     FinishedSetupChecks.Run(root,screenshot==null?null:Path.GetDirectoryName(screenshot));
     DragoonUpdateChecks.Run(root);
     UpstreamChecks.Run(root);

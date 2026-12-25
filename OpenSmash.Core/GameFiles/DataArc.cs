@@ -23,6 +23,8 @@ namespace OpenSmash.Core.GameFiles
         readonly Dictionary<string, (long At, int Size, long Count)> _tables = new Dictionary<string, (long, int, long)>();
         readonly long _files;
         readonly int _regions;
+        readonly long _bucketTable;
+        readonly uint _buckets;
         public readonly uint Version;
         /// <summary>data.arc's own header and its file table, as places in it</summary>
         public readonly long TableAt, TableEnd;
@@ -98,6 +100,8 @@ namespace OpenSmash.Core.GameFiles
             Table("stream_indices", streamIndices, 4);
             Table("stream_datas", streamDatas, 16);
             uint groups = _t.U32(o), buckets = _t.U32(o + 4);
+            _bucketTable = o + 8;
+            _buckets = buckets;
             o += 8 + buckets * 8L;
             Table("hash_to_path", groups, 8);
             Table("paths", paths, 32);
@@ -131,6 +135,82 @@ namespace OpenSmash.Core.GameFiles
         }
 
         const long Low40 = (1L << 40) - 1;
+
+        static readonly uint[] CrcTable = MakeCrcTable();
+        static uint[] MakeCrcTable()
+        {
+            var t = new uint[256];
+            for (uint i = 0; i < 256; i++)
+            {
+                uint c = i;
+                for (int k = 0; k < 8; k++) c = (c & 1) != 0 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+                t[i] = c;
+            }
+            return t;
+        }
+
+        /// <summary>smash-arc's hash40: (byte length &lt;&lt; 32) | IEEE CRC-32</summary>
+        public static ulong Hash40(string text)
+        {
+            byte[] b = System.Text.Encoding.UTF8.GetBytes(text);
+            uint crc = 0xFFFFFFFFu;
+            for (int i = 0; i < b.Length; i++) crc = CrcTable[(crc ^ b[i]) & 0xFF] ^ (crc >> 8);
+            return ((ulong)b.Length << 32) | (crc ^ 0xFFFFFFFFu);
+        }
+
+        /// <summary>locate a file by path (or its hash40) in data.arc: offset, stored size, unpacked size, compressed; null if absent</summary>
+        public (long Offset, uint Stored, uint Size, bool Compressed)? Locate(string path) => Locate(Hash40(path));
+
+        public (long Offset, uint Stored, uint Size, bool Compressed)? Locate(ulong hash)
+        {
+            if (_buckets == 0) return null;
+            long bAt = _bucketTable + (long)(hash % _buckets) * 8L;
+            if (bAt + 8 > _t.Length) return null;
+            long lo = _t.U32(bAt), hi = lo + _t.U32(bAt + 4);
+            ulong found = 0;
+            bool ok = false;
+            while (lo < hi)
+            {
+                long mid = (lo + hi) / 2;
+                long p = At("hash_to_path", mid);
+                if (p < 0) return null;
+                ulong v = (ulong)_t.I64(p);
+                ulong vh = v & (ulong)Low40;
+                if (vh == hash) { found = v; ok = true; break; }
+                if (vh < hash) lo = mid + 1; else hi = mid;
+            }
+            if (!ok) return null;
+            long pathAt = At("paths", (long)(found >> 40));
+            if (pathAt < 0) return null;
+            ulong full = (ulong)_t.I64(pathAt);
+            long idxAt = At("info_indices", (long)(full >> 40));
+            if (idxAt < 0) return null;
+            long infoAt = At("infos", _t.U32(idxAt + 4));
+            if (infoAt < 0) return null;
+            uint toData = _t.U32(infoAt + 8);
+            bool regional = (_t.U32(infoAt + 12) & 0x8000) != 0;
+            long i2d = At("info_to_datas", regional ? (long)toData + 1 : toData);
+            if (i2d < 0) return null;
+            long folder = At("folder_offsets", _t.U32(i2d)), data = At("datas", _t.U32(i2d + 4));
+            if (folder < 0 || data < 0) return null;
+            long off = _files + _t.I64(folder) + _t.U32(data) * 4L;
+            uint stored = _t.U32(data + 4), unpacked = _t.U32(data + 8), flags = _t.U32(data + 12);
+            return (off, stored, unpacked, (flags & 3) != 0);
+        }
+
+        /// <summary>read (and decompress if zstd-compressed) a file from data.arc; null if absent</summary>
+        public byte[] Get(IImage image, long arcOffset, string path)
+        {
+            var where = Locate(path);
+            if (where == null) return null;
+            var (off, stored, unpacked, compressed) = where.Value;
+            byte[] raw = image.Read(arcOffset + off, (int)stored);
+            if (!compressed) return raw.Length == unpacked ? raw : null;
+            byte[] dst = new byte[unpacked];
+            using var unpack = new Decompressor();
+            int got = unpack.Unwrap(raw, dst);
+            return got == unpacked ? dst : null;
+        }
 
         /// <summary>where the data of every path is (its hash; and the region, for a file that each region has its own of), in the table's order</summary>
         public IEnumerable<((long Path, int Region) Key, Stored Data)> Paths()

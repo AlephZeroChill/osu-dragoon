@@ -310,8 +310,43 @@ def workers(jobs=None):
     return concurrent.futures.ProcessPoolExecutor(n) if n > 1 else Here()
 
 
+def _cached_module(nro_path, name, out, runtime):
+    """If <out>/<name>.module.bin and .reloc.bin are already up to date for this NRO and runtime_id,
+    return (base, image_size); else None."""
+    mod_p = os.path.join(out, name + ".module.bin")
+    rel_p = os.path.join(out, name + ".reloc.bin")
+    try:
+        nro_mt = os.path.getmtime(nro_path)
+        mod_mt = os.path.getmtime(mod_p)
+        if mod_mt < nro_mt or os.path.getmtime(rel_p) < nro_mt:
+            return None
+        patch_p = os.path.join(os.path.dirname(os.path.abspath(out)), "patches", name + ".txt")
+        if os.path.isfile(patch_p) and mod_mt < os.path.getmtime(patch_p):
+            return None
+        with open(nro_path, "rb") as f:
+            nro_head = f.read(0x60)
+        if len(nro_head) < 0x60 or nro_head[0x10:0x14] != b"NRO0":
+            return None
+        nro_bid = nro_head[0x40:0x60].hex().rstrip("0").upper() or "0"
+        with open(mod_p, "rb") as f:
+            blob = f.read()
+        if len(blob) < 88:
+            return None
+        magic, rt, base, size, _te, _init, name_off, bid_off, *_counts, text_len, _pad = struct.unpack_from("<8sQQQQQ10I", blob, 0)
+        if magic != MAGIC or rt != runtime or size == 0 or text_len == 0 or text_len > len(blob) - 88:
+            return None
+        strings = blob[len(blob) - text_len:]
+        mod_name = strings[name_off:strings.index(b"\0", name_off)].decode("utf-8", "replace")
+        mod_bid = strings[bid_off:strings.index(b"\0", bid_off)].decode("utf-8", "replace")
+        if mod_name == name and mod_bid == nro_bid:
+            return base, size
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def prepare(exefs, out, nro=None, jobs=None):
-    """Every plugin's two files, and modules.txt."""
+    """Every plugin's two files, and modules.txt (skipping game lua2cpp_* NROs and unchanged plugins)."""
     recomp.NRO_DIR = nro or recomp.NRO_DIR
     os.makedirs(out, exist_ok=True)
     runtime = runtime_id(os.path.join(recomp.ROOT, "runtime"))
@@ -320,15 +355,23 @@ def prepare(exefs, out, nro=None, jobs=None):
     for old in (REGIONS, *(n + kind for n in BOOT for kind in (".module.bin", ".reloc.bin"))):
         if os.path.exists(os.path.join(out, old)):
             os.remove(os.path.join(out, old))
+    # Game fighter NROs (lua2cpp_*) are loaded directly from data.arc at runtime by dragoon_nro_from_memory().
+    nros = [n for n in paths if n not in BOOT and not n.startswith("lua2cpp_")]
+    cached = {n: _cached_module(paths[n], n, out, runtime) for n in nros}
+    uncached = [n for n in nros if cached[n] is None]
     with workers(jobs) as pool:
-        nros = [n for n in paths if n not in BOOT]
+        sizes = {n: cached[n][1] for n in nros if cached[n] is not None}
+        if uncached:
+            for name, size in zip(uncached, pool.map(size_in_memory, [paths[n] for n in uncached], chunksize=4)):
+                sizes[name] = size
         after, bases = NRO_BASE, {}
-        for name, size in zip(nros, pool.map(size_in_memory, [paths[n] for n in nros], chunksize=4)):
+        for name in nros:
             bases[name] = after
-            after += (size + SLOT - 1) // SLOT * SLOT
+            after += (sizes[name] + SLOT - 1) // SLOT * SLOT
             if after > NRO_LIMIT:
                 raise SystemExit(f"no room left for {name} among the game's modules")
-        jobs = [pool.submit(write_module, paths[n], n, out, runtime, bases, recomp.NRO_DIR) for n in nros]
+        todo = [n for n in nros if cached[n] is None or cached[n][0] != bases[n]]
+        jobs = [pool.submit(write_module, paths[n], n, out, runtime, bases, recomp.NRO_DIR) for n in todo]
         for n, job in enumerate(jobs, 1):
             print(job.result(), end="")
             print(f"  {n} of {len(jobs)} plugins", flush=True)

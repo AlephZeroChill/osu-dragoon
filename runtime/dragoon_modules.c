@@ -352,8 +352,228 @@ static int in_ranges(const Ranges *r, u32 a) {
 static int bit(const u8 *set, u32 i) { return set[i >> 3] >> (i & 7) & 1; }
 static void put_bit(u8 *set, u32 i) { set[i >> 3] |= (u8)(1 << (i & 7)); }
 
+/* Where a direct branch (b, b.cond, cbz/cbnz, tbz/tbnz) at pc goes; 0 if not one. */
+static int branch_target(u32 w, u32 pc, u32 *out) {
+    i32 imm;
+    if ((w & 0xFC000000u) == 0x14000000u) imm = (i32)(w << 6) >> 6;
+    else if ((w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u) imm = (i32)((w >> 5) << 13) >> 13;
+    else if ((w & 0x7E000000u) == 0x36000000u) imm = (i32)((w >> 5) << 18) >> 18;
+    else return 0;
+    *out = (u32)((i64)pc + (i64)imm * 4);
+    return 1;
+}
+
 /* Where a `b` or `bl` at pc goes. */
 static u32 jump_target(u32 w, u32 pc) { return pc + (u32)((i32)(w << 6) >> 4); }
+
+/* ---- synthetic DWARF unwind tables for Skyline plugins (port of tools/plugin_eh.py) ---------- */
+typedef struct ByteBuf { u8 *data; size_t len, cap; } ByteBuf;
+
+static void bb_put(ByteBuf *b, const void *src, size_t n, int *ok) {
+    if (!*ok || !n) return;
+    if (b->len + n > b->cap) {
+        size_t nc = b->cap ? b->cap * 2 : 4096;
+        while (nc < b->len + n) nc *= 2;
+        u8 *p = realloc(b->data, nc);
+        if (!p) { *ok = 0; return; }
+        b->data = p; b->cap = nc;
+    }
+    memcpy(b->data + b->len, src, n);
+    b->len += n;
+}
+static void bb_u8(ByteBuf *b, u8 v, int *ok) { bb_put(b, &v, 1, ok); }
+static void bb_u16(ByteBuf *b, u16 v, int *ok) { bb_put(b, &v, 2, ok); }
+static void bb_u32(ByteBuf *b, u32 v, int *ok) { bb_put(b, &v, 4, ok); }
+static void bb_i32(ByteBuf *b, i32 v, int *ok) { bb_put(b, &v, 4, ok); }
+
+static void bb_uleb(ByteBuf *b, u64 v, int *ok) {
+    do {
+        u8 byte = (u8)(v & 0x7F);
+        v >>= 7;
+        if (v) byte |= 0x80;
+        bb_u8(b, byte, ok);
+    } while (v && *ok);
+}
+
+static void bb_sleb(ByteBuf *b, i64 v, int *ok) {
+    for (;;) {
+        u8 byte = (u8)(v & 0x7F);
+        v >>= 7;
+        int done = (v == 0 && !(byte & 0x40)) || (v == -1 && (byte & 0x40));
+        bb_u8(b, done ? byte : (u8)(byte | 0x80), ok);
+        if (done || !*ok) break;
+    }
+}
+
+static i32 eh_sx(u32 v, int bits) { return (i32)(v << (32 - bits)) >> (32 - bits); }
+
+/* Store to [sp] in a function prologue (stp x/d or str x/d, offset or pre-index). */
+static int eh_stores(u32 w, int regs[2], i32 offs[2], int *nregs, i32 *wb) {
+    if (((w >> 27) & 7) == 5 && !((w >> 25) & 1) && !((w >> 22) & 1) && ((w >> 5) & 31) == 31) {
+        u32 opc = w >> 30, v = (w >> 26) & 1, mode = (w >> 23) & 3;
+        if (!((opc == 2 && v == 0) || (opc == 1 && v == 1)) || (mode != 2 && mode != 3)) return 0;
+        i32 imm = eh_sx((w >> 15) & 0x7F, 7) * 8;
+        int base = v ? 64 : 0;
+        i32 at = (mode == 3) ? 0 : imm;
+        regs[0] = base + (int)(w & 31); offs[0] = at;
+        regs[1] = base + (int)((w >> 10) & 31); offs[1] = at + 8;
+        *nregs = 2; *wb = (mode == 3) ? imm : 0;
+        return 1;
+    }
+    if ((w & 0xFFE00C00u) == 0xF8000C00u && ((w >> 5) & 31) == 31) {
+        regs[0] = (int)(w & 31); offs[0] = 0; *nregs = 1; *wb = eh_sx((w >> 12) & 0x1FF, 9); return 1;
+    }
+    if ((w & 0xFFE00C00u) == 0xFC000C00u && ((w >> 5) & 31) == 31) {
+        regs[0] = 64 + (int)(w & 31); offs[0] = 0; *nregs = 1; *wb = eh_sx((w >> 12) & 0x1FF, 9); return 1;
+    }
+    if ((w & 0xFFC00000u) == 0xF9000000u && ((w >> 5) & 31) == 31) {
+        regs[0] = (int)(w & 31); offs[0] = (i32)(((w >> 10) & 0xFFF) * 8); *nregs = 1; *wb = 0; return 1;
+    }
+    if ((w & 0xFFC00000u) == 0xFD000000u && ((w >> 5) & 31) == 31) {
+        regs[0] = 64 + (int)(w & 31); offs[0] = (i32)(((w >> 10) & 0xFFF) * 8); *nregs = 1; *wb = 0; return 1;
+    }
+    return 0;
+}
+
+static void eh_describe(const Image *im, u32 start, u32 size, int depth,
+                        u32 *out_prol, int *out_reg, i32 *out_cfa, i32 saved_off[80], u8 saved_has[80]) {
+    memset(saved_has, 0, 80);
+    i32 sp = 0, fp_at = 0;
+    int has_fp = 0;
+    u32 end = start, limit = start + (size < 0x200 ? size : 0x200);
+    if (limit > im->text_end) limit = im->text_end;
+    for (u32 pc = start; pc + 4 <= limit;) {
+        u32 w = rd32(im->raw + pc);
+        pc += 4;
+        int regs[2], nregs = 0;
+        i32 offs[2], wb = 0;
+        if (eh_stores(w, regs, offs, &nregs, &wb)) {
+            if (wb) sp += wb;
+            for (int i = 0; i < nregs; i++) {
+                int r = regs[i];
+                if (((r >= 19 && r <= 30) || (r >= 72 && r <= 79)) && !saved_has[r]) {
+                    saved_has[r] = 1;
+                    saved_off[r] = sp + offs[i];
+                }
+            }
+            end = pc;
+            continue;
+        }
+        if ((w & 0xFF8003FFu) == 0xD10003FFu) {   /* sub sp, sp, #imm{, lsl 12} */
+            sp -= (i32)(((w >> 10) & 0xFFF) << (((w >> 22) & 1) ? 12 : 0));
+            end = pc;
+            continue;
+        }
+        if ((w & 0xFF8003FFu) == 0x910003FDu) {   /* add x29, sp, #imm */
+            has_fp = 1;
+            fp_at = sp + (i32)(((w >> 10) & 0xFFF) << (((w >> 22) & 1) ? 12 : 0));
+            end = pc;
+            continue;
+        }
+        if ((w & 0xFC000000u) == 0x94000000u) {   /* bl: outlined prologue helper? */
+            i64 t = (i64)(pc - 4) + (i64)eh_sx(w & 0x3FFFFFFu, 26) * 4;
+            if (depth == 0 && t >= (i64)im->text && t < (i64)im->text_end) {
+                u32 mprol; int mreg; i32 mcfa, moff[80]; u8 mhas[80];
+                eh_describe(im, (u32)t, 0x40, 1, &mprol, &mreg, &mcfa, moff, mhas);
+                for (int r = 0; r < 80; r++)
+                    if (mhas[r] && !saved_has[r]) { saved_has[r] = 1; saved_off[r] = sp + moff[r]; }
+            }
+            break;
+        }
+        if ((w & 0x7C000000u) == 0x14000000u || (w & 0xFFFFFC1Fu) == 0xD65F0000u ||
+            (w & 0xFFFFFC1Fu) == 0xD61F0000u || (w & 0xFFFFFC1Fu) == 0xD63F0000u)
+            break;
+    }
+    *out_prol = end - start;
+    *out_reg = has_fp ? 29 : 31;
+    *out_cfa = has_fp ? -fp_at : -sp;
+}
+
+static int build_plugin_eh(const Image *im, const Ranges *funcs, u64 mem_end,
+                           u64 *eh_at_out, u8 **eh_bytes_out, size_t *eh_len_out, u32 *hdr_size_out) {
+    int ok = 1;
+    const u64 at = (mem_end + 15) & ~15ull;
+    const u32 n = funcs->count;
+    const u32 hdr_size = 12 + 8 * n;
+    const u64 frame_at = at + (((u64)hdr_size + 15) & ~15ull);
+
+    ByteBuf frame = {0}, cie = {0}, ins = {0};
+    /* CIE */
+    bb_u32(&cie, 0, &ok);
+    bb_u8(&cie, 1, &ok);
+    bb_put(&cie, "zR\0", 3, &ok);
+    bb_uleb(&cie, 4, &ok);
+    bb_sleb(&cie, -8, &ok);
+    bb_uleb(&cie, 30, &ok);
+    bb_uleb(&cie, 1, &ok);
+    bb_u8(&cie, 0x1B, &ok);
+    bb_u8(&cie, 0x0C, &ok);
+    bb_uleb(&cie, 31, &ok);
+    bb_uleb(&cie, 0, &ok);
+    while ((cie.len + 4) % 4) bb_u8(&cie, 0, &ok);
+    bb_u32(&frame, (u32)cie.len, &ok);
+    bb_put(&frame, cie.data, cie.len, &ok);
+    free(cie.data);
+
+    u64 *fde_ats = ok ? malloc((size_t)(n + 1) * sizeof *fde_ats) : NULL;
+    if (!fde_ats) ok = 0;
+    for (u32 i = 0; i < n && ok; i++) {
+        const u32 start = funcs->at[i].start, size = funcs->at[i].end - start;
+        u32 prol = 0; int reg = 31; i32 cfa = 0, saved_off[80]; u8 saved_has[80];
+        eh_describe(im, start, size, 0, &prol, &reg, &cfa, saved_off, saved_has);
+        const u64 fde_at = frame_at + frame.len;
+        fde_ats[i] = fde_at;
+        ins.len = 0;
+        const u32 delta = prol / 4;
+        if (delta) {
+            if (delta < 0x40) bb_u8(&ins, (u8)(0x40 | delta), &ok);
+            else if (delta < 0x100) { bb_u8(&ins, 0x02, &ok); bb_u8(&ins, (u8)delta, &ok); }
+            else { bb_u8(&ins, 0x03, &ok); bb_u16(&ins, (u16)delta, &ok); }
+            bb_u8(&ins, 0x0C, &ok);
+            bb_uleb(&ins, (u64)reg, &ok);
+            bb_uleb(&ins, (u64)(u32)cfa, &ok);
+            for (int r = 0; r < 80; r++) {
+                if (!saved_has[r]) continue;
+                i32 off = saved_off[r];
+                if (off < 0 && (-off % 8) == 0) {
+                    if (r < 64) bb_u8(&ins, (u8)(0x80 | r), &ok);
+                    else { bb_u8(&ins, 0x05, &ok); bb_uleb(&ins, (u64)r, &ok); }
+                    bb_uleb(&ins, (u64)(-off / 8), &ok);
+                }
+            }
+        }
+        const size_t head_len = 13;
+        while ((head_len + ins.len) % 4) bb_u8(&ins, 0, &ok);
+        bb_u32(&frame, (u32)(head_len + ins.len), &ok);
+        bb_u32(&frame, (u32)(fde_at + 4 - frame_at), &ok);
+        bb_i32(&frame, (i32)((i64)start - (i64)(fde_at + 8)), &ok);
+        bb_u32(&frame, size, &ok);
+        bb_u8(&frame, 0, &ok);
+        bb_put(&frame, ins.data, ins.len, &ok);
+    }
+    free(ins.data);
+    bb_u32(&frame, 0, &ok);   /* terminator */
+
+    ByteBuf out = {0};
+    static const u8 HDR_MAGIC[4] = {1, 0x1B, 0x03, 0x3B};
+    bb_put(&out, HDR_MAGIC, 4, &ok);
+    bb_i32(&out, (i32)((i64)frame_at - (i64)(at + 4)), &ok);
+    bb_u32(&out, n, &ok);
+    for (u32 i = 0; i < n && ok; i++) {
+        bb_i32(&out, (i32)((i64)funcs->at[i].start - (i64)at), &ok);
+        bb_i32(&out, (i32)((i64)fde_ats[i] - (i64)at), &ok);
+    }
+    free(fde_ats);
+    while (ok && out.len < (size_t)(frame_at - at)) bb_u8(&out, 0, &ok);
+    bb_put(&out, frame.data, frame.len, &ok);
+    free(frame.data);
+    if (!ok) { free(out.data); return 0; }
+    *eh_at_out = at;
+    *eh_bytes_out = out.data;
+    *eh_len_out = out.len;
+    *hdr_size_out = hdr_size;
+    return 1;
+}
 
 /* The functions that the module's unwind table describes. */
 static void described_functions(const Image *im, u64 eh, u64 eh_end, Ranges *out, int *ok) {
@@ -506,8 +726,142 @@ static void code_patches(const Image *im, const char *exefs, const char *name, u
 static const struct { const char *name; u64 base, next; } BOOT[] = {
     {"main", 0x7100000000, 0x7108000000}, {"subsdk0", 0x7108000000, 0x7109000000}, {"sdk", 0x7109000000, 0x7110000000}};
 
-/* A module's tables. exefs, next: for one of the game's program, the folder it is from and where the next one begins; else NULL, 0. */
-static const RtModule *tables_of(const Image *im, const char *name, u64 base, const char *exefs, u64 next, char *why, size_t n) {
+/* Discover all functions of a Skyline plugin (no/sparse .eh_frame) with tail-branch and adr/adrp+add
+ * closure (matching tools/recomp.py:functions + tail_entries). Fills `entries` (sorted offsets) and
+ * `out_funcs` (sorted [start, end) ranges for build_plugin_eh). */
+static void plugin_functions(const Image *im, const Ranges *described, const Words *named, const u8 *slots,
+                             Words *entries, Ranges *out_funcs, int *ok) {
+    const u32 words = im->text_end >> 2, first = im->text >> 2;
+    Ranges fixed = {0};
+    Words branches = {0};
+    u8 *found = calloc((words >> 3) + 1, 1);
+    if (!found) { *ok = 0; return; }
+#define WORD(i) rd32(im->raw + (u64)(i) * 4)
+    for (u32 i = 0; i < described->count && *ok; i++) add_range(&fixed, described->at[i].start, described->at[i].end, ok);
+    /* PLT stubs: adrp x16, slot; ldr x17, [x16, slot]; add x16, x16, slot; br x17 */
+    if (slots) {
+        for (u32 i = first; i + 4 <= words && *ok; i++) {
+            const u32 w = WORD(i), load = WORD(i + 1);
+            if ((w & 0x9F00001F) != 0x90000010 || (load & 0xFFC003FF) != 0xF9400211 ||
+                (WORD(i + 2) & 0xFFC003FF) != 0x91000210 || WORD(i + 3) != 0xD61F0220) continue;
+            const i64 page = (i64)(i32)(((w >> 5 & 0x7FFFF) << 2 | (w >> 29 & 3)) << 11) >> 11;
+            const u64 slot = (((u64)i * 4) & ~0xFFFull) + (u64)(page << 12) + (load >> 10 & 0xFFF) * 8;
+            if (slot + 8 <= im->size && bit(slots, (u32)(slot >> 3))) add_range(&fixed, i * 4, i * 4 + 16, ok);
+        }
+    }
+    if (fixed.count > 1) qsort(fixed.at, fixed.count, sizeof *fixed.at, by_start);
+    for (u32 i = 0; i < fixed.count; i++) put_bit(found, fixed.at[i].start >> 2);
+    for (u32 i = 0; i < named->count; i++) put_bit(found, named->at[i] >> 2);
+
+    /* Direct bl targets, direct branches, and adr/adrp+add function pointers. */
+    for (u32 i = first; i < words && *ok; i++) {
+        const u32 pc = i * 4, w = WORD(i);
+        if ((w & 0xFC000000u) == 0x94000000u) {   /* bl */
+            u32 to = jump_target(w, pc);
+            if (to >= im->text && to < im->text_end) put_bit(found, to >> 2);
+            continue;
+        }
+        u32 bt = 0;
+        if (branch_target(w, pc, &bt) && bt >= im->text && bt < im->text_end) {
+            add_word(&branches, pc, ok);
+            add_word(&branches, bt, ok);
+            continue;
+        }
+        if ((w & 0x1F000000u) == 0x10000000u) {   /* adr or adrp */
+            u32 rd = w & 31;
+            i32 imm = eh_sx(((w >> 5) & 0x7FFFFu) << 2 | ((w >> 29) & 3u), 21);
+            i64 t = -1;
+            if (w >> 31) {   /* adrp + add */
+                for (u32 q = i + 1; q < words && q < i + 4; q++) {
+                    u32 nxt = WORD(q);
+                    if ((nxt & 0xFFC003E0u) == (0x91000000u | (rd << 5))) {
+                        if (!((nxt >> 22) & 1))
+                            t = (i64)(pc & ~0xFFFu) + ((i64)imm << 12) + ((nxt >> 10) & 0xFFFu);
+                        break;
+                    }
+                }
+            } else {   /* adr (skip jump-table anchors) */
+                i64 cand = (i64)pc + imm;
+                if (cand != (i64)pc) {
+                    int is_jt = 0;
+                    for (u32 q = i + 1; q < words && q < i + 6; q++) {
+                        u32 nw = WORD(q);
+                        if ((nw & 0xFF200000u) == 0x8B000000u && (((nw >> 5) & 31) == rd || ((nw >> 16) & 31) == rd)) {
+                            is_jt = 1;
+                            break;
+                        }
+                    }
+                    if (!is_jt) t = cand;
+                }
+            }
+            if (t >= (i64)im->text && t < (i64)im->text_end && !(t & 3)) put_bit(found, (u32)t >> 2);
+        }
+    }
+
+    /* Tail-branch closure: a branch leaving its stretch goes to another function entry (bounded iterations). */
+    Words marks = {0};
+    for (int iter = 0; iter < 64 && *ok; iter++) {
+        marks.count = 0;
+        add_word(&marks, im->text, ok);
+        for (u32 i = first; i < words && *ok; i++) {
+            if (!(i & 7) && !found[i >> 3]) { i += 7; continue; }
+            if (bit(found, i) && i * 4 != im->text) add_word(&marks, i * 4, ok);
+        }
+        add_word(&marks, im->text_end, ok);
+        if (!*ok) break;
+        u32 added = 0;
+        for (u32 b = 0; b + 1 < branches.count; b += 2) {
+            const u32 pc = branches.at[b], t = branches.at[b + 1];
+            if (bit(found, t >> 2)) continue;
+            u32 lo = 0, hi = marks.count;
+            while (lo < hi) {
+                u32 mid = lo + (hi - lo) / 2;
+                if (marks.at[mid] <= pc) lo = mid + 1; else hi = mid;
+            }
+            u32 k = lo ? lo - 1 : 0;
+            if (k + 1 < marks.count && !(marks.at[k] <= t && t < marks.at[k + 1])) {
+                put_bit(found, t >> 2);
+                added++;
+            }
+        }
+        if (!added) break;
+    }
+    free(marks.at);
+
+    /* Emit sorted entries and [start, end) ranges. */
+    for (u32 i = first, r = 0; i < words && *ok; i++) {
+        if (!(i & 7) && !found[i >> 3]) { i += 7; continue; }
+        if (!bit(found, i)) continue;
+        while (r < fixed.count && fixed.at[r].start < i * 4) r++;
+        if (r < fixed.count && fixed.at[r].start == i * 4) {
+            add_word(entries, fixed.at[r].start, ok);
+            add_range(out_funcs, fixed.at[r].start, fixed.at[r].end, ok);
+            continue;
+        }
+        if (r && i * 4 < fixed.at[r - 1].end) continue;
+        u32 end = i + 1;
+        while (end < words && !bit(found, end)) end++;
+        if (r < fixed.count && fixed.at[r].start < end * 4) end = fixed.at[r].start >> 2;
+        while (end > i && (WORD(end - 1) == 0 || WORD(end - 1) == 0xD503201F || WORD(end - 1) == 0xE7FFDEFE)) end--;
+        if (end > i) {
+            add_word(entries, i * 4, ok);
+            add_range(out_funcs, i * 4, end * 4, ok);
+        }
+    }
+#undef WORD
+    free(found);
+    free(fixed.at);
+    free(branches.at);
+}
+
+typedef struct SynthEh { u64 at; u8 *bytes; size_t len; u32 hdr_size; } SynthEh;
+
+/* A module's tables. exefs, next: for one of the game's program, the folder it is from and where the next one begins; else NULL, 0.
+ * own_exports: non-zero for standard Skyline plugins (keep their own exports instead of HLE overrides).
+ * synth_eh: when non-NULL and the NRO lacks unwind coverage, receives synthesized .eh_frame_hdr + .eh_frame. */
+static const RtModule *tables_of(const Image *im, const char *name, u64 base, const char *exefs, u64 next,
+                                 int own_exports, SynthEh *synth_eh, char *why, size_t n) {
+    if (synth_eh) *synth_eh = (SynthEh){0};
     const u8 *raw = im->raw;
     const u64 file_end = im->size;
     if (file_end < 8 || im->text_end > file_end || im->text > im->text_end || (u64)rd32(raw + 4) + 0x1C > file_end ||
@@ -571,19 +925,24 @@ static const RtModule *tables_of(const Image *im, const char *name, u64 base, co
         exp_tmp[exp_count++] = (Export){base + st_value, pool_add(&pool, sname, &ok), 0};
         if ((s[4] & 0xF) != 2 || !IN_TEXT(st_value)) continue;
         add_word(&named, (u32)st_value, &ok);
-        const Native *has_native = native_of(sname);
-        if (has_native && has_native->wraps) add_wrapper(&funcs, base + st_value, has_native->fn, &ok);
-        else if (has_native) add_func(&funcs, base + st_value, (GuestFn *)has_native->fn, &ok);
+        if (own_exports) {
+            if (!strcmp(sname, "setjmp") || !strcmp(sname, "_setjmp") || !strcmp(sname, "__setjmp") || !strcmp(sname, "sigsetjmp"))
+                add_func(&funcs, base + st_value, (GuestFn *)rt_guest_setjmp, &ok);
+        } else {
+            const Native *has_native = native_of(sname);
+            if (has_native && has_native->wraps) add_wrapper(&funcs, base + st_value, has_native->fn, &ok);
+            else if (has_native) add_func(&funcs, base + st_value, (GuestFn *)has_native->fn, &ok);
+        }
     }
 
     /* The relocations with a symbol, and the symbols they name; the others have code that the module points at. */
     ImpMap imp_map = {0};
     u32 *imp_offs = NULL;
-    u8 *imp_weak = NULL, *slots = exefs ? calloc((size_t)(file_end >> 6) + 1, 1) : NULL;
+    u8 *imp_weak = NULL, *slots = (exefs || synth_eh) ? calloc((size_t)(file_end >> 6) + 1, 1) : NULL;
     u32 imp_cap = 0, rel_count = 0, rel_cap = 0;
     RtReloc *rel = NULL;
     const u64 rtabs[2] = {value[RELA], value[JMPREL]}, rsizes[2] = {value[RELASZ], value[PLTRELSZ]};
-    if (exefs && !slots) ok = 0;
+    if ((exefs || synth_eh) && !slots) ok = 0;
     for (int t = 0; t < 2 && ok; t++) {
         if (!(has >> (t ? JMPREL : RELA) & 1) || !rsizes[t] || rtabs[t] + rsizes[t] > file_end) continue;
         for (u64 o = rtabs[t]; o + 24 <= rtabs[t] + rsizes[t] && ok; o += 24) {
@@ -623,18 +982,35 @@ static const RtModule *tables_of(const Image *im, const char *name, u64 base, co
         if (ok) code_patches(im, exefs, name, base, id_buf, &patches, &ok);
         free(named.at);
     } else {
-        entries = named;
+        for (u64 a = value[INIT_ARRAY]; a + 8 <= value[INIT_ARRAY] + value[INIT_ARRAYSZ] && a + 8 <= file_end; a += 8)
+            if (rd64(raw + a) && IN_TEXT(rd64(raw + a))) add_word(&named, (u32)rd64(raw + a), &ok);
+        if ((has >> INIT & 1) && IN_TEXT(value[INIT])) add_word(&named, (u32)value[INIT], &ok);
         Ranges described = {0};
         described_functions(im, eh_start, eh_end, &described, &ok);
-        for (u32 i = 0; i < described.count; i++) add_word(&entries, described.at[i].start, &ok);
-        free(described.at);
-        if ((has >> INIT & 1) && IN_TEXT(value[INIT])) add_word(&entries, (u32)value[INIT], &ok);
-        if (ok && entries.count > 1) {
-            qsort(entries.at, entries.count, sizeof *entries.at, cmp_u32);
-            u32 u = 1;
-            for (u32 i = 1; i < entries.count; i++) if (entries.at[i] != entries.at[u - 1]) entries.at[u++] = entries.at[i];
-            entries.count = u;
+        u64 eh_covered = 0;
+        for (u32 i = 0; i < described.count; i++) eh_covered += described.at[i].end - described.at[i].start;
+        if (synth_eh && ok && eh_covered * 4 < (u64)(im->text_end - im->text)) {
+            Ranges pfuncs = {0};
+            plugin_functions(im, &described, &named, slots, &entries, &pfuncs, &ok);
+            free(named.at);
+            if (ok && pfuncs.count > 0) {
+                if (build_plugin_eh(im, &pfuncs, image_size, &synth_eh->at, &synth_eh->bytes, &synth_eh->len, &synth_eh->hdr_size))
+                    image_size = synth_eh->at + synth_eh->len;
+                else
+                    ok = 0;
+            }
+            free(pfuncs.at);
+        } else {
+            entries = named;
+            for (u32 i = 0; i < described.count; i++) add_word(&entries, described.at[i].start, &ok);
+            if (ok && entries.count > 1) {
+                qsort(entries.at, entries.count, sizeof *entries.at, cmp_u32);
+                u32 u = 1;
+                for (u32 i = 1; i < entries.count; i++) if (entries.at[i] != entries.at[u - 1]) entries.at[u++] = entries.at[i];
+                entries.count = u;
+            }
         }
+        free(described.at);
     }
 #undef IN_TEXT
     free(slots);
@@ -647,6 +1023,7 @@ static const RtModule *tables_of(const Image *im, const char *name, u64 base, co
     if (!ok || !mod || !syms || !names || !weak) {
         free(pool.data); free(exp_tmp); free(entries.at); free(funcs.at); free(patches.at); free(imp_offs); free(imp_weak); free(rel);
         free(mod); free(syms); free(names); free(weak);
+        if (synth_eh) { free(synth_eh->bytes); *synth_eh = (SynthEh){0}; }
         snprintf(why, n, "out of memory");
         return NULL;
     }
@@ -660,7 +1037,8 @@ static const RtModule *tables_of(const Image *im, const char *name, u64 base, co
     return mod;
 }
 
-const RtModule *dragoon_nro_from_memory(const u8 *raw, u64 raw_size, u64 base, char *why, size_t n) {
+const RtModule *dragoon_nro_load(const u8 *raw, u64 raw_size, u64 base, const char *name_override, int own_exports,
+                                 u8 **image_out, u64 *image_size_out, char *why, size_t n) {
     if (!raw || raw_size < 0x80 || memcmp(raw + 0x10, "NRO0", 4)) {
         snprintf(why, n, "not an NRO0 image");
         return NULL;
@@ -674,7 +1052,67 @@ const RtModule *dragoon_nro_from_memory(const u8 *raw, u64 raw_size, u64 base, c
     char id_buf[9], name_buf[280];
     snprintf(id_buf, sizeof id_buf, "%02x%02x%02x%02x", raw[0x40], raw[0x41], raw[0x42], raw[0x43]);
     nro_module_name(raw, file_end, ro_mem, id_buf, name_buf, sizeof name_buf);
-    return tables_of(&(Image){raw, file_end, rd32(raw + 0x20), (u32)text_end, rd32(raw + 0x38), raw + 0x40}, name_buf, base, NULL, 0, why, n);
+    const char *use_name = (name_override && *name_override) ? name_override : name_buf;
+    SynthEh eh = {0};
+    const RtModule *mod = tables_of(&(Image){raw, file_end, rd32(raw + 0x20), (u32)text_end, rd32(raw + 0x38), raw + 0x40},
+                                    use_name, base, NULL, 0, own_exports, image_out ? &eh : NULL, why, n);
+    if (!mod) return NULL;
+    if (image_out) {
+        u64 out_sz = eh.bytes ? (eh.at + eh.len) : file_end;
+        u8 *out = calloc(1, (size_t)out_sz + 16);
+        if (!out) {
+            free(eh.bytes);
+            snprintf(why, n, "out of memory");
+            return NULL;
+        }
+        memcpy(out, raw, (size_t)file_end);
+        /* Patch Smashline template module name if overridden (tools/skyline.py:with_module_name). */
+        if (name_override && *name_override && (!strcmp(name_buf, "smashline_test") || !strncmp(name_buf, "smashline_test_", 15))) {
+            u64 start = (u64)ro_mem + 8;
+            u32 old_len = start <= file_end ? rd32(out + start - 4) : 0;
+            if (old_len > 0 && old_len <= 0x200 && start + old_len <= file_end) {
+                u32 new_len = (u32)strlen(name_override);
+                if (new_len > old_len) new_len = old_len;
+                memcpy(out + ro_mem + 4, &new_len, 4);
+                memcpy(out + start, name_override, new_len);
+                memset(out + start + new_len, 0, old_len - new_len);
+            }
+        }
+        if (eh.bytes) {
+            memcpy(out + eh.at, eh.bytes, eh.len);
+            u32 mod0 = rd32(out + 4);
+            i32 rel_start = (i32)((i64)eh.at - (i64)mod0);
+            i32 rel_end = (i32)((i64)(eh.at + eh.hdr_size) - (i64)mod0);
+            memcpy(out + mod0 + 0x10, &rel_start, 4);
+            memcpy(out + mod0 + 0x14, &rel_end, 4);
+            free(eh.bytes);
+        }
+        *image_out = out;
+        if (image_size_out) *image_size_out = out_sz;
+    }
+    return mod;
+}
+
+const RtModule *dragoon_nro_from_file(const char *path, u64 base, const char *name_override, int own_exports,
+                                      u8 **image_out, u64 *image_size_out, char *why, size_t n) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { snprintf(why, n, "cannot open %s", path); return NULL; }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    rewind(f);
+    if (sz < 0x80 || sz > 0x20000000L) { fclose(f); snprintf(why, n, "invalid NRO size"); return NULL; }
+    u8 *raw = malloc((size_t)sz);
+    if (!raw || fread(raw, 1, (size_t)sz, f) != (size_t)sz) {
+        free(raw); fclose(f); snprintf(why, n, "cannot read %s", path); return NULL;
+    }
+    fclose(f);
+    const RtModule *mod = dragoon_nro_load(raw, (u64)sz, base, name_override, own_exports, image_out, image_size_out, why, n);
+    free(raw);
+    return mod;
+}
+
+const RtModule *dragoon_nro_from_memory(const u8 *raw, u64 raw_size, u64 base, char *why, size_t n) {
+    return dragoon_nro_load(raw, raw_size, base, NULL, 0, NULL, NULL, why, n);
 }
 
 /* ---- the game's program (dump/exefs) --------------------------------------------------------- */
@@ -735,7 +1173,7 @@ const RtModule *dragoon_boot_module(const char *exefs, u32 index, u8 **image, u6
         else memcpy(out + rd32(seg + 4), file + rd32(seg), whole);
     }
     mod = tables_of(&(Image){out, end, rd32(file + 0x14), rd32(file + 0x14) + rd32(file + 0x18), rd32(file + 0x3C), file + 0x40},
-                    name, BOOT[index].base, exefs, BOOT[index].next, why, n);
+                    name, BOOT[index].base, exefs, BOOT[index].next, 0, NULL, why, n);
 done:
     fclose(f);
     free(file);
