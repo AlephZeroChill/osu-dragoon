@@ -922,15 +922,20 @@ def fetch_asset(info, target, progress=None, log=print, tries=6, zip_only=True):
     ctx = ssl_context()
     for attempt in range(1, tries + 1):
         have = os.path.getsize(target) if os.path.exists(target) else 0
+        stream_sha = None
         if not size or have < size:
             headers = {"User-Agent": "OpenSmash mod manager", **({"Range": f"bytes={have}-"} if have else {})}
             try:
                 with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60, context=ctx) as r:
                     resumed = have and r.status == 206
                     done = have if resumed else 0
+                    if not resumed:
+                        stream_sha = hashlib.sha256()
                     with open(target, "ab" if resumed else "wb") as out:
                         while chunk := r.read(1 << 20):
                             out.write(chunk)
+                            if stream_sha is not None:
+                                stream_sha.update(chunk)
                             done += len(chunk)
                             if progress and size:
                                 progress(done * 0.9, size)
@@ -946,12 +951,15 @@ def fetch_asset(info, target, progress=None, log=print, tries=6, zip_only=True):
         got = os.path.getsize(target)
         ok = not size or got == size
         if ok:
-            log("checking the download (SHA-256)")
-            sha = hashlib.sha256()
-            with open(target, "rb") as f:
-                while chunk := f.read(1 << 22):
-                    sha.update(chunk)
-            ok = sha.hexdigest().lower() == want.lower()
+            if stream_sha is not None:
+                ok = stream_sha.hexdigest().lower() == want.lower()
+            else:
+                log("checking the download (SHA-256)")
+                sha = hashlib.sha256()
+                with open(target, "rb") as f:
+                    while chunk := f.read(1 << 22):
+                        sha.update(chunk)
+                ok = sha.hexdigest().lower() == want.lower()
         if ok and (not zip_only or zipfile.is_zipfile(target)):
             return
         os.remove(target)

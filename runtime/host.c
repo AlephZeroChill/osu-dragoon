@@ -10,6 +10,7 @@
  * Built with the game's modules in a library of their own (tools/game_dll.py, runtime/game_dll.h),
  * also: ssbu --game-library, which loads and checks that library and stops (0: it can be used). */
 #define _CRT_SECURE_NO_WARNINGS
+#include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +31,7 @@ char rt_romfs_warning[320];   /* (hle_fs.c fills it: unconfirmed game data, for 
 #ifdef _WIN32
 #include <dbghelp.h>
 #else
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -2240,7 +2242,7 @@ static void load_plugin_dlls(void) {
  * fixed address, link it against everything loaded so far and run its initialiser. Under
  * SSBU_DRAGOON, an NRO not listed ahead of time is parsed and loaded directly from the
  * guest's image in memory. Returns its load address, or 0 if it cannot be loaded. */
-static u64 load_nro(Cpu *c, const char *id, const char *name, u64 raw_image);
+static u64 load_nro(Cpu *c, const char *id, const char *name, u64 raw_image, const char *file_path, int own_exports);
 void skyline_module_loaded(const char *name, u64 base);   /* (hle_skyline.c: the plugins' hooks into it) */
 void rtld_module_loaded(u64 base, u64 size);               /* (hle_rtld.c: nn::ro's lists) */
 void native_mods_module_loaded(void);                      /* (hle_native_mods.c) */
@@ -2250,54 +2252,70 @@ u64 rt_load_nro(Cpu *c, u64 image) {
     char id[65];
     for (int i = 0; i < 32; i++) snprintf(id + 2 * i, 3, "%02X", *P(u8, image + 0x40 + i));
     for (int n = 64; n > 1 && id[n - 1] == '0'; n--) id[n - 1] = 0;
-    return load_nro(c, id, NULL, image);
+    return load_nro(c, id, NULL, image, NULL, 0);
 }
 
 /* Load the recompiled NRO module with this build id (or, with id NULL, this name), as
- * rt_load_nro does. */
-static u64 load_nro(Cpu *c, const char *id, const char *name, u64 raw_image) {
+ * rt_load_nro does. On Dragoon, raw_image or file_path loads the NRO directly with
+ * synthesized unwind tables when absent (no .module.bin / .reloc.bin needed). */
+static u64 load_nro(Cpu *c, const char *id, const char *name, u64 raw_image, const char *file_path, int own_exports) {
     static SRWLOCK lock = SRWLOCK_INIT;
     AcquireSRWLockExclusive(&lock);
     for (u32 m = BOOT_MODULES; m < module_count; m++)
-        if (id ? !strcmp(modules[m]->build_id, id) : !strcmp(modules[m]->name, name)) { ReleaseSRWLockExclusive(&lock); return modules[m]->base; }
+        if (id ? !strcmp(modules[m]->build_id, id) : (name && !strcmp(modules[m]->name, name))) { ReleaseSRWLockExclusive(&lock); return modules[m]->base; }
     const RtModule *mod = NULL;
-    for (u32 k = 0; k < nro_count_all() && !mod; k++)
-        if (id ? !strcmp(nro_by_index(k)->build_id, id) : !strcmp(nro_by_index(k)->name, name)) mod = nro_by_index(k);
+    if (!file_path) {
+        for (u32 k = 0; k < nro_count_all() && !mod; k++)
+            if (id ? !strcmp(nro_by_index(k)->build_id, id) : (name && !strcmp(nro_by_index(k)->name, name))) mod = nro_by_index(k);
+    }
     const u8 *src_image = NULL;
+    u8 *owned_image = NULL;
     u64 src_size = 0;
 #ifdef SSBU_DRAGOON
-    if (!mod && raw_image && module_count < MAX_MODULES && game_nro_count < sizeof game_nros / sizeof *game_nros) {
-        u32 nro_size = *P(u32, raw_image + 0x18);
+    if (!mod && (raw_image || file_path) && module_count < MAX_MODULES && game_nro_count < sizeof game_nros / sizeof *game_nros) {
         char why[256] = "";
-        const u8 *raw = P(u8, raw_image);
-        const RtModule *dyn = dragoon_nro_from_memory(raw, nro_size, dyn_nro_next, why, sizeof why);
+        const RtModule *dyn = NULL;
+        if (file_path) {
+            dyn = dragoon_nro_from_file(file_path, dyn_nro_next, name, own_exports, &owned_image, &src_size, why, sizeof why);
+        } else {
+            u32 nro_size = *P(u32, raw_image + 0x18);
+            const u8 *raw = P(u8, raw_image);
+            dyn = dragoon_nro_load(raw, nro_size, dyn_nro_next, NULL, 0, &owned_image, &src_size, why, sizeof why);
+        }
         if (!dyn) {
-            fprintf(stderr, "[ro] cannot parse NRO %s from memory: %s\n", id ? id : "?", why);
+            fprintf(stderr, "[ro] cannot parse NRO %s: %s\n", file_path ? file_path : (id ? id : "?"), why);
             ReleaseSRWLockExclusive(&lock);
             return 0;
+        }
+        /* Check build_id dedup in case the same plugin was already loaded under another name. */
+        for (u32 m = BOOT_MODULES; m < module_count; m++) {
+            if (!strcmp(modules[m]->build_id, dyn->build_id)) {
+                free(owned_image);
+                ReleaseSRWLockExclusive(&lock);
+                return modules[m]->base;
+            }
         }
         u64 slot_size = 1ull << SLOT_SHIFT;
         u64 span = (dyn->image_size + slot_size - 1) & ~(slot_size - 1);
         if (dyn_nro_next + span > DYN_NRO_LIMIT) {
             fprintf(stderr, "[ro] no dynamic NRO address space left for %s\n", dyn->name);
+            free(owned_image);
             ReleaseSRWLockExclusive(&lock);
             return 0;
         }
         dyn_nro_next += span;
         game_nros[game_nro_count++] = dyn;
         mod = dyn;
-        src_image = raw;
-        u32 data_mem = *P(u32, raw_image + 0x30), data_sz = *P(u32, raw_image + 0x34);
-        src_size = (u64)data_mem + data_sz;
-        if (src_size > nro_size) src_size = nro_size;
+        src_image = owned_image;
     }
 #else
-    (void)raw_image;
+    (void)raw_image; (void)file_path; (void)own_exports;
 #endif
-    if (!mod || module_count == MAX_MODULES) { ReleaseSRWLockExclusive(&lock); return 0; }
+    if (!mod || module_count == MAX_MODULES) { free(owned_image); ReleaseSRWLockExclusive(&lock); return 0; }
     u32 m = module_count;
     modules[m] = mod;
     map_module(m, rt_data_dir, src_image, src_size);
+    free(owned_image);
     qsort(by_host, by_host_count, sizeof *by_host, by_host_cmp);
     publish_exports(m);
     u32 relocs = bind_module(m);
@@ -2319,9 +2337,96 @@ static u64 load_nro(Cpu *c, const char *id, const char *name, u64 raw_image) {
     return mod->base;
 }
 
+#ifdef SSBU_DRAGOON
+static int file_exists(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fclose(f);
+    return 1;
+}
+
+/* Locate a standard plugin in <tree>/skyline/plugins/ by its normalized module name (e.g. "smashline" ->
+ * libsmashline_plugin.nro, "one_slot_eff" -> libone_slot_eff.nro). */
+static int find_standard_nro(const char *name, char *out, size_t out_n) {
+    char dir[1100];
+    snprintf(dir, sizeof dir, "%s/../../skyline/plugins", rt_data_dir);
+    static const char *const FMTS[] = {"%s/lib%s.nro", "%s/%s.nro", "%s/lib%s_plugin.nro"};
+    for (u32 i = 0; i < sizeof FMTS / sizeof *FMTS; i++) {
+        snprintf(out, out_n, FMTS[i], dir, name);
+        if (file_exists(out)) return 1;
+    }
+#ifdef _WIN32
+    char pat[1200];
+    snprintf(pat, sizeof pat, "%s\\*.nro", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        const char *fn = fd.cFileName;
+#else
+    DIR *dp = opendir(dir);
+    if (!dp) return 0;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        const char *fn = de->d_name;
+#endif
+        size_t len = strlen(fn);
+        if (len < 5 || _stricmp(fn + len - 4, ".nro")) continue;
+        const char *s = (!_strnicmp(fn, "lib", 3)) ? fn + 3 : fn;
+        size_t slen = strlen(s) - 4;
+        char norm[256];
+        size_t k = 0;
+        for (size_t i = 0; i < slen && k + 1 < sizeof norm; i++) {
+            unsigned char ch = (unsigned char)s[i];
+            norm[k++] = (isalnum(ch) || ch == '_') ? (char)tolower(ch) : '_';
+        }
+        norm[k] = 0;
+        if (!strcmp(norm, name) || (k > 7 && !strcmp(norm + k - 7, "_plugin") && !strncmp(norm, name, k - 7) && !name[k - 7])) {
+            snprintf(out, out_n, "%s/%s", dir, fn);
+#ifdef _WIN32
+            FindClose(h);
+#else
+            closedir(dp);
+#endif
+            return 1;
+        }
+#ifdef _WIN32
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    }
+    closedir(dp);
+#endif
+    return 0;
+}
+#endif
+
+u64 rt_load_nro_file(Cpu *c, const char *path, const char *name_override, int own_exports) {
+#ifdef SSBU_DRAGOON
+    return load_nro(c, NULL, name_override, 0, path, own_exports);
+#else
+    (void)path; (void)own_exports;
+    return name_override ? load_nro(c, NULL, name_override, 0, NULL, 0) : 0;
+#endif
+}
+
 /* Skyline plugins (hle_skyline.c): a recompiled NRO loaded by its module name, not by an image the
- * game hands over; 0 if no such module was recompiled in. */
-u64 rt_load_nro_named(Cpu *c, const char *name) { return load_nro(c, NULL, name, 0); }
+ * game hands over; 0 if no such module was recompiled in. On Dragoon, falls back to loading the raw
+ * .nro directly from skyline/plugins/ or dump/nro/ when no pre-built .module.bin is present. */
+u64 rt_load_nro_named(Cpu *c, const char *name) {
+    u64 base = load_nro(c, NULL, name, 0, NULL, 0);
+#ifdef SSBU_DRAGOON
+    if (!base && name && *name) {
+        char path[1200];
+        if (find_standard_nro(name, path, sizeof path))
+            return load_nro(c, NULL, name, 0, path, 1);
+        snprintf(path, sizeof path, "%s/../nro/%s.nro", rt_data_dir, name);
+        if (file_exists(path))
+            return load_nro(c, NULL, name, 0, path, 0);
+    }
+#endif
+    return base;
+}
 
 /* A loaded module by name: its base, image and code sizes; 0 if it is not loaded. */
 u64 rt_module_named(const char *name, u64 *image_size, u64 *text_size) {

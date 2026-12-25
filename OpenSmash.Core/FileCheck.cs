@@ -193,16 +193,33 @@ namespace OpenSmash.Core
             {
                 if (OperatingSystem.IsWindows() && Size(Path.Combine(build, "ssbu_glslang.dll")) <= 0)
                     Add("Build", "build\\ssbu_glslang.dll is missing (the Vulkan renderer's shader translator: Direct3D 11 draws instead)", FileRepair.Build);
-                // the plugins built in: each has its image beside the game's modules
+                // the plugins built in: each has its image beside the game's modules (on Dragoon, raw .nro plugins load directly)
+                bool isDragoon = File.Exists(Path.Combine(Path.GetDirectoryName(exe) ?? build, "dragoon.txt"));
                 string plugins = Path.Combine(dump, "skyline", "plugins.txt");
                 if (File.Exists(plugins))
                     try
                     {
                         foreach (string raw in File.ReadAllLines(plugins))
                         {
-                            string name = raw.Trim().Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+                            string line = raw.Trim();
+                            if (line == "" || line.StartsWith("#")) continue;
+                            string[] cols = line.Split('\t');
+                            string name = cols[0].Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
                             if (name == "" || name.StartsWith("#")) continue;
-                            if (Size(Path.Combine(dump, "modules", name + ".reloc.bin")) <= 0)
+                            bool have = Size(Path.Combine(dump, "modules", name + ".reloc.bin")) > 0;
+                            if (!have && isDragoon)
+                            {
+                                if (cols.Length > 1 && Size(Path.Combine(root, cols[1].Trim())) > 0) have = true;
+                                else if (Size(Path.Combine(dump, "nro", name + ".nro")) > 0) have = true;
+                                else
+                                {
+                                    string stdDir = Path.Combine(root, "skyline", "plugins");
+                                    have = Size(Path.Combine(stdDir, "lib" + name + ".nro")) > 0
+                                        || Size(Path.Combine(stdDir, name + ".nro")) > 0
+                                        || Size(Path.Combine(stdDir, "lib" + name + "_plugin.nro")) > 0;
+                                }
+                            }
+                            if (!have)
                                 Add("Plugins", "the plugin " + name + " is listed but not built in", FileRepair.Plugins);
                         }
                     }

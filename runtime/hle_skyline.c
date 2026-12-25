@@ -1857,7 +1857,12 @@ void skyline_load_plugins(Cpu *c) {
     /* The real Smashline among the plugins (a standard plugin, tools/skyline.py): it hooks what the
      * native one would, so the native one stays out */
     int real_smashline = 0;
-    while (fgets(line, sizeof line, f)) { line[strcspn(line, "\r\n#")] = 0; if (!strcmp(line, "smashline")) real_smashline = 1; }
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n#")] = 0;
+        char *tab = strchr(line, '\t');
+        if (tab) *tab = 0;
+        if (!strcmp(line, "smashline")) real_smashline = 1;
+    }
     rewind(f);
     if (real_smashline) LOG("the real Smashline is listed: the native one is left out");
     for (u32 k = 0; k < NFACTORIES && !real_smashline; k++) {
@@ -1903,7 +1908,20 @@ void skyline_load_plugins(Cpu *c) {
     while (fgets(line, sizeof line, f) && count < 64) {
         line[strcspn(line, "\r\n#")] = 0;
         if (!*line) continue;
-        u64 base = rt_load_nro_named(c, line);
+        char *tab = strchr(line, '\t');
+        u64 base = 0;
+        if (tab) {
+            *tab++ = 0;
+            if (!*line) continue;
+            char full[1400];
+            int abs = tab[0] == '/' || tab[0] == '\\' || (tab[0] && tab[1] == ':');
+            if (abs) snprintf(full, sizeof full, "%s", tab);
+            else snprintf(full, sizeof full, "%s/../../%s", rt_data_dir, tab);
+            int own = !strncmp(tab, "skyline/plugins/", 16) || !strncmp(tab, "skyline\\plugins\\", 16);
+            base = rt_load_nro_file(c, full, line, own);
+        } else {
+            base = rt_load_nro_named(c, line);
+        }
         if (!base) { fprintf(stderr, "[skyline] plugin %s is not recompiled into this build: left out\n", line); missing++; continue; }
         snprintf(names[count], sizeof names[count], "%s", line);
         bases[count++] = base;

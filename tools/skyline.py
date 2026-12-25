@@ -623,13 +623,37 @@ def write_list(tree, log=print):
     return names
 
 
+def _dragoon_raw_nro(tree, name):
+    """Whether a raw .nro for `name` is present where Dragoon loads plugins directly (skyline/plugins/ or dump/nro/)."""
+    if os.path.isfile(os.path.join(tree, "dump", "nro", name + ".nro")):
+        return True
+    std_dir = os.path.join(tree, *STANDARD)
+    if not os.path.isdir(std_dir):
+        return False
+    for cand in (f"lib{name}.nro", f"{name}.nro", f"lib{name}_plugin.nro"):
+        if os.path.isfile(os.path.join(std_dir, cand)):
+            return True
+    for fn in os.listdir(std_dir):
+        if not fn.lower().endswith(".nro"):
+            continue
+        stem = fn[:-4]
+        if stem.lower().startswith("lib"):
+            stem = stem[3:]
+        if stem.lower().endswith("_plugin"):
+            stem = stem[:-7]
+        norm = re.sub(r"[^a-z0-9_]", "_", stem.lower())
+        if norm == name:
+            return True
+    return False
+
+
 def built_in(tree, name):
     """Whether the game's program has the plugin compiled in (its nro_table names it), from C the
     current recompiler made (an older one's can carry bugs fixed since), and compiled since (Apply
     makes a plugin's C again; only Build plugins compiles it into the program). With Dragoon:
-    whether the plugin is among the modules the program loads."""
+    whether the plugin's raw .nro (loaded directly at boot) or prepared .module.bin is present."""
     if dragoon().built_with_it(tree):
-        return dragoon().ready(tree, name)
+        return dragoon().ready(tree, name) or _dragoon_raw_nro(tree, name)
     c = os.path.join(tree, "build", "nro", name, "g_module.c")
     if c_stale(c):
         return False
@@ -658,19 +682,25 @@ def plugin_state(tree, mod, rels):
     """[{"file", "module", "built"}] of a mod's code plugins (`rels`: paths in its folder) the game
     runs: built is whether the game's program has it compiled in (None: never recompiled - the mod
     was not turned on and applied yet). The plugins OpenSmash provides itself are left out."""
+    is_dragoon = dragoon().built_with_it(tree)
     record = load_record(Paths(tree))
     out = []
     for rel in rels:
         if os.path.basename(rel).lower() in NATIVE:
             continue
+        full = os.path.join(tree, "mods", mod, rel)
         try:
-            entry = record.get(nro_build_id(os.path.join(tree, "mods", mod, rel)))
+            bid = nro_build_id(full)
+            entry = record.get(bid)
         except Exception:   # (not an NRO the recompiler reads)
-            entry = None
+            bid, entry = None, None
         name = entry and entry["module"]
-        # (Windows recompiled: its own DLL, cache_mod_plugins; macOS, Linux and Dragoon: built_in / module.bin)
-        use_dll = os.name == "nt" and not dragoon().built_with_it(tree)
-        built = (dll_current(tree, name) if use_dll else built_in(tree, name)) if name else None
+        if is_dragoon:
+            # Dragoon loads mod .nro plugins directly at runtime (with synthesized unwind tables); no build step needed.
+            built = True if (bid is not None or os.path.isfile(full)) else False
+        else:
+            use_dll = os.name == "nt"
+            built = (dll_current(tree, name) if use_dll else built_in(tree, name)) if name else None
         out.append({"file": rel, "module": name, "built": built})
     return out
 
@@ -1269,7 +1299,9 @@ def cache_mod_plugins(tree, jobs, log=print, quiet=False):
 
 def unbuilt_standard(tree):
     """A community plugin in skyline/plugins whose file is not the one compiled into the game, or None.
-    A moveset's plugin.nro is not one of these: that file is refreshed as its own DLL."""
+    Dragoon loads skyline/plugins/*.nro directly at boot, so no pre-build is needed."""
+    if dragoon().built_with_it(tree):
+        return None
     p = Paths(tree)
     record = load_record(p)
     for _label, source in standard(tree):
@@ -1289,7 +1321,9 @@ def unbuilt_standard(tree):
 
 def unbuilt_mod_plugin(tree):
     """macOS and Linux: a turned-on mod's plugin the program doesn't have compiled in, or None (on
-    Windows each is its own DLL, which the game loads at start: cache_mod_plugins)."""
+    Windows each is its own DLL, and on Dragoon raw .nro plugins load directly at runtime)."""
+    if dragoon().built_with_it(tree):
+        return None
     record = load_record(Paths(tree))
     for mod, source in turned_on(tree):
         if mod.startswith("(standard) "):
@@ -1353,7 +1387,18 @@ def game_link_reason(tree, mods=True):
         return "dump/skyline/patches.txt is newer than the game"
     import std_plugins
     if need_standard_plugins(tree, mods):
+        # On Dragoon when only HDR is active (no non-HDR mods enabled), only HDR's required standard plugins are needed.
+        req_std = None
+        if dragoon().built_with_it(tree):
+            import mods as mods_mod
+            st = mods_mod.Tree(tree).load()
+            hdr_set = set(mods_mod.hdr_seen(mods_mod.Tree(tree)))
+            other_on = any(k not in hdr_set and isinstance(v, dict) and v.get("enabled") for k, v in (st.get("mods") or {}).items())
+            if hdr_set and not other_on:
+                req_std = {"libarcropolis.nro", "libnro_hook.nro", "libsmashline_plugin.nro"}
         for name, plugin in std_plugins.PLUGINS.items():
+            if req_std is not None and name not in req_std:
+                continue
             if plugin[5] == "runs" and not os.path.exists(os.path.join(std_plugins.folder(tree), name)):
                 return f"{name} isn't fetched"
     for name in std_plugins.outdated(tree):   # (0.6.2: Smashline 1.6 where 2.0 is OpenSmash's - HDR's plugin needs it)
@@ -1380,6 +1425,31 @@ def game_link_reason(tree, mods=True):
     return None
 
 
+CSK_SYMBOLS = (b"add_chara_db_entry_info", b"add_chara_layout_db_entry_info", b"add_narration_characall_entry")
+
+
+def needs_probe(tree):
+    """Whether a headless probe boot is needed after building plugins.
+    Static recomp needs a probe for hooks.txt / patches.txt / native callbacks.
+    Dragoon patches hooks and code dynamically at runtime and (with real ARCropolis) runs file callbacks
+    dynamically too, so it only needs a probe when an enabled mod plugin actually calls CSK character-slot APIs."""
+    if not dragoon().built_with_it(tree):
+        return True
+    if not os.path.isfile(os.path.join(tree, "skyline", "plugins", "libarcropolis.nro")):
+        return True
+    for _mod, source in turned_on(tree):
+        if os.path.basename(source).lower() == "libthe_csk_collection.nro":
+            continue
+        try:
+            with open(source, "rb") as f:
+                data = f.read()
+        except OSError:
+            return True
+        if any(sym in data for sym in CSK_SYMBOLS):
+            return True
+    return False
+
+
 def build(tree, jobs, log=print, again=True):
     """Translate each turned-on mod plugin into its own file (Windows; on macOS and Linux it is linked
     into the program). Link the game only when a plugin it should have is missing, the runtime
@@ -1388,9 +1458,10 @@ def build(tree, jobs, log=print, again=True):
     global _CHAIN
     if again:   # (a bar of its own: the Mods app runs every build in one process, and would start at the last one's end)
         _CHAIN = progress.Chain()
-    # (the bar: a relink, then a test boot)
+    # (the bar: a relink, then a test boot if needed)
     reason = game_link_reason(tree)
-    test = PROBE if reason != NEW_VERSION or plugin_refresh_reason(tree) else 0.0   # (the same plugins: they were tested)
+    want_probe = (reason != NEW_VERSION or plugin_refresh_reason(tree)) and needs_probe(tree)
+    test = PROBE if want_probe else 0.0
     chain().later = ((RELINK_DRAGOON if dragoon().built_with_it(tree) else RELINK) if reason else 0.0) + test
     sync(tree, log, jobs)
     cache_mod_plugins(tree, jobs, log)
@@ -1413,7 +1484,7 @@ def build(tree, jobs, log=print, again=True):
                 return rc
     else:
         log("the mod plugins are translated; the game itself was left as it is")
-    if test:
+    if test and needs_probe(tree):
         probe_and_apply(tree, log)
     if again and (stale_hooks(tree) or game_link_reason(tree)):
         log("the plugins asked for more hook points: building once more")
