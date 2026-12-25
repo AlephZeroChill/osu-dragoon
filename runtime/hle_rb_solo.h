@@ -120,7 +120,7 @@ static int solo_hle_on(void) {
     if (on < 0) { const char *e = getenv("SSBU_RB_SOLO_HLE"); on = !(e && *e == '0'); }
     return on;
 }
-static int solo_take_rolled_same(void) { int v = SO.rolled_same; SO.rolled_same = 0; return v; }
+static int solo_take_rolled_same(void) { int v = SO.rolled_same; SO.rolled_same = 0; if (v) SO.hold_io = 0; return v; }
 /* (hle_online_delay.c) a match on the game's own netcode is played with rollback here: its delay stays the game's */
 int rb_solo_on(void) { return solo_on(); }
 static u64 solo_step_object(void) { u64 p = ld64(SO_STEP); return p ? ld64(p + 8) : 0; }

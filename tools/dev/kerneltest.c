@@ -437,6 +437,45 @@ static void mutexes(Cpu *c, u32 main_handle) {
     CHECK(until(live_is, (void *)(uintptr_t)base), "%u threads left, not %u", live(), base);
 }
 
+/* ---- rollback IO barrier on thread exit: waiter wakes before host teardown ---------------- */
+static volatile LONG io_gate_open, io_entered, io_left;
+static int mock_io_enter(void *kthread, const char *what) {
+    if (!what || strcmp(what, "a guest thread ending")) return 0;
+    InterlockedIncrement(&io_entered);
+    while (!io_gate_open) kernel_rb_nap(kthread, 1);
+    return 2;
+}
+static void mock_io_leave(int token) {
+    if (token == 2) InterlockedIncrement(&io_left);
+}
+static void rb_io_exit_barrier(Cpu *c) {
+    u32 base = live(), t;
+    io_gate_open = io_entered = io_left = 0;
+    kernel_rb_io_enter = mock_io_enter;
+    kernel_rb_io_leave = mock_io_leave;
+    CHECK(create(c, g_exit, 0, &t) == R_OK && start(c, t) == R_OK, "io-barrier thread create/start");
+    /* WaitSynchronization must wake even while the exiting thread is still parked at the IO barrier */
+    CHECK(wait_on(c, MAIN_ARRAY, t, 2 * SECOND) == R_OK, "WaitSynchronization blocked on exiting thread at IO barrier");
+    /* Wait briefly for the exiting thread to enter mock_io_enter */
+    for (int i = 0; i < 200 && !io_entered; i++) Sleep(1);
+    CHECK(io_entered == 1 && io_left == 0, "exiting thread did not park in IO barrier (%ld/%ld)", (long)io_entered, (long)io_left);
+    /* Closing its handle while parked must NOT drop the thread or change the rollback census count */
+    CHECK(close_h(c, t) == R_OK, "CloseHandle while exiting thread parked in IO barrier");
+    u32 alive = 0, waiting = 0, sleeping = 0, nbusy = 0; u64 busy[4];
+    kernel_rb_census(c->thread, &alive, &waiting, &sleeping, busy, 4, &nbusy);
+    CHECK(alive == 1 && slot_type(t) == OBJ_THREAD, "exiting thread dropped before IO barrier opened (alive=%u, type=%d)", alive, slot_type(t));
+    /* Release the IO barrier: thread must finish teardown and recycle cleanly */
+    InterlockedExchange(&io_gate_open, 1);
+    for (int i = 0; i < 200 && !io_left; i++) Sleep(1);
+    CHECK(io_left == 1, "exiting thread did not call io_leave");
+    CHECK(until(live_is, (void *)(uintptr_t)base), "exiting thread not freed after IO barrier opened (%u live)", live());
+    kernel_rb_census(c->thread, &alive, &waiting, &sleeping, busy, 4, &nbusy);
+    CHECK(alive == 0 && slot_type(t) == OBJ_FREE, "exiting thread still alive after IO barrier opened (alive=%u, type=%d)", alive, slot_type(t));
+    kernel_rb_io_enter = NULL;
+    kernel_rb_io_leave = NULL;
+    CHECK(settle(), "io-barrier host thread never ended");
+}
+
 /* ---- without recycling: as before -------------------------------------------------------- */
 static void old_behaviour(Cpu *c) {
     u32 base = live(), t;
@@ -485,6 +524,7 @@ int main(int argc, char **argv) {
         churn(c);
         lifetimes(c);
         mutexes(c, main_handle);
+        rb_io_exit_barrier(c);
     } else old_behaviour(c);
     printf("%.1f s\n%d checks, %d failed\n", (double)(rt_clock_ns() - t0) / 1e9, checks, failures);
     return failures ? 1 : 0;
