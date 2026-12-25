@@ -2509,6 +2509,11 @@ static int rb_io_enter(void *kthread, const char *what) {
     }
     AcquireSRWLockExclusive(&io_lock); io_want++; LONG gen = io_gen; ReleaseSRWLockExclusive(&io_lock);
     double t0 = now_ms();
+    /* exit_thread() signals the guest thread handle before calling us, so the main thread can never
+     * be blocked waiting for this thread's host teardown: keep it parked until a confirmed safe point
+     * instead of releasing it unguarded on main_waits/busy (which changes live thread count mid-frame
+     * and makes every earlier savestate unloadable). */
+    int exiting = what && !strcmp(what, "a guest thread ending");
     for (;;) {
         AcquireSRWLockExclusive(&io_lock);
         if (gen != io_gen) { gen = io_gen; io_want++; }   /* (a load reset the counts and kept this thread here: asked again) */
@@ -2523,7 +2528,7 @@ static int rb_io_enter(void *kthread, const char *what) {
          * safe point; else unguarded, counted) */
         static int mw_on = -1;   /* (SSBU_RB_IO_MAINWAIT=0: not looked at - the 500 ms heartbeat alone) */
         if (mw_on < 0) { const char *e = getenv("SSBU_RB_IO_MAINWAIT"); mw_on = !(e && *e == '0'); }
-        int main_waits = mw_on && now - io_main_ms > 50 && kernel_rb_main_wait_ms() > 50;
+        int main_waits = !exiting && mw_on && now - io_main_ms > 50 && kernel_rb_main_wait_ms() > 50;
         if (main_waits && io_confirmed(we_sp_key + 1)) {
             u32 sp = we_sp_key;
             io_want--; io_inside++; ReleaseSRWLockExclusive(&io_lock);
@@ -2532,14 +2537,17 @@ static int rb_io_enter(void *kthread, const char *what) {
                 fprintf(stderr, "[rb] io barrier: %s let go while the main thread waits in the kernel (pads real through %u)\n", what, sp + 1);
             return 2;
         }
-        int over = !io_fighting(), busy = !over && (now - io_main_ms > 500 || main_waits), late = !over && !busy && now - t0 > 2 * io_max_ms + 100;
+        int over = !io_fighting(), busy = !over && !exiting && (now - io_main_ms > 500 || main_waits), late = !over && !busy && now - t0 > 2 * io_max_ms + 100;
         if (over || busy || late) io_want--;
         ReleaseSRWLockExclusive(&io_lock);
         if (over || busy || late) {
             if (over) InterlockedIncrement64(&io_t_over);
-            else if (busy ? InterlockedIncrement64(&io_t_busy) <= 5 : InterlockedIncrement64(&io_t_timeouts) <= 5)
-                fprintf(stderr, "[rb] io barrier: %s waited %.0f ms and goes on unguarded (%s)\n", what, now - t0,
-                        busy ? "the main thread waits in the kernel (its pads still guessed), or is neither at a safe point nor waiting for the network for 500 ms: it may wait on this thread" : "the bound");
+            else {
+                io_force_save = 1;
+                if (busy ? InterlockedIncrement64(&io_t_busy) <= 5 : InterlockedIncrement64(&io_t_timeouts) <= 5)
+                    fprintf(stderr, "[rb] io barrier: %s waited %.0f ms and goes on unguarded (%s)\n", what, now - t0,
+                            busy ? "the main thread waits in the kernel (its pads still guessed), or is neither at a safe point nor waiting for the network for 500 ms: it may wait on this thread" : "the bound");
+            }
             return 0;
         }
         kernel_rb_nap(kthread, 1);   /* (a kernel wait, as SleepThread's under rollback: a savestate's hold parks this thread there) */
@@ -3176,7 +3184,7 @@ static void net_rollback(Cpu *c, u64 frame, u32 key, u32 m) {
             fprintf(stderr, "[rb] net mode: ROLLBACK IMPOSSIBLE: a wrong guess at logic frame %u found no state before it (this game at %u, the oldest state kept %u): "
                     "this game goes on from that guess; the hashes will show the games apart, and a resync can go back only as far as the states kept\n",
                     m, key, rb_ring_count() ? rb_ring_tag(rb_ring_count() - 1) : 0);
-        rb_release_held(); if (solo_live) rbn_put_mismatch(m); return;
+        rb_release_held(); return;
     }
     if (net_resync_pending && m == net_resync_last && net_resync_min && found < net_resync_min) {
         net_resync_pending = 0; net_resync_impossible++; if (net_resync_same > 0) net_resync_same--; net_resync_hopeless = m + 1;   /* (nothing ran again: no try; and none to that frame will run) */

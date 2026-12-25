@@ -1242,6 +1242,18 @@ static __thread jmp_buf *exit_point;
 extern int (*kernel_rb_io_enter)(void *kthread, const char *what);
 extern void (*kernel_rb_io_leave)(int token);
 static _Noreturn void exit_thread(KThread *t) {
+    /* Signal the guest thread handle BEFORE the IO barrier so any waiter (including the main thread
+     * joining this thread on a guessed frame or during rollback catch-up) wakes immediately instead
+     * of deadlocking the IO barrier and forcing an unguarded exit that breaks older savestates.
+     * t->exited stays 0 while parked in kernel_rb_io_enter(), so release() will not drop the thread,
+     * the host thread stays alive and parkable in kernel_rb_nap(), and objects[].signaled is restored
+     * verbatim if a rollback loads a state from before exit_thread(). */
+    if (kernel_rb_io_enter) {
+        EnterCriticalSection(&klock);
+        objects[index_of(t->handle)].signaled = 1;
+        notify(&objects[index_of(t->handle)]);
+        LeaveCriticalSection(&klock);
+    }
     int io = kernel_rb_io_enter ? kernel_rb_io_enter(t, "a guest thread ending") : 0;   /* (SSBU_RB_IO_BARRIER) */
     {   static int trace = -1;   /* (SSBU_RB_IO_TRACE=1: see new_thread) */
         if (trace < 0) { const char *e = getenv("SSBU_RB_IO_TRACE"); trace = e && *e == '1'; }
@@ -1253,8 +1265,10 @@ static _Noreturn void exit_thread(KThread *t) {
     pass(t, 1);
     t->passes->used = 0;
     t->passes = NULL;
-    objects[index_of(t->handle)].signaled = 1;
-    notify(&objects[index_of(t->handle)]);
+    if (!objects[index_of(t->handle)].signaled) {
+        objects[index_of(t->handle)].signaled = 1;
+        notify(&objects[index_of(t->handle)]);
+    }
     if (recycle) release(index_of(t->handle));   /* (freed now if its handle was closed already) */
     LeaveCriticalSection(&klock);
     if (io && kernel_rb_io_leave) kernel_rb_io_leave(io);
