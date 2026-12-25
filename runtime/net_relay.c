@@ -417,10 +417,8 @@ static BOOL CALLBACK configure_once(PINIT_ONCE once, void *param, void **ctx) {
         p2p_on = !strcmp(v, "1") || !_stricmp(v, "on") || !_stricmp(v, "p2p");
     } else {
         char p2p_line[32];
-        if (settings_line_read(config_path(CONFIG_ONLINE_P2P), p2p_line, sizeof p2p_line))
-            p2p_on = !_strnicmp(p2p_line, "p2p", 3) || !_strnicmp(p2p_line, "on", 2) || p2p_line[0] == '1';
-        else
-            p2p_on = 0;
+        p2p_on = !(settings_line_read(config_path(CONFIG_ONLINE_P2P), p2p_line, sizeof p2p_line) &&
+                   (!_strnicmp(p2p_line, "relay", 5) || !_strnicmp(p2p_line, "off", 3) || p2p_line[0] == '0'));
     }
     /* (tests) SSBU_NET_TEST_NAT=1..4: a router of one kind between this game and the others (sim_out
      * below); SSBU_NET_TEST_BLOCK=<seconds after the game started>: drop every direct packet
@@ -3657,22 +3655,6 @@ int net_peer_quality(NetPeerQ *out, int max) {
         int quiet = q->last_ack && t - q->last_ack > 2000 && direct;
         o->quality = quiet ? 2 : !direct ? 1 : q->rtt <= 60 ? 0 : q->rtt <= 120 ? 1 : 2;
     }
-    if (p2p_on) {
-        for (int i = 0; i < PEERS_MAX && n < max; i++) {
-            if (!p2p_peers[i].active) continue;
-            const Peer *q = &p2p_peers[i].peer;
-            int dup = 0;
-            for (int j = 0; j < npeers; j++) if (peers[j].ip == q->ip) { dup = 1; break; }
-            if (dup) continue;
-            NetPeerQ *o = &out[n++];
-            snprintf(o->name, sizeof o->name, "%s", q->name);
-            int direct = usable(q, t);
-            o->relayed = !direct;
-            o->rtt_ms = direct ? (int)q->rtt : -1;
-            int quiet = q->last_ack && t - q->last_ack > 2000 && direct;
-            o->quality = quiet ? 2 : !direct ? 1 : q->rtt <= 60 ? 0 : q->rtt <= 120 ? 1 : 2;
-        }
-    }
     ReleaseSRWLockShared(&peers_lock);
     return n;
 }
@@ -3725,25 +3707,24 @@ void net_status(char *out, size_t n) {
         u64 t = now_ms();
         AcquireSRWLockShared(&peers_lock);
         int relayed_mine = 0;
+        int p2p_direct_rtt = -1;
+        if (p2p_on) {
+            for (int i = 0; i < PEERS_MAX; i++) {
+                if (p2p_peers[i].active && p2p_peers[i].peer.introduced && usable(&p2p_peers[i].peer, t)) {
+                    p2p_direct_rtt = (int)p2p_peers[i].peer.rtt;
+                    break;
+                }
+            }
+        }
+        if (p2p_direct_rtt >= 0 && l + 1 < n) {
+            int w = snprintf(out + l, n - l, ", P2P %d ms", p2p_direct_rtt);
+            l = w < 0 ? n - 1 : l + (size_t)w < n ? l + (size_t)w : n - 1;
+        }
         for (int i = 0; i < npeers && l + 1 < n; i++) {
             char st[48];
             relayed_mine |= peers[i].why == WHY_MINE || peers[i].why == WHY_BOTH;
             int w = snprintf(out + l, n - l, "%s%s %s", i ? ", " : "\nRoom: ", peers[i].name, peer_state(&peers[i], t, st));
             l = w < 0 ? n - 1 : l + (size_t)w < n ? l + (size_t)w : n - 1;
-        }
-        if (p2p_on) {
-            int shown = 0;
-            for (int i = 0; i < PEERS_MAX && l + 1 < n; i++) {
-                if (!p2p_peers[i].active) continue;
-                const Peer *q = &p2p_peers[i].peer;
-                char st[48];
-                relayed_mine |= q->why == WHY_MINE || q->why == WHY_BOTH;
-                const char *ps = p2p_peers[i].declined ? "relayed (peer on Relay)"
-                               : q->introduced ? peer_state(q, t, st)
-                               : p2p_peers[i].offer_expired ? "relayed" : "relayed (negotiating P2P)";
-                int w = snprintf(out + l, n - l, "%s%s %s", shown++ ? ", " : "\nP2P: ", q->name, ps);
-                l = w < 0 ? n - 1 : l + (size_t)w < n ? l + (size_t)w : n - 1;
-            }
         }
         ReleaseSRWLockShared(&peers_lock);
         if (relayed_mine && l + 1 < n)   /* (what turns direct paths on) */

@@ -363,8 +363,8 @@ static void net_load(void)
     char direct[16] = "";
     net.direct = !(settings_line_read(config_path(CONFIG_ONLINE_DIRECT), direct, sizeof direct) && !_strnicmp(direct, "off", 3));
     char p2p[16] = "";
-    net.p2p = settings_line_read(config_path(CONFIG_ONLINE_P2P), p2p, sizeof p2p) &&
-              (!_strnicmp(p2p, "p2p", 3) || !_strnicmp(p2p, "on", 2) || p2p[0] == '1');
+    net.p2p = !(settings_line_read(config_path(CONFIG_ONLINE_P2P), p2p, sizeof p2p) &&
+                (!_strnicmp(p2p, "relay", 5) || !_strnicmp(p2p, "off", 3) || p2p[0] == '0'));
     char rollback[16] = "";   /* (net_relay.c's net_rollback_default reads it the same way) */
     net.rollback = !(settings_line_read(config_path(CONFIG_ONLINE_ROLLBACK), rollback, sizeof rollback) && !_strnicmp(rollback, "off", 3));   /* (on by default: net_relay.c) */
     char protocol[16] = "";   /* (net_relay.c reads it the same way) */

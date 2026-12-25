@@ -114,7 +114,7 @@ void InitializeSettings() {
                 new Setting { Key = "code", Label = "Lobby code", Text = true },
                 new Setting { Key = "server", Label = "Server", Text = true },
                 new Setting { Key = "direct", Label = "Direct connections", Values = new[] { "on", "off" }, Labels = new[] { "On", "Off" } },
-                new Setting { Key = "p2p", Label = "Match connection", Values = new[] { "relay", "p2p" }, Labels = new[] { "Relay", "P2P (Relay fallback)" } },
+                new Setting { Key = "p2p", Label = "Match connection", Values = new[] { "p2p", "relay" }, Labels = new[] { "P2P (Relay fallback)", "Relay" } },
                 // (v0.5.0: the official lobbies, one a region - OpenSmash.Core.ServerRegion; config/server_region.txt, the game's menu writes it too)
                 new Setting { Key = "region", Label = "Server region", Values = SettingDefaults.Choices["region"], Labels = SettingDefaults.RegionLabels },
                 // (display.ini net_ping, SSBU_NET_PING: each other player's ping and the input delay in an online rollback fight; as OpenSmash.Launcher/LauncherForm.cs)
@@ -328,7 +328,7 @@ void InitializeSettings() {
             _iniValues["direct"] = direct.StartsWith("off", StringComparison.OrdinalIgnoreCase) ? "off" : "on";
             string p2pFile = Project.ConfigFile("online_p2p.txt");
             string p2p = File.Exists(p2pFile) ? FirstLine(p2pFile) : SettingDefaults.OfFile("online_p2p.txt");
-            _iniValues["p2p"] = p2p.StartsWith("p2p", StringComparison.OrdinalIgnoreCase) || p2p.StartsWith("on", StringComparison.OrdinalIgnoreCase) || p2p.StartsWith("1", StringComparison.Ordinal) ? "p2p" : "relay";
+            _iniValues["p2p"] = p2p.StartsWith("relay", StringComparison.OrdinalIgnoreCase) || p2p.StartsWith("off", StringComparison.OrdinalIgnoreCase) || p2p.StartsWith("0", StringComparison.Ordinal) ? "relay" : "p2p";
             _iniValues["name"] = FirstLine(Project.ConfigFile("online_name.txt"));
             // (Europe, North America East or South America: "auto" shows as the region it plays on, written only when one is picked)
             _iniValues["region"] = OpenSmash.Core.OnlineSettings.RegionShown(Project.Root);

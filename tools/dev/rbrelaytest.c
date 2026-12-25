@@ -31,12 +31,14 @@
 #include "../../runtime/hle_rb_link.h"
 #include "../../runtime/hle_rb_net.h"
 
+#ifdef _WIN32
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
+#endif
 
 /* ---- what net_relay.c reaches outside itself (as netv3test.c) ---------------------------------- */
 static char build_text[BUILD_LEN + 1];
@@ -47,6 +49,17 @@ int settings_online(void) { return 0; }
 int settings_line_read(const char *path, char *out, int size) { (void)path; (void)out; (void)size; return 0; }
 int settings_line_write(const char *path, const char *line) { (void)path; (void)line; return 0; }
 const char *config_path(enum ConfigFile file) { (void)file; return "none.txt"; }
+#ifndef _WIN32
+u64 rt_now_ns(void) {
+    static u64 t0;
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    u64 now = (u64)t.tv_sec * 1000000000ull + (u64)t.tv_nsec;
+    if (!t0) t0 = now;
+    return now - t0;
+}
+int rt_upnp_add(u16 port_, const char *lan, const char *what, char *pub, size_t n) { (void)port_; (void)lan; (void)what; (void)pub; (void)n; return 2; }
+void rt_upnp_remove(void) {}
+#endif
 void vsock_deliver(u32 src_ip, u16 src_port, u32 dst_ip, u16 dst_port, const void *data, u32 len) {
     (void)src_ip; (void)src_port; (void)dst_ip; (void)dst_port; (void)data; (void)len;   /* (the game's sockets: none here) */
 }
@@ -262,7 +275,11 @@ int main(void) {
             say("number %d", p);
         } else if (!strcmp(what, "hello") && sscanf(line, "hello %lf", &secs) == 1) cmd_hello(secs);
         else if (!strcmp(what, "pads") && sscanf(line, "pads %u %lf", &u1, &secs) == 2) cmd_pads(u1, secs);
-        else if (!strcmp(what, "stats")) {
+        else if (!strcmp(what, "p2p_state") && sscanf(line, "p2p_state %d %d %lf", &a, (int *)&u1, &secs) == 3) {
+            int st; u64 end = deadline(secs);
+            while ((st = rbl_relay_p2p_state(a)) != (int)u1 && (int)u1 >= 0 && now_ms() < end) Sleep(20);
+            say("p2p_state %d", st);
+        } else if (!strcmp(what, "stats")) {
             NetRbCounts c;
             long long s, r, e;
             net_rb_counts(&c);
