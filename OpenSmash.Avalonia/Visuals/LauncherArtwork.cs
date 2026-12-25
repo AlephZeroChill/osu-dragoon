@@ -36,17 +36,6 @@ public sealed partial class ClassicSurface
             DrawHeroWord(g, "SMASH", left + openW, capTop, px, t, 0.47f, ArtworkTheme.Accent, false);
             DrawHeroWord(g, "ULTIMATE", left + 110 * s, capTop + step, px, t, 0.60f, ArtworkTheme.Text, true);
 
-            // .tagline
-            {
-                var st = PushFade(g, Up(t, 0.9f), 24 * s);
-                DrawRich(g, new[]
-                {
-                    ("Except it's a JIT instead of a recomp. ", FB(19 * s, true), ArtworkTheme.Text),
-                    ("Lol. Lmao, even.", FB(19 * s), ArtworkTheme.Muted),
-                }, left, 420 * s, 600 * s, 30 * s);
-                PopFade(g, st);
-            }
-
             // .cta-row: PLAY (the PLAY page), MODS, SETTINGS, QUIT
             {
                 var st = PushFade(g, Up(t, 1.05f), 24 * s);
