@@ -374,7 +374,28 @@ int main(int argc, char **argv) {
         rbn_sync_sample(1, 0, 0);
         double after_step = rbn_sync_extra_ms(RBN_TS_EVERY + RBN_TS_STEP_EVERY, 1000.0 / 60);
         if (after_step > 1e-6) { fprintf(stderr, "FAIL: step-lag recovery did not taper to 0 at half-window (got %.3f ms)\n", after_step); return 1; }
+        /* Under total packet loss after a moderate 6-frame step trigger, braking must stop after
+         * RBN_TS_STEP_EVERY (15) frames rather than running 30 frames and overshooting. */
+        rbn_reset(2, 0, 2); rbn_sync_reset();
+        for (int i = 0; i < RBN_TS_STEP_EVERY; i++) rbn_sync_sample(1, 12, 0);
+        double loss_sum = 0;
+        for (uint32_t f = RBN_TS_STEP_EVERY; f < RBN_TS_STEP_EVERY + RBN_TS_EVERY; f++)
+            loss_sum += rbn_sync_extra_ms(f, 1000.0 / 60);
+        if (loss_sum > RBN_TS_STEP_EVERY * RBN_TS_MAX_MS + 1e-6) {
+            fprintf(stderr, "FAIL: step-lag under loss overshot: %.2f ms (max %.2f)\n", loss_sum, RBN_TS_STEP_EVERY * RBN_TS_MAX_MS); return 1;
+        }
         printf("time sync: sudden peer stall recovers at half-window and tapers cleanly\n");
+        /* Sudden Death mid-match start (rbn_start_at): remote newest jumps to key0 - 1 so can_run is
+         * immediate, stale 1..64 packets from an unpatched peer are ignored, and frame key0 advances cleanly. */
+        rbn_reset(2, 0, 7); rbn_start_at(9200);
+        if (rbn_remote_newest(1) != 9199 || !rbn_can_run(9201)) { fprintf(stderr, "FAIL: rbn_start_at(9200) did not settle pre-fight frames\n"); return 1; }
+        RbnPad zp = {0}, p1 = {1, 10000, 0, 0, 0, 0, 0};
+        rbn_local(9200, p1);
+        for (uint32_t f = 1; f <= 64; f++) rbn_remote(1, f, zp);
+        if (rbn_remote_newest(1) != 9199) { fprintf(stderr, "FAIL: stale pre-SD pads moved newest to %u\n", rbn_remote_newest(1)); return 1; }
+        rbn_remote(1, 9200, p1);
+        if (rbn_remote_newest(1) != 9200 || !rbn_pads_kept(9200)) { fprintf(stderr, "FAIL: SD frame 9200 did not advance newest (%u)\n", rbn_remote_newest(1)); return 1; }
+        printf("sudden death: rbn_start_at(9200) settles pre-fight frames and ignores stale packets\n");
         rbn_reset(2, 0, 2); rbn_sync_reset();
     }
     {   /* the stick hysteresis (rbn_local): a stick wavering by less than RBN_HYST sends the same value; the middle at once */

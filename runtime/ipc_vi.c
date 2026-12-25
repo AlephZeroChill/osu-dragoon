@@ -753,6 +753,7 @@ static void fe_after(Cpu *c, const u64 args[8], void *ctx) {
     WakeAllConditionVariable(&fe_done);
 }
 u64 vi_real_frame_gen(void) { return __atomic_load_n(&vi_real_gen, __ATOMIC_ACQUIRE); }
+void vi_real_frame_gen_bump(void) { __atomic_add_fetch(&vi_real_gen, 1, __ATOMIC_RELEASE); }
 i64 vi_frame_due_qpc(void) { return (i64)__atomic_load_n(&vi_due_qpc, __ATOMIC_ACQUIRE); }
 u64 vi_skip_count(void) { return (u64)__atomic_load_n(&rb_vsync_skipped, __ATOMIC_ACQUIRE) + __atomic_load_n(&double_drains, __ATOMIC_ACQUIRE); }
 static u64 fe_gen_now(void) {
