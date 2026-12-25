@@ -93,6 +93,7 @@ static struct {
     int drops, dropped_at, fast; double turn, gain;   /* frames of own delay to leave out; of the pace to make good (+) or give back */
     double early, jitter, here; int lead_said;       /* (the log's: frames this game's pads are early there, jitter, theirs here) */
     double wait_ms[8]; int wait_n;
+    double last_wait_ep_ms, last_bump_ms, clean_since_ms;
     long long waits, waits_s, rolled, frames, refused; int deep_s, waiting;
     double t0, t_line, stood_t0, stood_ms; long long shown;   /* (stood_ms: how long it stood still in all) */
     volatile int trip[16];                   /* (ms, -1 not known: solo_ping_view) */
@@ -410,6 +411,7 @@ static int solo_begin(void) {
     memset(SO.put_key, 0, sizeof SO.put_key); SO.put_bad = SO.apart = 0; SO.wr_n = 0; memset(SO.wr, 0, sizeof SO.wr);
     SO.cmp_ok = SO.cmp_bad = 0; SO.cmp_first_bad = 0;
     SO.gain = SO.turn = SO.early = SO.jitter = SO.here = 0; SO.drops = SO.dropped_at = SO.fast = SO.lead_said = 0; SO.wait_n = 0;
+    SO.last_wait_ep_ms = SO.last_bump_ms = SO.clean_since_ms = 0;
     for (int s = 0; s < 16; s++) { SO.acked[s] = 0; SO.trip[s] = -1; }
     SO.mark = 1; solo_window();
     { const char *tp = getenv("SSBU_RB_SOLO_TRACE"); if (SO.trace) { fclose(SO.trace); SO.trace = NULL; } if (tp && *tp) SO.trace = fopen(tp, "w"); }
@@ -994,15 +996,22 @@ int rb_solo_release(Cpu *c, GuestFn *orig) {
 static void solo_waited(void) {
     double t = now_ms();
     SO.waits++; SO.waits_s++;
+    SO.clean_since_ms = t;
     if (!SO.waiting) {
         SO.waiting = 1; SO.stood_t0 = t;
-        SO.wait_ms[SO.wait_n++ & 7] = t;
-        if (SO.wait_n >= 4 && t - SO.wait_ms[(SO.wait_n - 4) & 7] < 10000 && SO.e < SO.e_game) {   /* (again and again: a longer trip than thought) */
-            SO.e++; if (SO.e_want < SO.e) SO.e_want = SO.e;
-            SO.wait_n = 0;
-            SO.drops = 0; SO.gain = 0; SO.turn = 0;
-            net_own_delay = SO.e; InterlockedIncrement(&rb_ping_gen);
-            fprintf(stderr, "[rb] solo: the other player's pads came too late 4 times in 10 s: this game's input delay %d from now on\n", SO.e);
+        /* Debounce per-frame wait flicker during a single stutter episode (500 ms), enforce a 10 s cooldown
+         * between auto-bumps so one brief spike cannot ratchet 2f -> 7f in 7 seconds, and respect fixed delay. */
+        if (!net_own_fixed && (SO.last_wait_ep_ms == 0 || t - SO.last_wait_ep_ms >= 500.0)) {
+            SO.last_wait_ep_ms = t;
+            SO.wait_ms[SO.wait_n++ & 7] = t;
+            if (SO.wait_n >= 4 && t - SO.wait_ms[(SO.wait_n - 4) & 7] < 10000.0 &&
+                (SO.last_bump_ms == 0 || t - SO.last_bump_ms >= 10000.0) && SO.e < SO.e_game) {
+                SO.e++; if (SO.e_want < SO.e) SO.e_want = SO.e;
+                SO.wait_n = 0; SO.last_bump_ms = t;
+                SO.drops = 0; SO.gain = 0; SO.turn = 0;
+                net_own_delay = SO.e; InterlockedIncrement(&rb_ping_gen);
+                fprintf(stderr, "[rb] solo: the other player's pads came too late 4 times in 10 s: this game's input delay %d from now on\n", SO.e);
+            }
         }
     }
 }
@@ -1414,6 +1423,7 @@ static void solo_delay_poll(u32 key) {
     SO.e_want = solo_delay_target(set);
     net_own_fixed = set >= 0;
     SO.lead_said = 0; SO.wait_n = 0;
+    SO.last_wait_ep_ms = SO.last_bump_ms = SO.clean_since_ms = 0;
     SO.gain = 0; SO.drops = 0; SO.turn = 0;
     if (SO.e < SO.e_want) SO.e = SO.e_want;
     net_own_delay = SO.e;
@@ -1438,6 +1448,20 @@ static void solo_frame(u32 key) {
                 SO.hle ? " HLE" : "", S.frames, key, now_ms() - SO.t_line, behind, SO.deep_s, net_rollbacks, SO.waits, SO.waits_s, SO.e, max_trip, SO.early, SO.jitter, SO.here, SO.turn, SO.cmp_ok, SO.cmp_bad,
                 (long long)solo_packets_on, rb_save_count ? rb_save_parts[3] / (double)rb_save_count : 0.0, rb_load_count ? rb_load_parts[5] / (double)rb_load_count : 0.0);
         SO.waits_s = 0; SO.deep_s = 0; SO.t_line = now_ms();
+        if (!net_own_fixed) {
+            int base_want = solo_delay_target(SO.set_last);
+            if (SO.e_want > base_want) {
+                if (SO.waiting) SO.clean_since_ms = SO.t_line;
+                else if (SO.clean_since_ms == 0) SO.clean_since_ms = SO.t_line;
+                else if (SO.t_line - SO.clean_since_ms >= 15000.0 && SO.here >= -2.5) {
+                    SO.e_want--;
+                    SO.clean_since_ms = SO.t_line;
+                    SO.lead_said = 0; SO.wait_n = 0;
+                    SO.mark = SO.sent_new; solo_window();
+                    fprintf(stderr, "[rb] solo: connection steady for 15 s: lowering target input delay back to %d (now %d)\n", SO.e_want, SO.e);
+                }
+            }
+        }
         memset(rb_load_parts, 0, sizeof rb_load_parts); rb_load_count = 0;
         memset(rb_save_parts, 0, sizeof rb_save_parts); rb_save_count = 0; rb_save_gpu_pages = rb_save_gpu_overrun = 0; rb_gdef_saves = rb_gdef_inline = rb_gdef_pages = 0; rb_gdef_wait_ms = 0;
     }
