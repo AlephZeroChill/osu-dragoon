@@ -2675,7 +2675,16 @@ static void print_status(void) {
     dragoon_status();
 #endif
     kernel_map_status();
-    kernel_dump_threads();
+    /* Walking every guest thread's stack holds the global kernel lock (`klock`) and stops/signals
+     * ~31 threads. Skip it during active fights by default so `--status 30` does not inject a
+     * periodic stop-the-world hitch; SSBU_STATUS_THREADS=1 forces it on, =0 disables it always. */
+    static int status_threads = -2;
+    if (status_threads == -2) {
+        const char *e = getenv("SSBU_STATUS_THREADS");
+        status_threads = e && *e ? atoi(e) : -1;
+    }
+    if (status_threads > 0 || (status_threads < 0 && !game_fight_on())) kernel_dump_threads();
+    else if (status_threads < 0) fprintf(stderr, "[status] threads: skipped during fight (SSBU_STATUS_THREADS=1 to dump)\n");
     fflush(stderr);
 }
 
