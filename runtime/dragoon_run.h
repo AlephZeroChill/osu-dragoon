@@ -14,7 +14,7 @@ extern "C" {
 #define DRAGOON_CODE 0x7100000000ull
 #define DRAGOON_CODE_SIZE 0x100000000ull
 
-/* dir: the modules' folder, which keeps a list of what was compiled (regions.bin). */
+/* dir: the modules' folder, which keeps a list of what the game's code ran (ran.bin). */
 void dragoon_start(const char *dir);
 /* A module's code is in place and may be run. */
 void dragoon_code(u64 start, u64 size, int of_plugin);

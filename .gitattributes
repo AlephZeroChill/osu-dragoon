@@ -8,4 +8,5 @@
 *.bat text eol=crlf
 *.ps1 text eol=crlf
 *.ico binary
+*.ran binary
 tools/source_version.txt export-subst

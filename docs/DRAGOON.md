@@ -14,7 +14,7 @@ Upstream OpenSmash translates the game's ARM64 code into C and compiles it ahead
 | Dynamic / fighter NROs | Extracted to `dump/nro/` and recompiled ahead of time | Loaded directly from guest memory on `nn::ro::LoadModule` |
 | Rollback dirty tracking | OS page protection (`GetWriteWatch` / `userfaultfd`) | Inline 256-byte store marks (`dragoon_marks`), ~18× faster saves |
 | First start | — | Precompiles game functions on low-priority background threads |
-| Subsequent starts | — | Warms functions recorded from prior sessions (`dump/modules/regions.bin`) |
+| Subsequent starts | — | Also compiles what prior sessions recorded (`dump/modules/ran.bin`), and what ran before comes first |
 
 ## Linux AppImage
 
@@ -88,7 +88,7 @@ python3 tools/dragoon.py --windows               # Windows
 
 | Variable | Effect |
 | :--- | :--- |
-| `SSBU_DRAGOON_AHEAD=<n>` | Background precompile worker threads (default: half of logical cores, max 12; `0` disables precompile and `regions.bin` recording) |
+| `SSBU_DRAGOON_AHEAD=<n>` | Background precompile worker threads (default: half of logical cores, max 12; `0` disables precompile and `ran.bin` recording) |
 | `SSBU_DRAGOON_MB=<n>` | JIT code cache budget in MiB (default `1536`, max `2047`; flushes and recompiles on overflow) |
 | `SSBU_DRAGOON_STATUS=1` | Print JIT compile totals and timings on exit |
 | `SSBU_DRAGOON_FLUSH_MS=<n>` | Stress testing: flush JIT code cache every `n` ms |
@@ -99,6 +99,7 @@ python3 tools/dragoon.py --windows               # Windows
 - **Memory layout:** Guest addresses map directly to host addresses. All executable code lives within 4 GiB, so NROs are placed after `sdk` rather than at `bases.txt` addresses ([`tools/dragoon.py`](../tools/dragoon.py)).
 - **Execution & HLE calls** ([`runtime/dragoon.cpp`](../runtime/dragoon.cpp)): `Cpu` holds guest registers. Dragoon runs guest code until an HLE call, dispatches into the runtime, and re-enters Dragoon if HLE invokes guest callbacks.
 - **Fast leaf & wrapper calls:** Pure memory leaf functions (`memcpy`, `strlen`, etc.) execute directly from JIT code (`dragoon_leaf`), as do `ORIGINAL_LAST` / `WRAPPED_LAST` hooks ([`runtime/host.h`](../runtime/host.h)). Rollback wrappers are omitted when rollback is disabled.
+- **Hot and cold code:** Most of the game's code never runs, so Dragoon puts it at the end of what it compiles, where the processor does not fetch it for nothing. `media/dragoon.ran` says what five fights ran, which is mostly what every fight runs. `dump/modules/ran.bin` adds what this PC's sessions ran, such as other fighters' code or a mod's (both go by the modules' build ids). Only code that neither list has notes that it runs, which takes a little time. For a new list, play with `tools/dev/pipeline_sweep.py run --jobs 1`, then `tools/dev/dragoon_ran.py merge dump/modules/ran.bin`.
 - **Call/return prediction:** Guest `BL`/`RET` map to host `CALL`/`RET` for hardware return-stack prediction.
 - **Exceptions & `longjmp`:** Guest frames reside on the guest stack so the guest unwinder runs normally. Unwinding across an HLE boundary uses host C++ exceptions on Linux and SEH on Windows.
 - **Flag preservation:** Base game modules (`main`, `sdk`, `subsdk0`, `lua2cpp_*`) do not pass NZCV flags across calls, so Dragoon omits cross-call flag materialization there. Mod/plugin modules keep full flag preservation (e.g. size-optimized code in HDR).

@@ -21,9 +21,10 @@ import unittest
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(ROOT, "tools"))
+sys.path[:0] = [os.path.join(ROOT, "tools"), os.path.join(ROOT, "tools", "dev")]
 import cc  # noqa: E402
 import dragoon  # noqa: E402
+import dragoon_ran  # noqa: E402
 
 LINUX, WINDOWS = sys.platform.startswith("linux"), sys.platform == "win32"
 OUT, WINDOWS_OUT = os.path.join(ROOT, "build-linux-dragoon"), os.path.join(ROOT, "build")
@@ -41,6 +42,12 @@ def missing(*files):
 def not_for_windows(*files):
     """Why a program for Windows can't be tested here, or ''."""
     return "needs Windows, or Wine" if not (WINDOWS or WINE) else missing(*files)
+
+
+def within(known, more):
+    """Whether a list of what ran (dragoon_ran.read) has all that another one has."""
+    return all(more.get(name, {}).get(i, 0) & bits & dragoon_ran.RAN == bits & dragoon_ran.RAN
+               for name, marks in known.items() for i, bits in marks.items())
 
 
 @functools.lru_cache(None)
@@ -113,9 +120,19 @@ class Starts:
     def test_two_starts(self):
         modules = self.modules("two")
         self.same(self.start(modules))
-        known = os.path.join(modules, dragoon.REGIONS)
-        self.assertGreater(os.path.getsize(known), 1000)
+        known = os.path.join(modules, dragoon.RAN)
+        first = dragoon_ran.read(known)
+        self.assertGreater(sum(bits & dragoon_ran.RAN != 0 for marks in first.values() for bits in marks.values()), 1000)
         self.same(self.start(modules))
+        self.assertTrue(within(first, dragoon_ran.read(known)), "the next run knows less")
+        # The list that comes with the program does as well.
+        shipped = os.path.join(os.path.dirname(modules), "media", "dragoon.ran")
+        os.mkdir(os.path.dirname(shipped))
+        dragoon_ran.write(shipped, dragoon_ran.merge([known]))
+        os.remove(known)
+        self.same(self.start(modules))
+        self.assertTrue(within(first, dragoon_ran.read(known)), "the shipped list was not read")
+        os.remove(shipped)
         with open(known, "r+b") as f:   # (cut off, and with nonsense in it: a start must do without)
             f.truncate(os.path.getsize(known) // 2 + 3)
             f.seek(200)
@@ -126,7 +143,7 @@ class Starts:
         modules = self.modules("nothing")
         result = self.start(modules, SSBU_DRAGOON_AHEAD="0")
         self.same(result)
-        self.assertFalse(os.path.exists(os.path.join(modules, dragoon.REGIONS)))
+        self.assertFalse(os.path.exists(os.path.join(modules, dragoon.RAN)))
 
     def test_dynamic_nro(self):
         """An NRO absent from modules.txt is parsed, relocated and run directly from guest memory on nn::ro::LoadModule."""

@@ -132,77 +132,176 @@ void dragoon_code(u64 start, u64 size, int of_plugin) {
     }
 }
 
-/* ---- compiling ahead --------------------------------------------------------------------- */
-/* What an earlier run compiled, in order: <modules>/regions.bin. tools/dragoon.py removes it when the modules change. The odd
- * ones are where native functions had the guest come back (hold): a hook there makes the engine drop the regions around it,
- * so it is better to have it before they are compiled than in the middle of a fight. */
-static u64 *known;
-static size_t known_count;
-static char known_path[1100];
+/* ---- what earlier runs ran ------------------------------------------------------------- */
+/* A byte for each instruction. Compiled code notes in its lowest three bits what runs (dragoon_seen), and Dragoon puts all other
+ * code out of the way: that is about a tenth of a fight's time. But noting takes time itself, and only code of which nothing is
+ * known does it. So what a few fights ran comes with the game (media/dragoon.ran, tools/dev/dragoon_ran.py), which is mostly what
+ * all fights run. <modules>/ran.bin has what this PC's runs add, such as a mod's code. The other two bits are for compiling
+ * ahead. */
+#define RAN 7
+#define BEGINS 8    /* a region begins here */
+#define RETURNS 16  /* a native function had the guest come back here (hold). A hook there makes the engine drop the regions around
+                     * it, so it is better to have it before they are compiled than in the middle of a fight. */
+static u8 *ran;
+#define RAN_COUNT (480u << 20)   /* (for the first 1.9 GB of code: Dragoon's own code has to be near it, SSBU_DRAGOON_MB) */
 
-static void read_known(const char *dir) {
-    snprintf(known_path, sizeof known_path, "%s/regions.bin", dir);
-    FILE *f = fopen(known_path, "rb");
-    if (!f) return;
+/* Its bytes there, or NULL. */
+static u8 *ran_of(const RtModule *mod) {
+    const u64 at = (mod->base - DRAGOON_CODE) / 4;
+    return at + mod->text_size / 4 <= RAN_COUNT ? ran + at : NULL;
+}
+
+/* The files have a part for each module: this, then for each byte that is not 0, in order, how many zeros are before it (three
+ * bits; 7: and as many more as the bytes after it say, 7 bits each, the lowest first) and the byte itself (five bits). Modules
+ * go by their build id: where one is depends on what was loaded before it. */
+typedef struct __attribute__((packed)) RanPart { char id[64]; u32 bytes; } RanPart;
+typedef struct RanFile { u8 *at; size_t size; } RanFile;
+static RanFile shipped, own;
+static char own_path[1100];
+
+static RanFile read_ran(const char *path) {
+    RanFile r = {};
+    FILE *f = fopen(path, "rb");
+    if (!f) return r;
     fseek(f, 0, SEEK_END);
-    long bytes = ftell(f);
+    const long bytes = ftell(f);
     rewind(f);
-    known = bytes > 0 ? (u64 *)malloc((size_t)bytes) : NULL;
-    if (known) known_count = fread(known, sizeof *known, (size_t)bytes / sizeof *known, f);
+    if (bytes > 0 && (r.at = (u8 *)malloc((size_t)bytes))) r.size = fread(r.at, 1, (size_t)bytes, f);
     fclose(f);
+    return r;
 }
 
-static int by_address(const void *a, const void *b) {
-    u64 x = *(const u64 *)a, y = *(const u64 *)b;
-    return x < y ? -1 : x > y;
+/* (beside the program, or in media/ for one that was built here) */
+static RanFile read_shipped(void) {
+    char path[1200];
+#ifdef _WIN32
+    const DWORD n = GetModuleFileNameA(NULL, path, sizeof path - 32);
+    const char to = '\\';
+#else
+    const ssize_t n = readlink("/proc/self/exe", path, sizeof path - 32);
+    const char to = '/';
+#endif
+    path[n > 0 ? n : 0] = 0;
+    char *slash = strrchr(path, to);
+    strcpy(slash ? slash + 1 : path, "dragoon.ran");
+    const RanFile r = read_ran(path);
+    return r.size ? r : read_ran("media/dragoon.ran");
 }
 
-static SRWLOCK hooks = SRWLOCK_INIT;   /* (what `held` and `inlined` say is what the engine has) */
-static u64 *backs;   /* (all that hold() has put a hook at. No std::vector: deps/msvc has no C++ library, tools/msvc_deps.py) */
-static size_t back_count, back_room;
-static void hold(u64 back);
+/* The part after `last`, or the first if that is NULL. NULL if there is none. */
+static const RanPart *next_part(const RanFile *r, const RanPart *last) {
+    const u8 *at = last ? (const u8 *)(last + 1) + last->bytes : r->at, *end = r->at + r->size;
+    const RanPart *part = (const RanPart *)at;
+    return at && (size_t)(end - at) >= sizeof *part && (size_t)(end - at) - sizeof *part >= part->bytes ? part : NULL;
+}
+
+static bool is_part(const RanPart *part, const RtModule *mod) { return !strncmp(part->id, mod->build_id, sizeof part->id); }
+
+static void take_ran(const RanFile *r, const RtModule *mod) {
+    const RanPart *part = NULL;
+    while ((part = next_part(r, part))) if (is_part(part, mod)) break;
+    u8 *to = ran_of(mod);
+    if (!part || !to) return;
+    u8 *const end = to + mod->text_size / 4;
+    for (const u8 *at = (const u8 *)(part + 1), *stop = at + part->bytes; at < stop; to++) {
+        const u8 bits = *at & 31;
+        u64 zeros = *at++ >> 5, more;
+        if (zeros == 7) for (u32 shift = 0; at < stop && shift < 32; shift += 7) {
+            more = *at++;
+            zeros += (more & 127) << shift;
+            if (more < 128) break;
+        }
+        if (zeros >= (u64)(end - to)) return;   /* (not this module's) */
+        to += zeros;
+        *to |= bits;
+    }
+}
+
+static u8 *put_ran(u8 *out, const u8 *from, u64 count) {
+    const u8 *at = from, *const end = from + count, *last = from;
+    for (; at < end; at++) {
+        if (!*at) continue;
+        u64 zeros = (u64)(at - last);
+        *out++ = (u8)((zeros < 7 ? zeros : 7) << 5 | (*at & 31));
+        if (zeros >= 7) for (zeros -= 7;; zeros >>= 7) {
+            *out++ = (u8)((zeros & 127) | (zeros > 127) << 7);
+            if (zeros < 128) break;
+        }
+        last = at + 1;
+    }
+    return out;
+}
+
+static const RtModule *loaded[1024];
+static u32 loaded_count;
 
 /* (at exit. Another file first, then its name: a game that is started again meanwhile reads all of it or none) */
-static void write_known(void) {
+static void write_ran(void) {
     size_t room = dragoon_regions(engine, NULL, 0) + 4096, n;
-    AcquireSRWLockExclusive(&hooks);
-    const size_t held_now = back_count;
-    u64 *pcs = (u64 *)malloc((room + held_now + known_count) * sizeof *pcs);
-    if (pcs && held_now) memcpy(pcs + room, backs, held_now * sizeof *pcs);
-    ReleaseSRWLockExclusive(&hooks);
+    u64 *pcs = (u64 *)malloc(room * sizeof *pcs);
     if (!pcs) return;
     n = dragoon_regions(engine, pcs, room);
-    if (n > room) n = room;
-    for (size_t i = 0; i < held_now; i++) pcs[n++] = pcs[room + i] | 1;
-    /* (a module that this run did not load keeps what was known of it) */
-    for (size_t i = 0; i < known_count; i++) if (!is_code(known[i] & ~1ull)) pcs[n++] = known[i];
-    qsort(pcs, n, sizeof *pcs, by_address);
-    char path[1200];
-    snprintf(path, sizeof path, "%s.%d", known_path, (int)GetCurrentProcessId());
-    FILE *f = fopen(path, "wb");
-    if (f) {
-        bool good = fwrite(pcs, sizeof *pcs, n, f) == n;
-        good &= !fclose(f);
-        if (!good || !MoveFileExA(path, known_path, MOVEFILE_REPLACE_EXISTING)) remove(path);
-    }
+    for (size_t i = 0; i < n && i < room; i++)
+        if (pcs[i] - DRAGOON_CODE < RAN_COUNT * 4ull) ran[(pcs[i] - DRAGOON_CODE) / 4] |= BEGINS;
     free(pcs);
+    char path[1200];
+    snprintf(path, sizeof path, "%s.%d", own_path, (int)GetCurrentProcessId());
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    bool good = true;
+    for (u32 m = 0; m < loaded_count; m++) {
+        const RtModule *mod = loaded[m];
+        u8 *const from = ran_of(mod);
+        if (!from || strlen(mod->build_id) < 8) continue;   /* (none: nobody could tell which one it is) */
+        for (u32 i = 0; i < mod->entry_count; i++) from[mod->entries[i] / 4] &= ~BEGINS;   /* (dragoon_ahead knows them) */
+        const u64 count = mod->text_size / 4;
+        u8 *out = (u8 *)malloc(sizeof(RanPart) + count);   /* (it never gets longer) */
+        if (!out) { good = false; break; }
+        RanPart part = {};
+        memcpy(part.id, mod->build_id, strnlen(mod->build_id, sizeof part.id));
+        part.bytes = (u32)(put_ran(out + sizeof part, from, count) - out - sizeof part);
+        memcpy(out, &part, sizeof part);
+        if (part.bytes) good &= fwrite(out, sizeof part + part.bytes, 1, f) == 1;
+        free(out);
+    }
+    /* (a module that this run did not load keeps what was known of it) */
+    for (const RanPart *part = NULL; (part = next_part(&own, part));) {
+        bool there = false;
+        for (u32 m = 0; m < loaded_count; m++) there |= is_part(part, loaded[m]);
+        if (!there) good &= fwrite(part, sizeof *part + part->bytes, 1, f) == 1;
+    }
+    good &= !fclose(f);
+    if (!good || !MoveFileExA(path, own_path, MOVEFILE_REPLACE_EXISTING)) remove(path);
 }
+
+/* ---- compiling ahead --------------------------------------------------------------------- */
+static SRWLOCK hooks = SRWLOCK_INIT;   /* (what `held` and `inlined` say is what the engine has) */
+static void hold(u64 back);
 
 void dragoon_ahead(const RtModule *mod) {
     for (u64 at = mod->base; at < mod->base + mod->image_size; at += PART)
         __atomic_store_n(&image_end[(at - DRAGOON_CODE) / PART], mod->base + mod->image_size, __ATOMIC_RELEASE);
+    take_ran(&shipped, mod);
+    take_ran(&own, mod);
+    if (loaded_count < sizeof loaded / sizeof *loaded) loaded[loaded_count++] = mod;
     if (!ahead) return;
-    size_t n = 0;
-    u64 *pcs = (u64 *)malloc((known_count + mod->entry_count) * sizeof *pcs);
+    u8 *const from = ran_of(mod);
+    const u64 count = from ? mod->text_size / 4 : 0;
+    size_t n = 0, room = from ? 0 : mod->entry_count;
+    for (u32 i = 0; i < mod->entry_count && from; i++) from[mod->entries[i] / 4] |= BEGINS;
+    for (u64 i = 0; i < count; i++) room += (from[i] & (BEGINS | RETURNS)) != 0;
+    u64 *pcs = (u64 *)malloc((room + 1) * sizeof *pcs);
     if (!pcs) return;
-    for (size_t i = 0; i < known_count; i++) {
-        const u64 pc = known[i] & ~1ull;
-        if (pc - mod->base >= mod->text_size || rt_native_at(pc)) continue;
-        if (known[i] & 1) hold(pc);
-        pcs[n++] = pc;
-    }
-    for (u32 i = 0; i < mod->entry_count; i++)
+    for (u32 i = 0; i < mod->entry_count && !from; i++)
         if (!rt_native_at(mod->base + mod->entries[i])) pcs[n++] = mod->base + mod->entries[i];
+    /* What has run comes first: the game is more likely to need it soon. */
+    for (int later = 0; later < 2; later++)
+        for (u64 i = 0; i < count; i++) {
+            const u64 pc = mod->base + i * 4;
+            if (!(from[i] & (BEGINS | RETURNS)) || !(from[i] & RAN) != later || rt_native_at(pc)) continue;
+            if (from[i] & RETURNS) hold(pc);
+            pcs[n++] = pc;
+        }
     dragoon_precompile(engine, pcs, n, NULL);
     free(pcs);
 }
@@ -297,12 +396,8 @@ static void hold(u64 back) {
     if (!bit_at(held, back)) {
         if (!rt_native_at(back)) dragoon_hook_call(engine, back, maybe_back, NULL);   /* (else the engine stops there anyway) */
         set_bit_at(held, back);
-        if (back_count == back_room) {
-            size_t more = back_room ? back_room * 2 : 4096;
-            u64 *now = (u64 *)realloc(backs, more * sizeof *now);
-            if (now) backs = now, back_room = more;
-        }
-        if (back_count < back_room) backs[back_count++] = back;   /* (else the next start does not know it ahead) */
+        const u64 i = (back - DRAGOON_CODE) / 4;
+        if (i < RAN_COUNT) __atomic_fetch_or(&ran[i], RETURNS, __ATOMIC_RELAXED);
     }
     ReleaseSRWLockExclusive(&hooks);
 }
@@ -612,7 +707,7 @@ void dragoon_status(void) {
 
 static void end_once(void) {
     if (getenv("SSBU_DRAGOON_STATUS")) dragoon_status();   /* (it is part of SSBU_STATUS' reports, too) */
-    if (ahead) write_known();
+    if (ahead) write_ran();
 }
 
 /* (two threads may end the program at once: the second waits, or the first one's file would not be finished) */
@@ -689,7 +784,10 @@ void dragoon_start(const char *dir) {
     marks_start();
     engine = dragoon_arm64_new(&options, &registers, marks, DRAGOON_CODE, passes_flags, data);
     if (!engine) rt_fatal("Dragoon did not start");
-    read_known(dir);
+    ran = dragoon_seen(engine, DRAGOON_CODE, RAN_COUNT);
+    snprintf(own_path, sizeof own_path, "%s/ran.bin", dir);
+    shipped = read_shipped();
+    own = read_ran(own_path);
     atexit(dragoon_end);
     const char *flush = getenv("SSBU_DRAGOON_FLUSH_MS");
     flush_ms = flush ? atoi(flush) : 0;

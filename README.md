@@ -20,7 +20,7 @@ Replacing AOT C recompilation with Dragoon fundamentally changes setup, distribu
   - **Rollback frame (median, resimulating 2 frames):** **6.2 ms** vs **11.7 ms** upstream
   - Plus Brawl Online–style automatic input delay, continuous GGPO-style time sync, mid-match delay adjustment, and solo rollback against vanilla netcode.
 - **Near-native throughput & exact determinism.**
-  Runs at near the same speed as the recompiled code, compiles ahead on low-priority background threads, and caches compiled regions (`regions.bin`) for warm starts. Produces bit-identical logs and plays online rollback matches directly against both Dragoon and statically recompiled opponents.
+  Runs at near the same speed as the recompiled code, compiles ahead on low-priority background threads, and remembers what ran (`ran.bin`) for warm starts and a tighter code layout. Produces bit-identical logs and plays online rollback matches directly against both Dragoon and statically recompiled opponents.
 - **Instant modding, Skyline hooks, and HDR.**
   Upstream requires regenerating and recompiling C for inline hooks, code patches, and newly added plugins. Under Dragoon, function hooks, inline hooks, and code patches take effect immediately, fighter NROs load straight from guest memory on `nn::ro::LoadModule`, and standard modding plugins are fetched lazily only if you enable mods or HDR (supported on Linux too).
 
@@ -64,7 +64,7 @@ See [docs/DRAGOON.md#cross-building-for-windows-on-linux](docs/DRAGOON.md#cross-
 
 ## Features
 
-- **Dragoon JIT runtime:** Generalized optimizing ARM64 → x86-64 JIT with low-priority background precompilation, warm-start `regions.bin` caching, on-demand NRO loading, and built-in write-mark instrumentation.
+- **Dragoon JIT runtime:** Generalized optimizing ARM64 → x86-64 JIT with low-priority background precompilation, warm starts from what earlier sessions ran (`ran.bin`), on-demand NRO loading, and built-in write-mark instrumentation.
 - **Online & rollback netplay:** Regional official lobbies (EU, NA East, South America; **Auto** picks the fastest), private/LAN rooms with room codes, Discord/account sign-in, GSP & mastery leaderboards, sub-millisecond mark-based rollback with automatic input delay, and solo rollback against vanilla netcode ([docs/MULTIPLAYER.md](docs/MULTIPLAYER.md)).
 - **Low-latency rendering:** Draws after the logic frame without queuing extra frames behind presentation, supports 120/240 Hz on Linux, native **Vulkan** by default on both Linux and Windows (with Direct3D 11 / DXVK fallback), ultrawide support ([docs/ULTRAWIDE.md](docs/ULTRAWIDE.md)), and non-blocking async shader compilation with optional background pre-compilation.
 - **Complete save out of the box:** All base fighters and stages are unlocked from the very first launch ([docs/DLC-AND-UNLOCKS.md](docs/DLC-AND-UNLOCKS.md)).
