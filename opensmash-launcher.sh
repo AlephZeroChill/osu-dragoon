@@ -17,6 +17,47 @@ root="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 [ -f "$root/tools/linux/container.sh" ] && . "$root/tools/linux/container.sh" && container_run "$root" bash "$root/opensmash-launcher.sh" "$@"   # (set up in a container: on in it)
 cd "$root" || exit 1
 mkdir -p build
+# Steam adds gameoverlayrenderer.so to LD_PRELOAD, which is for games and can abort the launcher UI or Python.
+# Strip it for the launcher and stash the original in OPENSMASH_STEAM_LD_PRELOAD so the game can restore it.
+if [[ "${LD_PRELOAD:-}" == *gameoverlayrenderer.so* ]]; then
+    if [ -z "${OPENSMASH_STEAM_LD_PRELOAD:-}" ]; then
+        export OPENSMASH_STEAM_LD_PRELOAD="$LD_PRELOAD"
+    fi
+    _os_kept=""
+    _os_ifs=$IFS
+    IFS=': '
+    set -f
+    for _os_lib in $LD_PRELOAD; do
+        case "$_os_lib" in
+            ''|*gameoverlayrenderer.so*) ;;
+            *) _os_kept="${_os_kept:+$_os_kept:}$_os_lib" ;;
+        esac
+    done
+    set +f
+    IFS=$_os_ifs
+    if [ -n "$_os_kept" ]; then export LD_PRELOAD="$_os_kept"; else unset LD_PRELOAD; fi
+    unset _os_kept _os_ifs _os_lib
+fi
+# Drop AppImage mount segments from LD_LIBRARY_PATH (APPIMAGE stays set for in-place self-updates).
+if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+    _os_kept=""
+    _os_ifs=$IFS
+    IFS=':'
+    set -f
+    for _os_dir in $LD_LIBRARY_PATH; do
+        case "$_os_dir" in
+            ''|*/tmp/.mount_*) ;;
+            *)
+                if [ -n "${APPDIR:-}" ] && [[ "$_os_dir" == "$APPDIR"* ]]; then continue; fi
+                _os_kept="${_os_kept:+$_os_kept:}$_os_dir"
+                ;;
+        esac
+    done
+    set +f
+    IFS=$_os_ifs
+    if [ -n "$_os_kept" ]; then export LD_LIBRARY_PATH="$_os_kept"; else unset LD_LIBRARY_PATH; fi
+    unset _os_kept _os_ifs _os_dir
+fi
 launcher="$root/OpenSmash-Launcher"
 if [ ! -f "$launcher" ] && [ -f "$root/OpenSmash.Avalonia" ] && [ -x "$root/OpenSmash.Avalonia" ]; then
     launcher="$root/OpenSmash.Avalonia"   # (#491) an install from before v0.5.1 put the program there (a file, not the source folder)

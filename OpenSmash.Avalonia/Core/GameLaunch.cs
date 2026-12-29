@@ -63,10 +63,42 @@ public static partial class GameLaunch
         foreach (string arg in command.Arguments) info.ArgumentList.Add(arg);
         foreach (var entry in original.Environment) info.Environment[entry.Key] = entry.Value;
         foreach (string key in Commands.ClearedGameVariables) info.Environment.Remove(key);
+        if (OperatingSystem.IsLinux()) SanitizeLinuxEnvironment(info.Environment);
         // (what this start sets itself comes after the inherited ones are cleared: Host / Join, SSBU_PRIVATE_PLAY)
         if (command.Environment != null) foreach (var entry in command.Environment) info.Environment[entry.Key] = entry.Value;
         info.Environment["OPENSMASH_GAME_LOG"] = log;
         return new Child(Process.Start(info) ?? throw new IOException("The game process could not start."));
+    }
+
+    public static void SanitizeLinuxEnvironment(IDictionary<string, string?> env)
+    {
+        env.TryGetValue("APPDIR", out string? appDir);
+        foreach (string key in new[] { "APPDIR", "APPIMAGE", "ARGV0", "OWD", "SDL_DYNAMIC_API" })
+            env.Remove(key);
+        if (env.TryGetValue("LD_LIBRARY_PATH", out string? ldPath) && !string.IsNullOrEmpty(ldPath))
+        {
+            var kept = ldPath.Split(':', StringSplitOptions.RemoveEmptyEntries)
+                .Where(part => !IsForeignRuntimePath(part, appDir))
+                .ToArray();
+            if (kept.Length > 0) env["LD_LIBRARY_PATH"] = string.Join(':', kept);
+            else env.Remove("LD_LIBRARY_PATH");
+        }
+        if (env.TryGetValue("OPENSMASH_STEAM_LD_PRELOAD", out string? steamPreload))
+        {
+            env.Remove("OPENSMASH_STEAM_LD_PRELOAD");
+            bool disableOverlay = env.TryGetValue("OPENSMASH_NO_STEAM_OVERLAY", out string? noOverlay) && noOverlay == "1";
+            if (!string.IsNullOrWhiteSpace(steamPreload) && !disableOverlay)
+                env["LD_PRELOAD"] = steamPreload;
+        }
+    }
+
+    static bool IsForeignRuntimePath(string segment, string? appDir)
+    {
+        if (!string.IsNullOrEmpty(appDir) && segment.StartsWith(appDir, StringComparison.Ordinal)) return true;
+        if (segment.Contains("/tmp/.mount_", StringComparison.Ordinal)) return true;
+        foreach (string marker in new[] { "steam-runtime", "ubuntu12_32", "ubuntu12_64", "pressure-vessel", "SteamLinuxRuntime" })
+            if (segment.Contains(marker, StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
     }
 
     sealed partial class Child : IDisposable

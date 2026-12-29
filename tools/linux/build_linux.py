@@ -488,7 +488,7 @@ def link():
                      os.path.join(VKD3D_BUILD, "linux", "libvkd3d-shader.a"), codec_lib("opus"), codec_lib("vpx"),
                      "-L" + DXVK_LIBS, "-l:libdxvk_d3d11.so.0", "-l:libdxvk_dxgi.so.0", "-l:libSDL2-2.0.so.0",
                      "-lstdc++", "-lm", "-lpthread", "-ldl", "-lrt",
-                     "-Wl,-rpath,$ORIGIN/lib", "-Wl,--allow-shlib-undefined", "-Wl,-z,noexecstack", "-Wl,--build-id",
+                     "-Wl,--disable-new-dtags", "-Wl,-rpath,$ORIGIN/lib", "-Wl,--allow-shlib-undefined", "-Wl,-z,noexecstack", "-Wl,--build-id",
                      "-Wl,-Map=" + exe + ".map"])
     if code:
         errors = [l for l in out.splitlines() if "error" in l.lower()] or out.splitlines()

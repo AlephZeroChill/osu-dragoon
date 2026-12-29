@@ -120,7 +120,35 @@ built_game_data() {
     return 0
 }
 
+clean_steam_env() {
+    local appdir="${APPDIR:-}" kept="" dir lower
+    unset APPDIR APPIMAGE ARGV0 OWD SDL_DYNAMIC_API
+    if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+        local old_ifs=$IFS
+        IFS=':'
+        set -f
+        for dir in $LD_LIBRARY_PATH; do
+            lower=${dir,,}
+            case "$lower" in
+                ''|*/tmp/.mount_*|*steam-runtime*|*ubuntu12_32*|*ubuntu12_64*|*pressure-vessel*|*steamlinuxruntime*) continue ;;
+            esac
+            if [ -n "$appdir" ] && [[ "$dir" == "$appdir"* ]]; then continue; fi
+            kept="${kept:+$kept:}$dir"
+        done
+        set +f
+        IFS=$old_ifs
+        if [ -n "$kept" ]; then export LD_LIBRARY_PATH="$kept"; else unset LD_LIBRARY_PATH; fi
+    fi
+    if [ -n "${OPENSMASH_STEAM_LD_PRELOAD:-}" ]; then
+        if [ "${OPENSMASH_NO_STEAM_OVERLAY:-}" != 1 ]; then
+            export LD_PRELOAD="$OPENSMASH_STEAM_LD_PRELOAD"
+        fi
+        unset OPENSMASH_STEAM_LD_PRELOAD
+    fi
+}
+
 check_libraries() {
+    clean_steam_env
     if [ ! -f "$SSBU_EXE" ]; then
         echo "The game is not built yet ($SSBU_EXE): run  $SSBU_DEPS_HINT"
         return 1

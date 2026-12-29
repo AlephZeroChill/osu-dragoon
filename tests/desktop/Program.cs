@@ -152,6 +152,28 @@ try
     Check(GameExitReport.Describe(crashExit,crashLog).Contains("synthetic renderer failure"),"crash report includes the actual logged error");
     Check(GameExitReport.Describe(unchecked((int)0xC0000005),Path.Combine(root,"missing.log")).Contains("access violation"),"Windows crash reason is available even without a log");
     Check(GameExitReport.Describe(23,Path.Combine(root,"missing.log")).Contains("did not report a specific cause"),"unknown crash reasons are not invented");
+    Check(GameExitReport.Describe(127,Path.Combine(root,"missing.log")).Contains("shared library"),"Linux loader failure exit code 127 is decoded");
+    Check(GameExitReport.Describe(137,Path.Combine(root,"missing.log")).Contains("SIGKILL"),"Linux OOM/SIGKILL exit code 137 is decoded");
+    Check(GameExitReport.Describe(139,Path.Combine(root,"missing.log")).Contains("SIGSEGV"),"Linux SIGSEGV exit code 139 is decoded");
+    string linuxErrLog=Path.Combine(root,"linux-err.log");
+    File.WriteAllText(linuxErrLog,"build-linux/ssbu: symbol lookup error: build-linux/ssbu: undefined symbol: SDL_GetTicks64\n");
+    Check(GameExitReport.Describe(127,linuxErrLog).Contains("SDL_GetTicks64"),"Linux undefined symbol error is surfaced from log");
+    File.WriteAllText(linuxErrLog,"[gfx] SDL could not start the video system: No available video device\n");
+    Check(GameExitReport.Describe(3,linuxErrLog).Contains("No available video device"),"SDL video init error is surfaced from log");
+    var steamEnv=new Dictionary<string,string?>{
+        ["APPDIR"]="/tmp/.mount_OSU123",["APPIMAGE"]="/home/deck/OSUDragoon.AppImage",["ARGV0"]="OSUDragoon.AppImage",["OWD"]="/home/deck",
+        ["SDL_DYNAMIC_API"]="/home/deck/.local/share/Steam/ubuntu12_32/steam-runtime/libSDL2-2.0.so.0",
+        ["LD_LIBRARY_PATH"]="/tmp/.mount_OSU123/usr/lib:/home/deck/.local/share/Steam/ubuntu12_32/steam-runtime/pinned_libs_64:/opt/custom/lib:/home/deck/.local/share/Steam/steamapps/common/SteamLinuxRuntime_sniper/lib",
+        ["OPENSMASH_STEAM_LD_PRELOAD"]="/usr/lib/libgamemodeauto.so.0:/home/deck/.local/share/Steam/ubuntu12_64/gameoverlayrenderer.so",
+        ["LD_PRELOAD"]="/usr/lib/libgamemodeauto.so.0",
+    };
+    GameLaunch.SanitizeLinuxEnvironment(steamEnv);
+    Check(!steamEnv.ContainsKey("APPDIR")&&!steamEnv.ContainsKey("APPIMAGE")&&!steamEnv.ContainsKey("SDL_DYNAMIC_API")&&!steamEnv.ContainsKey("OPENSMASH_STEAM_LD_PRELOAD"),"Linux game launch strips AppImage and SDL_DYNAMIC_API overrides");
+    Check(steamEnv["LD_LIBRARY_PATH"]=="/opt/custom/lib","Linux game launch strips AppImage and Steam Runtime paths from LD_LIBRARY_PATH while preserving user paths");
+    Check(steamEnv["LD_PRELOAD"]=="/usr/lib/libgamemodeauto.so.0:/home/deck/.local/share/Steam/ubuntu12_64/gameoverlayrenderer.so","Linux game launch restores stashed Steam LD_PRELOAD for the game");
+    var noOverlayEnv=new Dictionary<string,string?>{["OPENSMASH_STEAM_LD_PRELOAD"]="/s/gameoverlayrenderer.so",["OPENSMASH_NO_STEAM_OVERLAY"]="1"};
+    GameLaunch.SanitizeLinuxEnvironment(noOverlayEnv);
+    Check(!noOverlayEnv.ContainsKey("LD_PRELOAD"),"OPENSMASH_NO_STEAM_OVERLAY=1 keeps Steam overlay out of the game");
     string normalMarker=Path.Combine(root,"normal-game-marker");
     int normalExit=await GameLaunch.Monitor(new Command("dotnet",[fixture,"--game-launch-fixture",normalMarker,"normal"],root),Path.Combine(root,"normal-game.log"),()=>File.WriteAllText(normalMarker+".release",""));
     Check(normalExit==0,"normal game exit is distinguished from a crash");

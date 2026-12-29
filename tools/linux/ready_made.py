@@ -72,7 +72,7 @@ cmake -S SDL3-* -B sdl3 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREF
   -DSDL_STATIC=OFF -DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_EXAMPLES=OFF -DSDL_HIDAPI_LIBUSB=ON -DSDL_HIDAPI_LIBUSB_SHARED=ON
 cmake --build sdl3 && cmake --install sdl3 >/dev/null
 cmake -S sdl2-compat-* -B sdl2 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/opt/sdl3 -DSDL2COMPAT_TESTS=OFF \
-  -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON '-DCMAKE_INSTALL_RPATH=$ORIGIN'
+  -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON '-DCMAKE_INSTALL_RPATH=$ORIGIN' -DCMAKE_SHARED_LINKER_FLAGS=-Wl,--disable-new-dtags
 cmake --build sdl2
 for name in libSDL2-2.0.so.0 libSDL3.so.0; do
   cp -L "$(find sdl2 /opt/sdl3/lib -name "$name" | head -n 1)" /out/ && strip --strip-unneeded "/out/$name"

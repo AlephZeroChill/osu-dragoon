@@ -185,6 +185,15 @@ static int unseen(void) {
     return getenv("SSBU_SKYLINE_PROBE") && driver && !strcmp(driver, "x11");
 }
 
+static int allow_headless(void) {
+    const char *driver = getenv("SDL_VIDEODRIVER");
+    if (driver && (!strcmp(driver, "dummy") || !strcmp(driver, "offscreen"))) return 1;
+    const char *headless = getenv("SSBU_HEADLESS");
+    if (headless && !strcmp(headless, "1")) return 1;
+    if (getenv("SSBU_SKYLINE_PROBE") || getenv("SSBU_SEQ")) return 1;
+    return 0;
+}
+
 int rt_window_init(void) {
     window_tid = GetCurrentThreadId();
     InitializeCriticalSection(&title_lock);
@@ -199,6 +208,8 @@ int rt_window_init(void) {
     SDL_SetHint(SDL_HINT_AUTO_UPDATE_JOYSTICKS, "0");              /* hle_pad.c's input thread updates the pads */
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS)) {
         fprintf(stderr, "[gfx] SDL could not start the video system: %s\n", SDL_GetError());
+        fflush(stderr);
+        if (!allow_headless()) ExitProcess(3);
         return 0;
     }
     if (SDL_InitSubSystem(SDL_INIT_AUDIO)) fprintf(stderr, "[audio] SDL could not start audio: %s\n", SDL_GetError());
@@ -214,6 +225,8 @@ int rt_window_init(void) {
                               (mode == DISPLAY_WINDOWED ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP));
     if (!window) {
         fprintf(stderr, "[gfx] cannot create the window: %s\n", SDL_GetError());
+        fflush(stderr);
+        if (!allow_headless()) ExitProcess(3);
         return 0;
     }
     SDL_SetWindowMinimumSize(window, 640, 360);
