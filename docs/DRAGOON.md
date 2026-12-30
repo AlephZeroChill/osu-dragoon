@@ -2,7 +2,7 @@
 
 [← README](../README.md) · [Install](INSTALL.md) · [Linux](LINUX.md) · [Technical guide](TECHNICAL.md)
 
-Upstream OpenSmash translates the game's ARM64 code into C and x86-64 code and compiles it on your PC. **OSU-Dragoon** (based on OpenSmash 0.6.4) replaces static recompilation with **Dragoon**, an MIT-licensed optimizing JIT library written in Rust (in its own repository), while keeping the Switch HLE runtime (Vulkan/Direct3D 11 graphics, audio, controllers, modding, and rollback netplay).
+Upstream OpenSmash translates the game's ARM64 code into C and x86-64 code and compiles it on your PC. **OSU-Dragoon** (based on OpenSmash 0.6.5) replaces static recompilation with **Dragoon**, an MIT-licensed optimizing JIT library written in Rust (in its own repository), while keeping the Switch HLE runtime (Vulkan/Direct3D 11 graphics, audio, controllers, modding, and rollback netplay).
 
 ## Comparison with static recompilation
 
