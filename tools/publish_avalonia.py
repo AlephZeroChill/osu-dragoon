@@ -22,6 +22,13 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 RIDS = ("win-x64", "linux-x64", "osx-arm64", "osx-x64")
 
 
+def path_map(root=ROOT):
+    """C#'s PathMap: the debug data and an error's text name the source files without this PC's folders."""
+    folder = str(root).rstrip("/\\") + os.sep
+    # (C# has "," between two maps and "=" in one, and doubles them in a name; MSBuild has ";" and "%", and "," too)
+    folder = folder.replace(",", ",,").replace("=", "==")
+    return "".join(f"%{ord(c):02X}" if c in "%;," else c for c in folder) + "=/_/"
+
 
 # (.icns name, pixels) of the macOS app's icon, each an exact PNG picture of media/opensmash.ico
 ICONSET = (("icon_16x16", 16), ("icon_16x16@2x", 32), ("icon_32x32", 32), ("icon_32x32@2x", 64),
@@ -169,6 +176,7 @@ def main():
             f"-p:IncludeNativeLibrariesForSelfExtract={str(single).lower()}",
             f"-p:EnableCompressionInSingleFile={str(single).lower()}",
             "-p:DebugType=embedded", "-p:DebugSymbols=false",
+            f"-p:PathMap={path_map()}", "-p:EnableSourceLink=false",   # (Source Link: the project's folder, once more)
             f"-p:EmbeddedNoticesArchive={notice_archive}",
             *source_properties,
             "-o", str(published),
@@ -229,6 +237,8 @@ def main():
             # Windows cross-publish cannot store Unix modes on disk. Restore them
             # in the archive so the extracted Linux executable/macOS app can start.
             entry.mode = 0o755 if entry.isdir() or pathlib.PurePosixPath(entry.name).name == "OpenSmash.Avalonia" else 0o644
+            entry.uid = entry.gid = 0   # (and no owner: this PC's user name)
+            entry.uname = entry.gname = ""
             return entry
 
         with tarfile.open(archive, "w:gz") as bundle:

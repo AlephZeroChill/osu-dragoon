@@ -13,7 +13,6 @@ Needs what docs/LINUX.md and docs/DRAGOON.md name for a build, the .NET 8 SDK, p
 mksquashfs (squashfs-tools; MKSQUASHFS names another one). The other parts are downloaded once into deps/linux-toolchain
 and checked. A package with this PC's folders or user name anywhere in it is not finished."""
 import argparse
-import getpass
 import glob
 import hashlib
 import json
@@ -32,6 +31,7 @@ sys.path[:0] = [HERE, os.path.join(REPO, "tools")]
 import appimage_start  # noqa: E402
 import dragoon  # noqa: E402
 import install_linux as parts  # noqa: E402
+import this_pc  # noqa: E402
 import toolchain as T  # noqa: E402
 
 UBUNTU = "http://archive.ubuntu.com/ubuntu/pool/"
@@ -283,7 +283,10 @@ def add_licences(tree):
 
 def archive_source(tree, out):
     """Complete source of OpenSmash and Dragoon as one archive inside the AppImage (not unpacked on start)."""
-    run(["tar", "--zstd", "-cf", out, "-C", os.path.dirname(tree), os.path.basename(tree)])
+    # (without the files' owner: this PC's user name)
+    run(["tar", "--zstd", "--owner=0", "--group=0", "--numeric-owner", "-cf", out, "-C", os.path.dirname(tree), os.path.basename(tree)])
+    if this_pc.in_file(out):
+        raise SystemExit(f"{out} has this PC's user name or a folder of it in it")
 
 
 def prune_runtime(tree):
@@ -308,7 +311,6 @@ def prune_runtime(tree):
 
 def check(tree):
     """No folder or user name of this PC in any file, and no program that needs a newer system than Ubuntu 22.04."""
-    names = [os.path.expanduser("~").encode(), REPO.encode(), b"/" + getpass.getuser().encode() + b"/"]
     found = []
     for path in files_of(tree):
         full = os.path.join(tree, path)
@@ -316,8 +318,9 @@ def check(tree):
             continue
         with open(full, "rb") as f:
             data = f.read()
-        if any(n in data for n in names):
-            found.append(f"{path}: has a folder of this PC in it")
+        found += [f"{place}: has a folder of this PC in it" for place in this_pc.places(data, path)]
+        if REPO.encode() in data:   # (outside of the home folder, too)
+            found.append(f"{path}: has this checkout's folder in it")
         if data.startswith(b"\x7fELF") and not path.startswith("deps/venv/"):
             versions = subprocess.run([os.path.join(T.LLVM, "llvm-readelf"), "--version-info", full], check=True, stdout=subprocess.PIPE, text=True).stdout
             needs = {tuple(map(int, w[6:].split("."))) for w in versions.split() if w.startswith("GLIBC_2.") and w[6:].replace(".", "").isdigit()}

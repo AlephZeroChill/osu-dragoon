@@ -136,7 +136,8 @@ LLVM_NM = os.path.join(LLVM, "llvm-nm" + EXE)
 # (on Linux, the system's own target and headers)
 TARGET = ["--target=x86_64-linux-gnu", "--sysroot=" + SYSROOT] if FOR_OTHERS else []
 if HOST_LINUX and FOR_OTHERS:   # (no folder of this PC in the program: assert and the like name their source file)
-    TARGET += [f"-ffile-prefix-map={TOOLCHAIN}/src/=", f"-ffile-prefix-map={REPO}=."]
+    # (deps/ or a part of it can be a link: vkd3d's generated parsers name the folder that it leads to)
+    TARGET += [f"-ffile-prefix-map={REPO}=.", *(f"-ffile-prefix-map={t}/src/=" for t in sorted({TOOLCHAIN, os.path.realpath(TOOLCHAIN)}))]
 # The instruction set (tools/isa.py): avx2, or x86-64-v2 for older processors; whether SSBU_ISA chose
 # it (build-linux/isa.txt keeps that for the next build); why, in words.
 ISA, ISA_TOLD, ISA_WHY = isa.target(os.path.join(REPO, "build-linux"))

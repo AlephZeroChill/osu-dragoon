@@ -101,7 +101,10 @@ def base_cflags(target):
     """BASE_CFLAGS for an instruction set (tools/isa.py)."""
     return ["/nologo", *isa.CLANG_CL[target], "-fno-strict-aliasing", "/clang:-ffp-contract=off", "-w",
             *(["/winsysroot", WINSYSROOT] if WINSYSROOT else []),
-            *(["-Xclang", "-ivfsoverlay", "-Xclang", ANY_CASE] if ANY_CASE else [])]
+            *(["-Xclang", "-ivfsoverlay", "-Xclang", ANY_CASE] if ANY_CASE else []),
+            # (built on another system, so for others: assert names its source file, without this PC's folders. Only
+            # with /clang: before it; clang-cl ignores the option without, and -w hides that it does.)
+            *([f"/clang:-ffile-prefix-map={ROOT}=."] if os.name != "nt" else [])]
 
 
 BASE_CFLAGS = base_cflags(ISA)

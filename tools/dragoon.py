@@ -32,6 +32,7 @@ TOOLS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, TOOLS)
 import game_dll  # noqa: E402
 import recomp  # noqa: E402
+import this_pc  # noqa: E402
 
 MAGIC = b"DRAGOON3"
 BOOT = ("main", "subsdk0", "sdk")
@@ -70,7 +71,8 @@ def library(target, triple=None):
     """Dragoon's library, built by Cargo in the folder `target` if need be (its tests and other parts are not)."""
     name = "CARGO_TARGET_" + (triple or "").upper().replace("-", "_") + "_RUSTFLAGS"
     flags = [os.environ["RUSTFLAGS"]] if os.environ.get("RUSTFLAGS") else []
-    if os.environ.get("SSBU_LINUX_SYSROOT", "").strip() == "1":   # (a program for others: no folder of this PC in it)
+    # A program for others (every one for Windows that isn't built there): no folder of this PC in it.
+    if os.environ.get("SSBU_LINUX_SYSROOT", "").strip() == "1" or triple == WINDOWS and os.name != "nt":
         crates = os.environ.get("CARGO_HOME") or os.path.join(os.path.expanduser("~"), ".cargo")
         flags += [f"--remap-path-prefix={where}={name_there}" for where, name_there in ((crates, "cargo"), (folder(), "dragoon"))]
     r = subprocess.run(["cargo", "build", "--quiet", "--release", "--package", "dragoon-capi", "--target-dir", target,
@@ -93,9 +95,14 @@ def write_note(path):
 
 
 def windows_program(out):
-    """<out>/ssbu.exe with Dragoon."""
+    """<out>/ssbu.exe with Dragoon. Built on another system, it is for others: not finished with this PC's folders in it."""
     os.makedirs(out, exist_ok=True)
-    return recomp.link([], os.path.join(out, "ssbu.exe"), jit=library(os.path.join(out, "dragoon"), WINDOWS))
+    exe = os.path.join(out, "ssbu.exe")
+    done = recomp.link([], exe, jit=library(os.path.join(out, "dragoon"), WINDOWS))
+    if done and os.name != "nt" and this_pc.in_file(exe):
+        os.remove(exe)
+        raise SystemExit(f"{exe} had a folder of this PC in it, so it was removed (tools/this_pc.py)")
+    return done
 
 
 def beside_program(tree, name):

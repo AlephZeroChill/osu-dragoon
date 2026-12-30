@@ -84,6 +84,8 @@ python3 tools/dragoon.py --windows               # Windows
 
 `python3 tools/dragoon.py --windows` builds `build/ssbu.exe` on Linux. Requires LLVM (`clang-cl`, `lld-link`, `llvm-lib`), `rustup target add x86_64-pc-windows-msvc`, and the MSVC CRT / Windows SDK in `deps/msvc` (matching `tools/msvc_deps.py`).
 
+A program built this way is for others, so the names of its source files don't have this PC's folders (and user name) in them, and a program that still has them is removed. Before you give a package to others, check all of it: `python3 tools/this_pc.py <folder>` also looks into the launcher's packed files. `tools/linux/ready_made.py` does so itself.
+
 ## Environment variables
 
 | Variable | Effect |
