@@ -113,6 +113,7 @@ Mark-based rollback ([`runtime/rt_marks.h`](../runtime/rt_marks.h), [`runtime/hl
 - **256-byte store marks:** Every guest store emitted by Dragoon marks its 256-byte block in a flat mark table (`dragoon_marks`). HLE writes mark through explicit write helpers; [`tests/dragoon/guest_writes.py`](../tests/dragoon/guest_writes.py) statically enforces that `P` / `G2H` read-only pointers are never written to.
 - **Fast saves & loads:** Each frame saves only marked blocks whose contents changed (~3 MB out of ~8 MB touched in a typical fight frame), scanning only 1 MiB mark pages that were actually dirtied (~390 of ~2,000 MiB). Eight background threads pre-copy ahead of the save boundary and clear unchanged marks during display wait.
 - **Dropped rendering:** Queued GPU work for rolled-back frames that has not begun is discarded.
+- **File reads don't hold up a save** ([`runtime/hle_fs_reads.h`](../runtime/hle_fs_reads.h), without Dragoon too): a save or load stops every guest thread, and one that read from the disk could stop only when the disk had answered. Now a helper thread reads, and the guest thread waits where it can be stopped. Files read bit by bit, such as music, are read up to 1 MiB ahead.
 - **Memory overhead:** Maintaining the shadow copy adds ~2 GB of RAM when rollback is enabled.
 
 | Variable | Effect |
@@ -123,6 +124,9 @@ Mark-based rollback ([`runtime/rt_marks.h`](../runtime/rt_marks.h), [`runtime/hl
 | `SSBU_RB_NET_SAVE_EVERY=<n>` | Save interval in predicted frames (default: `1` with marks, `2` without) |
 | `SSBU_RB_CUT=0` | Do not discard pending draws for rolled-back frames |
 | `SSBU_RB_EARLY=0` | Disable speculative pre-save copying |
+| `SSBU_RB_READS=0` | Read files on the game's own threads, as before: a save waits for the disk |
+| `SSBU_RB_READ_AHEAD=0` | Do not read ahead |
+| `SSBU_RB_TEST_SLOW_READS=<ms>` | Each new read in a fight takes that much longer (testing only) |
 | `SSBU_RB_CHECKLOAD=3` | Verify every byte of guest memory after each save/load (slow, testing only) |
 
 ### Rollback timings

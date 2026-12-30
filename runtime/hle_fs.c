@@ -67,9 +67,16 @@ typedef struct { u32 parent, sibling; u64 offset, size; u32 hash, name_len; char
 #define NONE 0xFFFFFFFFu
 
 void rb_guest_writing(void *p, u64 n);   /* (hle_rb_state.c: the rollback state map's read-only pages opened for the system's write) */
+#ifdef __linux__
+int rt_read_now(HANDLE h, void *buf, size_t size, u64 offset);   /* (linux/win32.c) */
+static __declspec(thread) int pread_now;   /* (hle_fs_reads.h) this thread's reads only take what the system has in memory, and fail otherwise */
+#endif
 static int pread_all(HANDLE h, u64 offset, void *buf, u64 size) {
     u8 *p = buf;
     rb_guest_writing(buf, size);
+#ifdef __linux__
+    if (pread_now) return rt_read_now(h, buf, size, offset);
+#endif
     while (size) {
         OVERLAPPED o = {0};
         o.Offset = (DWORD)offset;
@@ -603,6 +610,7 @@ static int rb_fs = -1;
 static u64 rb_born[512];        /* (by slot) when its handle was opened */
 int kernel_rb_switch(void);   /* (kernel.c: SSBU_RB, or run-ahead) */
 static int rb_fs_on(void) { if (rb_fs < 0) rb_fs = kernel_rb_switch(); return rb_fs; }
+#include "hle_fs_reads.h"   /* (reads that a savestate doesn't wait for, and reading ahead) */
 /* SSBU_RB_IO_TRACE=1 (test aid, off by default): every handle opened and closed while rollback counts them, with the
  * guest path and the count, to name the file behind a "LOAD refused: a game file open at the save was closed since" */
 static int rb_io_trace = -1;
@@ -641,6 +649,7 @@ u64 fs_rb_mark(void) { ready(); EnterCriticalSection(&lock); u64 m = rb_seq; Lea
 static u64 rb_last_save_seq;   /* (the count at the newest state's save: a handle opened after it closes freely) */
 void *fs_rb_save(void) {
     if (!rb_fs_on()) return NULL;
+    fr_saved();
     ready();
     EnterCriticalSection(&lock); rb_last_save_seq = rb_seq; LeaveCriticalSection(&lock);
     if (!rb_fs_rom_on()) return NULL;
@@ -687,6 +696,7 @@ int fs_rb_closed_since(u64 mark, const void *fs) {
 static long long rb_fs_put_back, rb_fs_freed;
 int fs_rb_load(const void *fs, u64 mark) {
     const FsRomSave *f = fs;
+    fr_loaded();
     if (!rb_fs_on() || !rb_fs_rom_on()) return 0;
     int k = 0;
     ready();
@@ -1659,7 +1669,8 @@ HLE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
     } else {
         char path[1024];
         host_path(path, sizeof path, m, rest);
-        h.host = CreateFileA(path, GENERIC_READ | (mode & OPEN_WRITE ? GENERIC_WRITE : 0), SHARE_ALL, NULL, OPEN_EXISTING, 0, NULL);
+        /* (hle_fs_reads.h reads ahead instead of the system, which would do it on the game's thread and let it wait) */
+        h.host = CreateFileA(path, GENERIC_READ | (mode & OPEN_WRITE ? GENERIC_WRITE : 0), SHARE_ALL, NULL, OPEN_EXISTING, !(mode & OPEN_WRITE) && fr_on() ? FILE_FLAG_RANDOM_ACCESS : 0, NULL);
         if (h.host == INVALID_HANDLE_VALUE) { c->x[0] = R_PATH_NOT_FOUND; return; }
         const char *extension = strrchr(path, '.');
         if (!(mode & OPEN_WRITE) && extension && !_stricmp(extension, ".nutexb"))
@@ -1704,12 +1715,13 @@ static void system_save_language(u64 total, i64 offset, u8 *buf, u64 size) {
 }
 
 /* Read up to `size` bytes at `offset`; returns the count, or ~0 on a host error. */
-static u64 read_at(Handle *h, i64 offset, void *buf, u64 size) {
+static u64 read_at(const Cpu *c, Handle *h, i64 offset, void *buf, u64 size) {
     u64 total = file_size(h);
     if (offset < 0 || (u64)offset > total) return ~0ull;
     if (size > total - (u64)offset) size = total - (u64)offset;
     if (!size) return 0;
-    int ok = h->host ? pread_all(h->host, (u64)offset, buf, size) : rom_read(h->offset + (u64)offset, buf, size);
+    const u64 first = h->host ? 0 : h->offset;   /* (of the RomFS image) */
+    int ok = fr_wanted(c, h) ? fr_read(c->thread, h->host, first + (u64)offset, buf, size, first + total) : fr_source(h->host, first + (u64)offset, buf, size);
     if (ok && h->system_save) system_save_language(total, offset, buf, size);
     /* Costume inference reads headers, not pixels: only a full load needs a snapshot. */
     if (ok && offset == 0 && size == total && h->texture_path[0]) mod_refresh_file_opened(h->texture_path);
@@ -1725,7 +1737,7 @@ HLE(_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm) {   /* (handle, offset, buffer, si
         c->x[0] = r ? r : n == c->x[3] ? 0 : R_OUT_OF_RANGE;
         return;
     }
-    u64 n = read_at(h, (i64)c->x[1], G2W(c->x[2], c->x[3]), c->x[3]);
+    u64 n = read_at(c, h, (i64)c->x[1], G2W(c->x[2], c->x[3]), c->x[3]);
     c->x[0] = n == c->x[3] ? 0 : R_OUT_OF_RANGE;
 }
 HLE(_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm) {  /* (read*, handle, offset, buffer, size) */
@@ -1735,7 +1747,7 @@ HLE(_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm) {  /* (read*, handle, offset, bu
         c->x[0] = (i64)c->x[2] < 0 ? R_OUT_OF_RANGE : arc_call(c, h->accessor, FUSE_READ, c->x[0], c->x[2], c->x[3], c->x[4], NULL);
         return;
     }
-    u64 n = read_at(h, (i64)c->x[2], G2W(c->x[3], c->x[4]), c->x[4]);
+    u64 n = read_at(c, h, (i64)c->x[2], G2W(c->x[3], c->x[4]), c->x[4]);
     if (n == ~0ull) { c->x[0] = R_OUT_OF_RANGE; return; }
     st64(c->x[0], n);
     c->x[0] = 0;
@@ -1775,6 +1787,7 @@ static int rb_close_barrier(Cpu *c, Handle *h) {
 HLE(_ZN2nn2fs9CloseFileENS0_10FileHandleE) {
     Handle *h = get_handle(c->x[0]);
     if (!h) return;
+    fr_closing(c->thread, h->host);
     int io = rb_close_barrier(c, h);
     if (h->host) CloseHandle(h->host);
     if (h->accessor) arc_call(c, h->accessor, FUSE_DELETE, 0, 0, 0, 0, NULL);

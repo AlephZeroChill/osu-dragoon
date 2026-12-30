@@ -34,6 +34,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sched.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -1446,6 +1447,25 @@ BOOL ReadFile(HANDLE h, LPVOID buffer, DWORD size, LPDWORD read_count, LPOVERLAP
     if (overlapped && !done && size) { last_error = ERROR_HANDLE_EOF; return FALSE; }
     return TRUE;
 }
+
+#ifdef __linux__
+#ifndef SYS_cachestat
+#define SYS_cachestat 451
+#endif
+/* A file's bytes at offset if the system has them all in memory: 1, else 0, and then without having waited for the disk.
+ * RWF_NOWAIT alone doesn't do that: it asks the disk for what is missing first, which took up to 26 ms (btrfs, Linux 7.3). So
+ * this looks at what is there before (Linux 6.5 and later; to an older one nothing ever is). */
+int rt_read_now(HANDLE h, void *buf, size_t size, u64 offset) {
+    Obj *o = obj_of(h, H_FILE);
+    if (!o || !size) return 0;
+    const u64 first = offset & ~4095ull, bytes = ((offset + size + 4095) & ~4095ull) - first;
+    struct { u64 off, len; } range = {first, bytes};
+    struct { u64 cached, dirty, writeback, evicted, recently_evicted; } pages = {0};
+    if (syscall(SYS_cachestat, o->fd, &range, &pages, 0) || pages.cached < bytes >> 12) return 0;
+    struct iovec v = {buf, size};
+    return preadv2(o->fd, &v, 1, (off_t)offset, RWF_NOWAIT) == (ssize_t)size;
+}
+#endif
 
 BOOL WriteFile(HANDLE h, LPCVOID buffer, DWORD size, LPDWORD written, LPOVERLAPPED overlapped) {
     Obj *o = obj_of(h, H_FILE);

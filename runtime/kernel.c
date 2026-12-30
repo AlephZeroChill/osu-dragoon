@@ -1903,12 +1903,13 @@ void kernel_rb_thread_where(const void *kthread, u64 *entry, u64 *lr, int *wait)
 }
 
 /* (rollback build, M2) Wakes every guest thread from kwait, for a hold (rb_hold already set). */
-void (*kernel_rb_wake_hook)(void);
+void (*kernel_rb_wake_hook)(void), (*kernel_rb_wake_hook_fs)(void);
 void kernel_rb_wake_all(void) {
     EnterCriticalSection(&klock);
     for (u32 i = 0; i < nthreads; i++) if (threads[i]) WakeConditionVariable(&threads[i]->woken);
     LeaveCriticalSection(&klock);
     if (kernel_rb_wake_hook) kernel_rb_wake_hook();   /* (hle_net.c: the threads in its own waits) */
+    if (kernel_rb_wake_hook_fs) kernel_rb_wake_hook_fs();   /* (hle_fs_reads.h: those that wait for the disk) */
 }
 /* (rollback build) A guest thread in a service's own host wait (hle_net.c's poll, recv, accept) parks there during a
  * hold as in kwait: its caller holds no kernel lock, and looks at its wait again after. kthread NULL: only asks

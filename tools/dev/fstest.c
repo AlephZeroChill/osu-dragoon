@@ -26,6 +26,7 @@
  *                             found - unmounts, and checks that nothing but the save is left
  *                             (no working folder, journal or marker). SSBU_FS_CRASH_AT=n: ends
  *                             the process at the n-th step of that recovery
+ *   fstest <folder> reads ...  the game's reads during rollback (fstest_reads.h; Linux)
  *
  * Exit code 0 when every check passes. tests/test_fs_journal.py runs them all, the crash steps
  * one by one. */
@@ -70,7 +71,15 @@ void latency_install(void) {}   /* (hle_latency.c: no game here) */
 int skyline_provides(const char *path) { (void)path; return 0; }
 void skyline_mods_mounted(void) {}
 u64 rt_symbol(const char *name) { (void)name; return 0; }
-int kernel_rb_switch(void) { return 0; }   /* (kernel.c: rollback's savestates, off) */
+static int rb_switch;
+int kernel_rb_switch(void) { return rb_switch; }   /* (kernel.c: rollback's savestates, off but for "reads") */
+void (*kernel_rb_wake_hook_fs)(void);
+#if defined(__linux__) && defined(__x86_64__)
+#define FS_READS   /* (fstest_reads.h has the threads to stop) */
+#else
+int kernel_rb_park_guest(void *kthread) { (void)kthread; return 0; }
+void kernel_rb_pass(void *kthread) { (void)kthread; }
+#endif
 int (*kernel_rb_io_enter)(void *kthread, const char *what);   /* (kernel.c: the rollback barrier's hooks, unset here) */
 void (*kernel_rb_io_leave)(int token);
 void rb_guest_writing(void *p, u64 n) { (void)p; (void)n; }   /* (hle_rb_state.c: the state map, off) */
@@ -412,10 +421,11 @@ static void checks_all(DWORD live_pid) {
     CHECK(t_write("cache:/loaded.nutexb", 0, "pixels", 1, NULL) == 0, "texture fixture");
     u64 texture = 0;
     CHECK(t_open("cache:/loaded.nutexb", OPEN_READ, &texture) == 0 && texture_snapshots == 0, "opening a texture is not loading pixels");
+    static const Cpu nobody;   /* (no thread of the game) */
     char pixels[6]; Handle *texture_handle = get_handle(texture);
-    CHECK(read_at(texture_handle, 0, pixels, 2) == 2 && texture_snapshots == 0, "header probe must not allocate a snapshot");
-    CHECK(read_at(texture_handle, 4, pixels, 2) == 2 && texture_snapshots == 0, "footer probe must not allocate a snapshot");
-    CHECK(read_at(texture_handle, 0, pixels, 6) == 6 && texture_snapshots == 1, "full texture load must allocate its snapshot");
+    CHECK(read_at(&nobody, texture_handle, 0, pixels, 2) == 2 && texture_snapshots == 0, "header probe must not allocate a snapshot");
+    CHECK(read_at(&nobody, texture_handle, 4, pixels, 2) == 2 && texture_snapshots == 0, "footer probe must not allocate a snapshot");
+    CHECK(read_at(&nobody, texture_handle, 0, pixels, 6) == 6 && texture_snapshots == 1, "full texture load must allocate its snapshot");
     t_close(texture);
 
     /* the save: writes are the session's until Commit */
@@ -710,9 +720,16 @@ static int verify(void) {
     return !ok;
 }
 
+#ifdef FS_READS
+#include "fstest_reads.h"
+#endif
+
 int main(int argc, char **argv) {
-    if (argc < 3) { fprintf(stderr, "usage: fstest <folder> checks <pid> | old | new | verify\n"); return 2; }
+    if (argc < 3) { fprintf(stderr, "usage: fstest <folder> checks <pid> | old | new | verify | reads stress <seconds> | reads bit-by-bit\n"); return 2; }
     setup(argv[1]);
+#ifdef FS_READS
+    if (!strcmp(argv[2], "reads") && argc > 3) return reads(argv[3], argc > 4 ? atoi(argv[4]) : 0);
+#endif
     if (!strcmp(argv[2], "old")) { make_old(); return 0; }
     if (!strcmp(argv[2], "new")) return make_new();
     if (!strcmp(argv[2], "verify")) return verify();
