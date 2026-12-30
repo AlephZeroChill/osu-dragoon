@@ -157,6 +157,51 @@ class BuildStepsTests(unittest.TestCase):
         self.ns['build'](self.args)
         self.assertEqual(vanilla.read_text(), '/new/game.nsp\n0\n')
 
+    # ---- the update's file is gone from the game folder (0.6.4's setup report 0CB30B71)
+    BASE_ONLY = {'path': 'base.xci', 'name': 'base.nca', 'container': 'base.xci', 'app': '01006A800016E000', 'kind': 'base',
+                 'version': 0, 'display_version': '1.0.0', 'title_id': '01006A800016E000', 'data_version': None}
+
+    def launcher_update(self, now, romfs=True):
+        """The launcher's build after an update (--no-input), in a folder set up from the 13.0.5 update; now: what the game folder holds."""
+        before = {k: self.ns[k] for k in ('check_same_game', 'NO_INPUT', 'aoc_done', 'find_program', 'romfs_cfg_ok', 'FOLDERS')}
+        self.addCleanup(self.ns.update, before)
+        Path(self.ns['SOURCE']).write_text('01006A800016E000 update 2031616\n13.0.5\tupdate.nsp\tprog.nca\n', encoding='utf-8')
+        real = runpy.run_path(str(ROOT / 'tools/build_game.py'), run_name='build_game_steps')['check_same_game']
+        real.__globals__.update(SOURCE=self.ns['SOURCE'])
+        asked = []
+        self.ns.update(check_same_game=real, NO_INPUT=True, aoc_done=lambda: True, romfs_cfg_ok=lambda cfg: romfs,
+                       FOLDERS=dict(self.ns['FOLDERS'], keys=(*self.ns['FOLDERS']['keys'][:2], lambda d: None)),
+                       write_romfs_cfg=lambda *_a: asked.append('romfs'),
+                       find_program=lambda game, keys, quick=False: (now['path'], BASE, now, {'contents': [now]}))
+        real.__globals__['Failed'] = self.ns['Failed']
+        self.ns['build'](self.args)
+        return asked
+
+    def test_update_deleted_after_the_set_up_is_not_needed(self):
+        self.assertEqual(self.launcher_update(self.BASE_ONLY), [])
+        said = '\n'.join(self.logged)
+        self.assertIn("the game files are not read again (the game's 13.0.5 update is not in", said)
+        self.assertIsNone(self.aoc_call())   # (nothing of that folder is used)
+        self.assertTrue(any('arc.py' in ' '.join(c) for c in self.calls))   # and on to the fighters
+
+    def test_whole_game_folder_is_read_as_before(self):
+        self.launcher_update(dict(self.program, display_version='13.0.5'))
+        self.assertNotIn('are not read again', '\n'.join(self.logged))
+
+    def test_another_copy_of_the_game_is_still_refused(self):
+        for other in (dict(self.program, version=1966080, display_version='13.0.4'),            # another update
+                      dict(self.BASE_ONLY, version=2031616, display_version='13.0.5', data_version='13.0.5')):   # a base with it merged in
+            with self.subTest(other['kind']):
+                with self.assertRaises(self.ns['Failed']) as e:
+                    self.launcher_update(other)
+                self.assertIn('set up the other one in a new OpenSmash folder', str(e.exception))
+
+    def test_damaged_data_asks_for_the_update_not_for_a_new_folder(self):
+        with self.assertRaises(self.ns['Failed']) as e:
+            self.launcher_update(self.BASE_ONLY, romfs=False)
+        self.assertIn('Put the 13.0.5 update (.nsp) back in that folder', str(e.exception))
+        self.assertNotIn('set up the other one in a new', str(e.exception))
+
     def test_data_still_checked_that_cannot_be_read_is_checked_first(self):
         # (a merged base whose bad block is data.arc's own header: its version reads wrong until the block is found)
         (self.top / 'port' / 'dump' / 'modules').mkdir(parents=True, exist_ok=True)
@@ -820,7 +865,7 @@ class CompilerDownloadTests(unittest.TestCase):
             with self.assertRaisesRegex(self.ns['Failed'], 'could not build'):
                 self.ns['check_tools']()
 
-    def update_with_an_old_compiler(self, compiles, accept=False, asks='', download=0):
+    def update_with_an_old_compiler(self, compiles, accept=False, asks='', download=0, version=(10, 'clang version 10.0.0')):
         """build_with_newer after the soft check, with a made-up recomp.py that stops before its first compile as
         cc.want_newer does: (its runs' exit codes, the error or None)"""
         import cc
@@ -832,7 +877,8 @@ class CompilerDownloadTests(unittest.TestCase):
         self.deps.result = download
         env = {'SSBU_COMPILER_CHECK_SOFT': '1', 'OPENSMASH_ASKS_LICENSE': asks}
         self.ns['NO_INPUT'] = True
-        with mock.patch.dict(os.environ, env), mock.patch.object(cc, 'clang_version', lambda clang: (10, 'clang version 10.0.0')), \
+        with mock.patch.dict(os.environ, env), mock.patch.object(cc, 'clang_version', lambda clang: version), \
+                mock.patch.object(cc, 'WINSYSROOT', None), \
                 mock.patch('importlib.reload', lambda module: module), mock.patch.object(subprocess, 'run', recomp), \
                 mock.patch('sys.stdout', new_callable=io.StringIO) as out:
             for name in ('SSBU_CLANG', 'SSBU_COMPILER_OLD'):
@@ -861,6 +907,46 @@ class CompilerDownloadTests(unittest.TestCase):
             self.assertEqual(self.update_with_an_old_compiler(True, **kw), ([old, 0], None), kw)   # (it goes on, with the warning)
             for word in ('WARNING', 'clang version 10.0.0', 'ARCropolis'):
                 self.assertIn(word, self.said, kw)
+
+    def test_a_compiler_that_disappears_is_got_again_once(self):
+        """(0.6.4, WinError 2 at the game's first file: an antivirus had taken clang-cl.exe away, and the text blamed the PC's memory)"""
+        import again
+        import cc
+
+        def build(ends, download=0, env=None):
+            left, runs = list(ends), []
+            self.deps.result, self.deps.accepted[:] = download, []
+            self.deps.record, self.problems = {'license_accepted': '2026-12-30'}, []
+            with mock.patch.dict(os.environ, env or {}), mock.patch('importlib.reload', lambda module: module), \
+                    mock.patch.object(cc, 'clang_version', lambda clang: (None, '')), \
+                    mock.patch.object(subprocess, 'run', lambda args, **kw: runs.append(1) or subprocess.CompletedProcess(args, left.pop(0))):
+                try:
+                    self.ns['build_with_newer']((['recomp'], 'the build failed', {}), False)
+                except self.ns['Failed'] as e:
+                    return len(runs), len(self.deps.accepted), str(e)
+            return len(runs), len(self.deps.accepted), None
+        gone, name = again.GONE, 'An antivirus blocked deps\\llvm\\bin\\clang-cl.exe ('
+        self.assertEqual(build([gone, 0]), (2, 1, None))
+        for ends, kw, count in (([gone, gone], {}, (2, 1)), ([gone], {'download': OSError('no network')}, (1, 1)),
+                                ([gone], {'env': {'SSBU_CLANG': 'C:\\x\\clang-cl.exe'}}, (1, 0))):
+            runs, asked, error = build(ends, **kw)
+            self.assertEqual((runs, asked), count, kw)
+            self.assertIn(name, error)
+            self.assertNotIn('memory', error)
+
+    def test_an_update_with_a_broken_visual_studio(self):
+        """(0.6.4: its Windows SDK gone, the check failed, the build went on, and every file of the game's C failed)"""
+        import cc
+        old = cc.COMPILER_OLD
+        for version in ((19, 'clang version 19.1.5'), (None, '')):   # (the second: no compiler there at all)
+            self.deps.accepted.clear()
+            self.assertEqual(self.update_with_an_old_compiler(False, accept=True, version=version), ([0], None))
+            self.assertEqual(self.deps.accepted, [])
+            self.assertEqual(self.update_with_an_old_compiler(True, accept=True, version=version), ([old, 0], None))
+            self.assertEqual(self.deps.accepted, [True])
+            codes, error = self.update_with_an_old_compiler(True, accept=True, download=OSError('no network'), version=version)
+            self.assertEqual(codes, [old])
+            self.assertIn('does not work', error)
 
     def test_the_launcher_asks_for_the_license(self):
         import cc
@@ -1096,6 +1182,32 @@ class RelocateCfgTests(unittest.TestCase):
         self.cfg.write_bytes(raw)
         self.assertEqual(self.ns['relocate_cfgs'](str(self.modules), env={}), [])
         self.assertEqual(self.cfg.read_bytes(), raw)
+
+    @unittest.skipUnless(os.name == 'nt', "Windows' own code page")
+    def test_a_name_in_windows_code_page(self):
+        # as 0.6.4 and before wrote it under C:\\Users\\Jos\u00e9: the game ran on it, the tools stopped ("UnicodeDecodeError")
+        here = self.modules.parent.parent.parent / 'Jos\u00e9 \u00f1 \u00fc' / 'dump' / 'modules'
+        shutil.copytree(self.modules, here)
+        lines = ['layered', str(here / 'romfs.layers'), str(here / 'base-0100' / 'romfs.bin'), str(here / 'romfs_update.bin')]
+        cfg = here / 'romfs.cfg'
+        try:
+            raw = ('\n'.join(lines) + '\n').encode('mbcs', 'strict')
+        except UnicodeEncodeError:
+            self.skipTest("these letters are not in this Windows' code page")
+        cfg.write_bytes(raw)
+        with self.assertRaises(UnicodeDecodeError):
+            cfg.read_text(encoding='utf-8-sig')
+        self.assertEqual(self.ns['relocate_cfgs'](str(here), env={}), ['romfs.cfg'])
+        self.assertEqual(cfg.read_bytes().decode('utf-8').splitlines(), lines)
+        self.assertEqual((here / 'romfs.cfg.before-move').read_bytes(), raw)
+        self.assertTrue(self.ns['romfs_cfg_ok'](str(cfg)))
+        self.assertEqual(self.ns['relocate_cfgs'](str(here), env={}), [])   # (once)
+
+    def test_an_editors_mark_goes(self):
+        lines = ['layered', str(self.modules / 'romfs.layers'), str(self.modules / 'base-0100' / 'romfs.bin')]
+        self.cfg.write_text('\n'.join(lines) + '\n', encoding='utf-8-sig')
+        self.assertEqual(self.ns['relocate_cfgs'](str(self.modules), env={}), ['romfs.cfg'])
+        self.assertEqual(self.cfg.read_bytes().decode('utf-8').splitlines(), lines)
 
     def test_switch_off(self):
         self.write(f'{self.old}\\base-0100\\romfs.bin', '0')

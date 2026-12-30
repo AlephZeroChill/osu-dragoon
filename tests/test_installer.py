@@ -17,11 +17,15 @@ PS = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32/WindowsPowerS
 SCRIPT = ROOT / 'tools/install_opensmash.ps1'
 
 
+def USER_SID():
+    return subprocess.run(['whoami', '/user', '/fo', 'csv', '/nh'], capture_output=True, text=True, check=True).stdout.strip().rsplit('"', 2)[1]
+
+
 def ps_text(script):
     """What PowerShell prints running `script` with the installer's functions loaded (its host output)."""
     command = f". '{SCRIPT}'; {script}"
     r = subprocess.run([str(PS), '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, errors='replace')
     return r.stdout + r.stderr
 
 
@@ -382,6 +386,30 @@ class InstallerDecisionTests(unittest.TestCase):
         self.assertIn("$lock = Open-UpdateLock $lockFile", installer)
         self.assertIn("[IO.File]::Open($LockFile, 'OpenOrCreate', 'ReadWrite', 'Read')", installer)
 
+    def test_a_source_file_another_program_has_is_waited_for(self):
+        # (0.6.4: runtime/recomp.h "with a user-mapped section open" stopped an update) held for a moment: waited for; held for good:
+        # the program is named; any other error: at once
+        with tempfile.TemporaryDirectory() as tmp:
+            new, old, mapped = (os.path.join(tmp, n) for n in ('new.h', 'recomp.h', 'mapped.h'))
+            for p, t in ((new, 'new'), (old, 'old'), (mapped, 'old')):
+                Path(p).write_text(t)
+            code = ('import mmap,sys; f = open(sys.argv[1], "rb"); m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ); '
+                    'print(1, flush=True); sys.stdin.read()')
+            other = subprocess.Popen([sys.executable, '-c', code, mapped], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            other.stdout.readline()
+            try:
+                out = ps_text(f"$new = '{new}'; $old = '{old}'; $mapped = '{mapped}'; $ErrorActionPreference = 'Stop'; "
+                              "$global:n = 0; $held = [IO.File]::Open($old, 'Open', 'Read', 'None'); "
+                              "Invoke-WithRetry { if (++$global:n -eq 3) { $held.Dispose() }; Copy-Item -LiteralPath $new -Destination $old -Force } -File $old; "
+                              "'TRIES ' + $global:n + ' ' + [IO.File]::ReadAllText($old); "
+                              "try { Invoke-WithRetry { Copy-Item -LiteralPath $new -Destination $mapped -Force } -File $mapped -Seconds 1 } catch { 'HELD ' + $_.Exception.Message }; "
+                              "$global:n = 0; try { Invoke-WithRetry { $global:n++; throw (New-Object IO.IOException 'full', -2147024784) } -Tries 1 -File $old } catch { 'ONCE ' + $global:n + ' ' + $_.Exception.Message }")
+            finally:
+                other.communicate()
+        self.assertIn('TRIES 3 new', out)
+        self.assertRegex(out, r'HELD .*It is open in: \S')
+        self.assertIn('ONCE 1 full', out)
+
     def test_update_zip_leaves_tests_out(self):
         # (0.5.9: an antivirus quarantining tests\desktop\NativeWindowChecks.cs stopped the update) tests/ is not
         # unpacked, and the old version's tests/ files are not removed either; SSBU_UPDATE_TESTS=1: as before
@@ -642,7 +670,8 @@ class InstallerDecisionTests(unittest.TestCase):
                           "Invoke-UpdateGameBuild; 'CALLS: ' + ($global:calls -join '|')")
             self.assertEqual('shader_aot.py --forget-stale' in out.split('CALLS: ')[-1], forgets, out)
         # (the setup window's build: the same, after Step-Build in Main)
-        self.assertRegex(SCRIPT.read_text(encoding='utf-8'), r'\$built = Step-Build \$answers\s+if \(\$built\) \{ Step-StaleShaders \}')
+        self.assertRegex(SCRIPT.read_text(encoding='utf-8'), r'\$built = Step-Build \$answers\s+if \(\$built -and -not \$DryRun -and -not \$SkipBuild\) \{ Assert-GameStillThere \}\s+'
+                         r'if \(\$built\) \{ Step-StaleShaders \}')
 
     def test_firmware_question_optional(self):
         # -NoWizard: the question says it is optional and what for; Enter on nothing, or none over the one found, is none
@@ -1230,6 +1259,35 @@ class InstallerDecisionTests(unittest.TestCase):
             self.assertEqual(sorted(os.listdir(os.path.join(places[1], 'OpenSmash'))), names, out)
             self.assertIn('already there', ps_text(step % 'true'))
 
+    def test_a_shortcut_that_cannot_be_made_stops_nothing(self):
+        """(0.6.4: the setup stopped at step 8 on a desktop it could not write to)"""
+        for name in ('desk', 'Bureau é', 'デスクトップ', 'Рабочий стол'):
+            with self.subTest(name), tempfile.TemporaryDirectory() as root:
+                # (Windows' own maker of shortcuts, WScript.Shell, saves none under a name the PC's code page lacks: said too)
+                saves = name.encode('mbcs', 'replace').decode('mbcs') == name
+                desk, programs = os.path.join(root, name), os.path.join(root, 'Programs ' + name)
+                os.mkdir(desk)
+                os.mkdir(programs)
+                Path(root, 'OpenSmash.exe').write_bytes(b'MZ')
+                step = ("$Root = '%s'; function Get-DesktopFolder { '%s' }; function Get-ProgramsFolder { '%s' }; "
+                        "Step-Extras @{ Shortcut = $true; Firewall = $false }; Write-Host 'WENT ON'")
+                deny = ['icacls', desk, '/deny', f'*{USER_SID()}:(WD,AD)', '/q']
+                subprocess.run(deny, capture_output=True, check=True)
+                try:
+                    out = ps_text(step % (root, desk, programs))
+                finally:
+                    subprocess.run(['icacls', desk, '/remove:d', f'*{USER_SID()}', '/q'], capture_output=True, check=True)
+                self.assertIn('WENT ON', out)
+                self.assertEqual(out.count('could not be made'), 2 if saves else 4, out)
+                self.assertEqual(os.listdir(desk), [])
+                self.assertEqual(len(os.listdir(os.path.join(programs, 'OpenSmash'))), 2 if saves else 0, out)   # (the other place still has them)
+                out = ps_text(step % (root, desk, programs))   # (writable again)
+                self.assertIn('WENT ON', out)
+                self.assertEqual(len(os.listdir(desk)), 2 if saves else 0, out)
+        for desk in ('', 'Q:\\none\\Desktop'):   # (no desktop at all, or on a drive that is not there)
+            out = ps_text(step % (tempfile.gettempdir(), desk, ''))
+            self.assertIn('WENT ON', out)
+
     def test_sha256(self):
         with tempfile.TemporaryDirectory() as root:
             Path(root, 'f').write_bytes(b'abc')
@@ -1642,7 +1700,7 @@ class SecondTryTests(unittest.TestCase):
             f"function Install-PortableCompiler {{ '{'done' if portable else 'failed'}' }}; "
             f"function Test-Compiler {{ @{{ Ok = (${str(portable).lower()} -and $global:builds) -or (Test-Path '{tmp}\\vs.txt'); Output = 'clang-cl: here' }} }}; "
             "function Invoke-Python { param($Arguments) $n = Split-Path $Arguments[0] -Leaf; $global:calls += $n; "
-            "  if ($n -eq 'build_game.py') { $global:builds++; if ($global:builds -eq 1) { return 3 } }; return 0 }; "
+            "  if ($n -eq 'build_game.py') { $global:builds++; if ($global:builds -eq 1) { return 3 }; [void](New-Item (Join-Path $Root 'build\\ssbu.exe') -Force) }; return 0 }; "
             "$r = @(Main); 'RESULT: ' + ($r -join '|') + ' BUILDS: ' + $global:builds + ' CALLS: ' + ($global:calls -join '|')")
 
     def test_the_shaders_follow_a_build_that_worked_at_the_second_try(self):
@@ -1682,8 +1740,8 @@ class HeldDownloadTests(unittest.TestCase):
             new, exe = Path(tmp, 'x.exe.partial'), Path(tmp, 'x.exe')
             new.write_bytes(b'new')
             with open(new, 'rb') as f:
-                out = ps_text(f"$MoveTries = 2; try {{ Move-Patiently '{new}' '{exe}' 'the launcher' }} catch {{ 'SAID: ' + $_.Exception.Message }}")
-                self.assertRegex(' '.join(out.split()), 'SAID: the launcher is there, but Windows refused to put it in its place, 2 times: .*antivirus')
+                out = ps_text(f"$HeldSeconds = 2; try {{ Move-Patiently '{new}' '{exe}' 'the launcher' }} catch {{ 'SAID: ' + $_.Exception.Message }}")
+                self.assertRegex(' '.join(out.split()), 'SAID: the launcher is there, but Windows refused to put it in its place for 2 s: .*antivirus')
                 self.assertEqual((new.exists(), exe.exists()), (True, False))
                 timer = threading.Timer(3, f.close)
                 timer.start()

@@ -1947,13 +1947,38 @@ NOT_BUILT = ("tools/modmanager/", "tools/weblauncher/", "tools/app_window.py", "
              # (run on their own, beside the game or before and after its build: nothing of them is in the program)
              "tools/hdr_queue.py", "tools/hdr_pin.json", "tools/https.py", "tools/online_files.py", "tools/discord_fetch.py",
              "tools/data_location.py", "tools/complete_save_masks.py", "tools/fighter_mod.py", "tools/fighter_skin.py",
-             "tools/css_layout.py", "tools/shader_prewarm_list.py", "tools/shaderaot.c", "tools/trim.py")
+             "tools/css_layout.py", "tools/shader_prewarm_list.py", "tools/shaderaot.c", "tools/trim.py",
+             "tools/patient.py", "tools/again.py",
+             "tools/release_version.txt")   # (0.6.5: read by the launchers and installers alone; every release changes it)
 # (0.6.2) Another system's build files are not part of this one's program: 0.6.1 changed tools/linux/ only (and runtime
 # sources under #ifdef __linux__), and every Windows game was rebuilt for it. runtime/*.c stay: they build everywhere.
 OTHER_SYSTEMS = {"windows": ("tools/linux/", "tools/mac/", "runtime/linux/", "runtime/macos/",
                              "tools/localization.py"),   # (only the table it makes; the others make their font with it)
                  "macos": ("tools/linux/",),
                  "linux": ("tools/mac/", "runtime/macos/")}
+# Tools that do decide what the program is, and whose bytes named here (SHA-256, lines ending in \n) decide it as the release's before
+# did: an update to them is no reason to build the game again. Any later edit is one, until it is looked at and named here
+# (tests/test_same_program.py says when the list is behind). 0.6.5: how a step is begun again, the messages, what a check leaves.
+SAME_PROGRAM = {"tools/build_game.py": "7fc2b19c5a427e3cfcda975073bbd02c5b9c3d5b7323e8462b80c94db3d80c42",
+                "tools/nca.py": "e57b56567c155b41c496bb5ac362f7483683c9fb8af9469090a4f82fb2cd5a6a",   # (the game data's lists written in UTF-8)
+                "tools/plugin_eh.py": "50bb4753e62834f9e70ce7a7fd5cd6ab3a929a57eecc7348530c466b6de4f269",   # (a plugin that stopped the build: modcache.py SAME_C)
+                "tools/modcache.py": "2c0ef0ecdae6a755fe3ebe6b3077f06bd0fc0dc4a0079a90b6db2d8ff6396e93",
+                "tools/linux/install_linux.py": "8ab8a62854fc15cd0d300024368418618f1efcda9d14aace72e5a1866976490a"}
+
+
+def _same_program(root=os.path.dirname(os.path.dirname(os.path.abspath(__file__)))):
+    same = []
+    for rel, digest in SAME_PROGRAM.items():
+        try:
+            with open(os.path.join(root, *rel.split("/")), "rb") as f:
+                if hashlib.sha256(f.read().replace(b"\r\n", b"\n")).hexdigest() == digest:
+                    same.append(rel)
+        except OSError:
+            pass
+    return tuple(same)
+
+
+NOT_BUILT += _same_program()
 _EVERYWHERE = NOT_BUILT
 NOT_BUILT += OTHER_SYSTEMS["windows" if os.name == "nt" else "macos" if sys.platform == "darwin" else "linux"]
 # (SSBU_UPDATE_GATE, on unless 0) Nor these: the commit the sources are at, which the installer's updater writes last,

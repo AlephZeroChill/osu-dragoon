@@ -81,6 +81,21 @@ class Meaning(unittest.TestCase):
         self.assertEqual(modcache.meaning('lift.py', b'def (\r\n'), b'def (\n')
 
 
+class SameC(unittest.TestCase):
+    def test_an_edit_that_changes_no_c_is_taken_back(self):
+        """modcache.SAME_C: plugin_eh.py of 0.6.4 had this meaning's fingerprint; another edit beside it still counts."""
+        for name, edits in modcache.SAME_C.items():
+            now = (ROOT / 'tools' / name).read_bytes().replace(b'\r\n', b'\n')
+            before = modcache.as_before(name, now)
+            self.assertNotEqual(modcache.meaning(name, before), modcache.meaning(name, now))
+            for new, old in edits:
+                self.assertNotIn(new.splitlines()[0].encode(), before)
+            self.assertEqual(modcache.as_before(name, before), before)
+            self.assertEqual(modcache._meaning_of(name, now), modcache._meaning_of(name, before))
+            self.assertNotEqual(modcache._meaning_of(name, now + b'\nX = 1\n'), modcache._meaning_of(name, before))
+            self.assertEqual(modcache._meaning_of(name, now.replace(b'\n', b'\r\n')), modcache._meaning_of(name, before))
+
+
 class Fingerprint(unittest.TestCase):
     def setUp(self):
         self.tools = Path(tempfile.mkdtemp())
@@ -195,14 +210,16 @@ class UpdateGate(unittest.TestCase):
         return skyline
 
     def test_not_built(self):
-        on = self.load('1').NOT_BUILT
+        gate = self.load('1')
+        on, same = gate.NOT_BUILT, gate.SAME_PROGRAM
         for rel in ('tools/source_version.txt', 'tools/release/make_release.py', 'tools/launcher_fetch.py',
                     'tools/runtime_fetch.py', 'tools/build_avalonia.py', 'tools/rebuild_avalonia_after_update.ps1'):
             self.assertTrue(rel.startswith(on), rel)
             self.assertTrue((ROOT / rel).exists(), rel)
         for rel in ['tools/' + n for n in modcache.GENERATOR] + ['tools/cc.py', 'tools/hooks.txt', 'tools/game_dll.py',
                                                                   'tools/build_game.py', 'runtime/host.c']:
-            self.assertFalse(rel.startswith(on), rel)
+            # (build_game.py: but for the one edit that is named by its hash, tests/test_same_program.py)
+            self.assertFalse(rel.startswith(tuple(n for n in on if n not in same)), rel)
         off = self.load('0').NOT_BUILT
         self.assertFalse('tools/source_version.txt'.startswith(off))
         self.assertTrue('tools/modmanager/x.py'.startswith(off))

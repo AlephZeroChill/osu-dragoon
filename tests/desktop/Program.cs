@@ -276,6 +276,13 @@ if(args.Length==3&&args[0]=="--odd-answers"&&args[1]=="dates")
     AppBuilder.Configure<App>().With(OpenSmash.Program.OwnFont).UseSkia().UseHeadless(new AvaloniaHeadlessPlatformOptions{UseHeadlessDrawing=false}).SetupWithoutStarting();
     OddAnswerChecks.Dates(args[2]);return;
 }
+if(args.Contains("--ranked-asks"))
+{   // (only how often the ranked board and the player's matches are asked for, OddAnswerChecks.cs)
+    string only=Directory.CreateTempSubdirectory("opensmash-ranked-asks-").FullName;
+    AppBuilder.Configure<App>().With(OpenSmash.Program.OwnFont).UseSkia().UseHeadless(new AvaloniaHeadlessPlatformOptions{UseHeadlessDrawing=false}).SetupWithoutStarting();
+    try{OddAnswerChecks.Ranked(only);}finally{Directory.Delete(only,true);}
+    return;
+}
 if(args.Contains("--odd-answers"))
 {   // (only answers that are wrong instead of missing, OddAnswerChecks.cs)
     string only=Directory.CreateTempSubdirectory("opensmash-odd-answers-").FullName;
@@ -659,6 +666,17 @@ try
         surface.BeginInstall();
         surface.ReceiveInstallLine("[5/8] Python");surface.ReceiveInstallLine("ERROR: x");surface.EndInstall(1);
         Check(!surface.StoppedAtFiles,"setup stopped elsewhere: Resume stays first");
+    }
+    if(OperatingSystem.IsWindows())
+    {   // (0.6.5: an antivirus took the program away, and the page said "Setup stopped (exit 0)")
+        string Shown()=>(string)typeof(ClassicSurface).GetField("_errShown",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!.GetValue(surface)!;
+        surface.BeginInstall();surface.ReceiveInstallLine("[9/10] Build the game");
+        surface.ReceiveInstallLine("the prebuilt runtime of v0.6.4 could not be put in place ([WinError 225] De bewerking is niet voltooid omdat het bestand een virus bevat): the runtime is compiled here");
+        surface.ReceiveInstallLine("OSError: [WinError 225] De bewerking is niet voltooid");surface.EndInstall(0);
+        Check(Shown()==OpenSmash.Core.Antivirus.Advice.Replace("{0}","build\\ssbu.exe"),"setup stopped by an antivirus: the file and what to do: "+Shown());
+        Capture("installer-antivirus");
+        surface.BeginInstall();surface.ReceiveInstallLine("[9/10] Build the game");surface.EndInstall(0);string said=surface.InstallFailureInfo().Error;
+        Check(!said.Contains("exit")&&said.Contains("is not there"),"setup ended with 0 and no game: said in words: "+said);
     }
     NarrowSetup("installer-setup");
     surface.BeginInstall();

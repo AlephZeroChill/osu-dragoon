@@ -91,6 +91,7 @@ import time
 
 TOOLS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, TOOLS)
+import again  # noqa: E402
 import patient  # noqa: E402
 ROOT = os.path.dirname(TOOLS)
 # the system the game is built for, on it: Windows, Linux (tools/linux) or macOS (tools/mac)
@@ -112,6 +113,25 @@ def check_dir():
     d = os.path.join(ROOT, "build", "checks")
     os.makedirs(d, exist_ok=True)
     return d
+
+
+@contextlib.contextmanager
+def check_folder():
+    """A new folder in check_dir(), taken away after the check as far as Windows lets it: the test program was just made, and an
+    antivirus that still read it ended the whole build (0.6.4, WinError 32). What stays goes at the next check."""
+    d, start = check_dir(), "opensmash-check-"
+    for old in os.listdir(d):
+        path = os.path.join(d, old)
+        with contextlib.suppress(OSError):   # (gone already)
+            if old.startswith(start) and time.time() - os.path.getmtime(path) > 3600:   # (not one of a check that is running)
+                shutil.rmtree(path, ignore_errors=True)
+    tmp = tempfile.mkdtemp(prefix=start, dir=d)
+    try:
+        yield tmp
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 EXEFS_FILES = ("main", "main.npdm", "rtld", "sdk", "subsdk0")
 FONT_FILES = ("nintendo_udsg-r_std_003.bfttf", "nintendo_udsg-r_org_zh-cn_003.bfttf",
               "nintendo_udsg-r_ext_zh-cn_003.bfttf", "nintendo_udjxh-db_zh-tw_003.bfttf",
@@ -130,6 +150,10 @@ class Failed(Exception):
     """A step that cannot go on; the message says why and what to do."""
 
 
+class CompilerGone(Failed):
+    """The compiler disappeared while the build used it (tools/again.py GONE)."""
+
+
 def log(msg=""):
     try:
         print(msg, flush=True)
@@ -143,13 +167,29 @@ def shown(path):
     return path.replace("\\", "/") if LINUX or MACOS else path
 
 
+def run_tool(args):
+    """The exit code of a command. (Windows) A tool of ours goes through tools/again.py: begun again when another program had a file it
+    needed, and once more, whole, after a value that cannot be."""
+    ours = os.name == "nt" and len(args) > 1 and args[0] == sys.executable and args[1].endswith(".py")
+    return subprocess.run([args[0], os.path.join("tools", "again.py"), *args[1:]] if ours else args, cwd=ROOT).returncode
+
+
 def run(args, failure, by_code=None):
     """Run a tool from the port's folder, showing its command; `failure` explains a failed run (by_code {exit code: text}:
     one that ended with that code)."""
     log("  " + subprocess.list2cmdline(["python" if a == sys.executable else a for a in args]))
-    code = subprocess.run(args, cwd=ROOT).returncode
+    code = run_tool(args)
     if code:
         import disk_room
+        if code == again.KEPT:
+            raise Failed("Another program has a file of OpenSmash open (the message above names it). Close it, or wait until an antivirus is "
+                         "done, then go on: it carries on where it stopped.")
+        if code == again.VIRUS:
+            raise Failed("An antivirus blocked a file of OpenSmash (the message above names it). If you trust OpenSmash, restore the file in the "
+                         "antivirus's protection history, then go on: it carries on where it stopped.")
+        if code == again.GONE:
+            raise CompilerGone("An antivirus blocked deps\\llvm\\bin\\clang-cl.exe (the compiler was there and was taken away). If you trust OpenSmash, "
+                               "restore the file in the antivirus's protection history, then go on: it carries on where it stopped.")
         raise Failed((by_code or {}).get(code) or
                      (disk_room.said(ROOT) or (disk_room.FULL if MACOS else None) if code == disk_room.EXIT else None) or failure)
 
@@ -259,6 +299,19 @@ def moved_path(path, modules):
     return candidate if os.path.isfile(candidate) else None
 
 
+def windows_text(raw):
+    """The lines of a cfg written in Windows' own code page (0.6.4 and before, when a name in it has a letter such as "é": the
+    game found the dump/modules files by itself, the tools stopped on it), when every file they name is there; else None."""
+    if os.name != "nt":
+        return None
+    try:
+        lines = raw.decode("mbcs").splitlines()
+    except UnicodeDecodeError:
+        return None
+    files = [l.strip() for l in lines if l.strip() and l.strip() != "layered" and not l.strip().isdigit()]
+    return lines if files and all(os.path.isfile(f) for f in files) else None
+
+
 def relocate_cfgs(modules=None, env=os.environ):
     """(SSBU_RELOCATE_CFG, on unless 0) The game data's cfgs (romfs.cfg, romfs_base.cfg, romfs_vanilla.cfg) name their
     files by full path. In a folder that was moved, or copied from another PC, the dump/modules files they name are
@@ -288,10 +341,13 @@ def relocate_cfgs(modules=None, env=os.environ):
             continue
         try:   # (strict: a cfg in another encoding is left as it is, so no other line of it is changed by the rewrite)
             lines = raw.decode("utf-8-sig").splitlines()
+            other = raw.startswith(b"\xef\xbb\xbf")   # (an editor's mark before the first word: the game does not know the word then)
         except UnicodeDecodeError:
-            if b"modules" in raw:
-                log(f"  dump\\modules\\{name} is not UTF-8 text: left as it is")
-            continue
+            lines, other = windows_text(raw), True
+            if lines is None:
+                if b"modules" in raw:
+                    log(f"  dump\\modules\\{name} is not UTF-8 text: left as it is")
+                continue
         changed = False
         out = []
         for line in lines:
@@ -304,7 +360,7 @@ def relocate_cfgs(modules=None, env=os.environ):
                     changed = True
                     continue
             out.append(line)
-        if not changed:
+        if not changed and not other:
             continue
         try:
             keep = cfg + ".before-move"
@@ -314,7 +370,8 @@ def relocate_cfgs(modules=None, env=os.environ):
                 f.write("\n".join(out) + "\n")
             os.replace(cfg + ".tmp", cfg)
             done.append(name)
-            log(f"  dump\\modules\\{name}: the folder was moved or copied: its files are named by their place here now")
+            log(f"  dump\\modules\\{name}: the folder was moved or copied: its files are named by their place here now" if changed
+                else f"  dump\\modules\\{name}: the same files, written as UTF-8 text now")
         except OSError as e:
             log(f"  dump\\modules\\{name} names its files by their old place and could not be written ({e})")
     return done
@@ -421,8 +478,10 @@ def check_tools(fetch=True, accept=False):
         # install_opensmash.ps1 Test-SoftCompilerCheck. Nothing downloaded; a compile that fails says why.)
         log(f"  the compiler check failed; going on, as the update's build may compile nothing: {problem.splitlines()[0]}")
         major, _version = cc.clang_version(cc.CLANG)
-        if major and major < cc.MIN_CLANG:
-            os.environ["SSBU_COMPILER_OLD"] = "1"   # (cc.want_newer: one of ours once something is to be compiled, build_with_newer)
+        if (major and major < cc.MIN_CLANG) or not cc.WINSYSROOT:
+            # (cc.want_newer: one of ours once something is to be compiled, build_with_newer. 0.6.4: also in place of a Visual Studio
+            # whose Windows SDK is gone, "'windows.h' file not found": the whole game's C failed instead. Ours was mended already.)
+            os.environ["SSBU_COMPILER_OLD"] = "1"
         return None
     if not fetch or os.environ.get("SSBU_CLANG"):
         raise Failed(problem)
@@ -464,7 +523,7 @@ def windows_compiler_problem(cc):
     else:
         fix = ("Check that Visual Studio has Desktop development with C++ (with a Windows SDK) and C++ Clang tools "
                "for Windows (setup guide step 4).")
-    with tempfile.TemporaryDirectory(prefix="opensmash-check-", dir=check_dir()) as tmp:
+    with check_folder() as tmp:
         src, obj, rsp, exe = (os.path.join(tmp, "check" + ext) for ext in (".c", ".obj", ".rsp", ".exe"))
         with open(src, "w") as f:
             f.write("#include <windows.h>\n#include <stdio.h>\n#include <d3d11.h>\n#include <d3dcompiler.h>\n"
@@ -495,17 +554,24 @@ NEED_LICENSE = "__OPENSMASH_NEED_LICENSE__"
 def build_with_newer(recomp, accept):
     """run(*recomp), the game's build. In an update whose compiler is too old (SSBU_COMPILER_OLD) it stops before the
     first compile: then our own compiler is downloaded, as an install does, and it runs again (every object of the old
-    compiler is compiled again: their keys name it). Without the download it goes on with the old one, and says so."""
+    compiler is compiled again: their keys name it). Without the download it goes on with the old one, and says so.
+    A compiler that disappears during the build is got again the same way, once (the same version: what is compiled stays)."""
     import cc
     args, failure, by_code = recomp
     old = "the compiler is too old for this update"
     try:
         return run(args, failure, {**by_code, cc.COMPILER_OLD: old})
+    except CompilerGone as e:
+        if os.environ.get("SSBU_CLANG"):   # (the player's own choice: not replaced)
+            raise
+        gone = e
+        log("  the compiler disappeared during the build: getting it again, once")
     except Failed as e:
         if str(e) != old:
             raise
-    del os.environ["SSBU_COMPILER_OLD"]
-    version = cc.clang_version(cc.CLANG)[1]
+        gone = None
+    os.environ.pop("SSBU_COMPILER_OLD", None)
+    major, version = cc.clang_version(cc.CLANG)
     import msvc_deps
     accept = accept or bool((msvc_deps.read_record(msvc_deps.MSVC_DIR) or {}).get("license_accepted"))
     if not accept and not can_ask() and os.environ.get("OPENSMASH_ASKS_LICENSE") == "1":
@@ -519,7 +585,13 @@ def build_with_newer(recomp, accept):
         download.start()
         download.finish()
     except Failed as e:
+        if gone:
+            log(f"  it could not be put back: {str(e).splitlines()[0]}")
+            raise gone from e
         log(f"  no newer compiler: {str(e).splitlines()[0]}")
+        if not major or major >= cc.MIN_CLANG:   # (not old: broken)
+            raise Failed(f"The compiler on this PC does not work, and OpenSmash's own could not be downloaded: {str(e).splitlines()[0]}. Open "
+                         "Setup and press Set up and build again.") from e
         log(f"  WARNING: going on with {version}, older than the clang {cc.MIN_CLANG} OpenSmash needs. Mods may stop working: "
             "ARCropolis, which loads them, does not compile with it. To mend it, open Setup and press Set up and build again.")
     return run(args, failure, by_code)
@@ -813,7 +885,7 @@ def check_linux_tools():
     if gone:
         raise Failed(f"{', '.join(gone)} missing from {install_linux.INCLUDE}, and the build needs them (a package can be "
                      "installed without its headers). Run install-opensmash.sh: it puts back the packages they come with.")
-    with tempfile.TemporaryDirectory(prefix="opensmash-check-", dir=check_dir()) as tmp:
+    with check_folder() as tmp:
         src, exe = os.path.join(tmp, "check.cpp"), os.path.join(tmp, "check")
         with open(src, "w") as f:
             f.write(LINUX_CHECK_KIT if tc.KIT else LINUX_CHECK)
@@ -911,7 +983,7 @@ def check_mac_tools():
         raise Failed("third_party/opus or third_party/libvpx is missing: this OpenSmash folder is incomplete. "
                      "Download it again.")
     includes = ["-F", tc.SDL3_DIR, "-I", os.path.join(codec_libs.OPUS, "include"), "-I", codec_libs.VPX]
-    with tempfile.TemporaryDirectory(prefix="opensmash-check-", dir=check_dir()) as tmp:
+    with check_folder() as tmp:
         jobs = []
         for name, text in MAC_CHECK.items():
             with open(os.path.join(tmp, name), "w") as f:
@@ -1029,6 +1101,8 @@ def usable_folders(game, keys, saved):
             found = find_program(game, keys_dir, quick=True)   # (set up already: no plain copy of an .nsz for this)
         except Failed as e:
             problem = str(e).split("\n")[0]
+    if found and not problem and update_gone(found[2]):   # (0.6.4's 0CB30B71: the base game still reads, its update was deleted)
+        problem = f"the game's {(set_up_from()[1] + ' update').strip()} is not in {game} any more"
     if problem:
         log(f"  the game files are not read again ({problem}): not needed, the game is set up already "
             "(dump\\exefs, dump\\modules). DLC added since the last build is turned on once the folders are there again")
@@ -1149,15 +1223,32 @@ def same_game(was, now):
     return w[:2] == n[:2] and (w[2] == n[2] or "-" in (w[2], n[2]))
 
 
+def set_up_from():
+    """(the game_identity line, the version shown) this folder was set up from (dump/game_source.txt), or two empty ones."""
+    if not os.path.isfile(SOURCE):
+        return "", ""
+    with open(SOURCE, encoding="utf-8") as f:
+        return f.readline().strip(), f.readline().split("\t")[0].strip()
+
+
+def update_gone(rec):
+    """Whether the folder was set up from the game's update and the game folder now has only the base game of the same title:
+    the update's file was deleted or moved. Not a base with the update already merged in, nor another update: another copy."""
+    import game_version
+    w, n = (set_up_from()[0].split() + ["-", "-"])[:2], game_identity(rec).split()[:2]
+    return w[1] == "update" and n[1] == "base" and w[0] == n[0] and rec.get("data_version") != game_version.REQUIRED
+
+
 def check_same_game(rec):
     """This folder was set up from one copy of the game's files (dump/game_source.txt); refuse to
     mix in another: its program, data and fighters would no longer match."""
-    if not os.path.isfile(SOURCE):
-        return
-    with open(SOURCE, encoding="utf-8") as f:
-        was = f.readline().strip()
-        was_display = f.readline().split("\t")[0].strip()
+    was, was_display = set_up_from()
     now = game_identity(rec)
+    if update_gone(rec):
+        import game_version
+        version = was_display or game_version.REQUIRED
+        raise Failed(f"The game folder has the game, but no longer its {version} update, and the update is needed again. "
+                     f"Put the {version} update (.nsp) back in that folder. This OpenSmash folder stays as it is: no new one is needed.")
     if was and not same_game(was, now):
         raise Failed(f"This OpenSmash folder was set up from {describe_identity(was, was_display)}, but the game "
                      f"folder now has {describe_identity(now, rec['display_version'])} to build from. One folder is "
@@ -1332,7 +1423,7 @@ def write_romfs_cfg(game, keys, the_program):
             raise Failed(f"{romfs_bin} is not the game's data as a plain RomFS image (unencrypted, with the 13.0.5 "
                          "update applied). Remove it, and OpenSmash reads the data from the game's own files instead.")
         os.makedirs(MODULES, exist_ok=True)
-        with open(os.path.join(MODULES, "romfs.cfg"), "w", newline="\n") as f:
+        with open(os.path.join(MODULES, "romfs.cfg"), "w", encoding="utf-8", newline="\n") as f:
             f.write(f"{os.path.abspath(romfs_bin)}\n0\n")
         log(f"  {romfs_bin}: the game's data, read in place")
         return

@@ -135,6 +135,8 @@ $Root = Split-Path -Parent $PSScriptRoot
 $Script:Python = $null            # the Python command: @(exe) or @('py', '-3')
 $Script:WizardSnapshot = $null    # set to a .png path to have the wizard save a picture of itself and accept (tests)
 $Script:Kernel32 = $null          # the type Test-CpuFeature declares IsProcessorFeaturePresent on (made once)
+$HeldSeconds = 30                 # (Invoke-WithRetry: as long as tools\patient.py waits)
+$Script:RestartManager = $null    # the type Get-FileHolders declares its calls on (made once)
 $Script:FileSearch = $null        # the type Get-FileSearch declares FindFirstFileExW on (made once; $false: it can't be)
 
 # ---- what to fetch, and from where -----------------------------------------------------------
@@ -973,14 +975,13 @@ function Invoke-Download {
     Write-Info ("  {0:N1} MB" -f ((Get-Item -LiteralPath $Dest).Length / 1MB))
 }
 
-$MoveTries = 30   # (a second apart)
 function Move-Patiently {
     <# (0.6.4) What was just downloaded or unpacked, moved to its place. While another program has one of its files open - an
        antivirus reading what is new - Windows refuses that: tried again for half a minute (tools\patient.py does the same). #>
     param([string]$From, [string]$To, [string]$What)
-    try { Invoke-WithRetry { Move-Item -LiteralPath $From -Destination $To -Force -ErrorAction Stop } -Tries $MoveTries }
+    try { Invoke-WithRetry { Move-Item -LiteralPath $From -Destination $To -Force -ErrorAction Stop } -File $From }
     catch {
-        throw ("$What is there, but Windows refused to put it in its place, $MoveTries times: $($_.Exception.Message) Another program holds it, most " +
+        throw ("$What is there, but Windows refused to put it in its place for $HeldSeconds s: $($_.Exception.Message) Another program holds it, most " +
                "often an antivirus that reads what is new. Wait until it is done, or leave the OpenSmash folder out of its checks, then start this again.")
     }
 }
@@ -1041,15 +1042,77 @@ function Expand-ZipShort {
 
 function Invoke-WithRetry {
     <# (S6, 0.5.7: tools\source_version.txt, a .zip.partial or a source file "in use" during the update - an antivirus
-       reading it, most often) The action, tried $Tries times a second apart; the last failure is thrown. #>
-    param([scriptblock]$Action, [int]$Tries = 3, [int]$PauseMs = 1000)
-    for ($i = 1; ; $i++) {
+       reading it, most often) The one way here to delete, move or write what another program may have open: the action is tried
+       again after 0.25 s, then after twice as long each time up to 4 s, for $Seconds in all, while Windows refuses it because of
+       that (Test-HeldFile). $File: named with the program that has it, where Windows tells. Any other failure: $Tries times,
+       $PauseMs apart, and the last one is thrown. (0.6.4: runtime/recomp.h, held by another program, stopped an update after 2 s.) #>
+    param([scriptblock]$Action, [int]$Tries = 3, [int]$PauseMs = 1000, [double]$Seconds = $HeldSeconds, [string]$File = '')
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $pause = 0.25
+    for ($i = 1; ; ) {
         try { return (& $Action) }
         catch {
-            if ($i -ge $Tries) { throw }
-            Start-Sleep -Milliseconds $PauseMs
+            if (Test-HeldFile $_.Exception) {
+                $left = $Seconds - $watch.Elapsed.TotalSeconds
+                if ($left -le 0) {
+                    $who = @(if ($File) { Get-FileHolders $File | Where-Object { $_ } | Sort-Object -Unique })
+                    if (-not $who) { throw }
+                    throw "$($_.Exception.Message.Trim()) It is open in: $($who -join ', ')."
+                }
+                Start-Sleep -Milliseconds ([int](1000 * [Math]::Min($pause, [Math]::Max($left, 0.05))))
+                $pause = [Math]::Min(2 * $pause, 4)
+            } else {
+                if (++$i -gt $Tries) { throw }
+                Start-Sleep -Milliseconds $PauseMs
+            }
         }
     }
+}
+
+function Test-HeldFile {
+    <# Whether an error is Windows' refusal of a file another program has: access denied (5), in use (32), a part of it locked (33),
+       mapped into another program's memory (1224). A full disk, a bad path and all the rest are not: nothing to wait for there. #>
+    param($Exception)
+    for ($e = $Exception; $e; $e = $e.InnerException) {
+        if ($e -is [UnauthorizedAccessException]) { return $true }
+        if (($e.HResult -band 0xFFFF0000) -eq 0x80070000 -and ($e.HResult -band 0xFFFF) -in 5, 32, 33, 1224) { return $true }
+    }
+    return $false
+}
+
+function Get-FileHolders {
+    <# The names of the programs that have the file open, by Windows' Restart Manager, which needs no rights; nothing when it does not
+       know (an antivirus works below it). Declared as in Test-CpuFeature, and for its reason. #>
+    param([string]$File)
+    try {
+        if (-not $Script:RestartManager) {
+            $assembly = [AppDomain]::CurrentDomain.DefineDynamicAssembly((New-Object Reflection.AssemblyName 'OpenSmashSetup.Rm'), [Reflection.Emit.AssemblyBuilderAccess]::Run)
+            $type = $assembly.DefineDynamicModule('OpenSmashSetup.Rm').DefineType('OpenSmashSetup.RestartManager', 'Public, Class')
+            $out = [uint32].MakeByRefType()
+            foreach ($call in @(@('RmStartSession', @($out, [int], [Text.StringBuilder])), @('RmEndSession', @([uint32])),
+                    @('RmRegisterResources', @([uint32], [uint32], [string[]], [uint32], [IntPtr], [uint32], [IntPtr])),
+                    @('RmGetList', @([uint32], $out, $out, [byte[]], $out)))) {
+                $method = $type.DefinePInvokeMethod($call[0], 'rstrtmgr.dll', [Reflection.MethodAttributes]'Public, Static, PinvokeImpl',
+                    [Reflection.CallingConventions]::Standard, [int], [Type[]]$call[1], [Runtime.InteropServices.CallingConvention]::Winapi, [Runtime.InteropServices.CharSet]::Unicode)
+                $method.SetImplementationFlags($method.GetMethodImplementationFlags() -bor [Reflection.MethodImplAttributes]::PreserveSig)
+            }
+            $Script:RestartManager = $type.CreateType()
+        }
+        $rm = $Script:RestartManager
+        [uint32]$session = 0
+        if ($rm::RmStartSession([ref]$session, 0, (New-Object Text.StringBuilder 33)) -ne 0) { return }
+        try {
+            if ($rm::RmRegisterResources($session, 1, [string[]]@($File), 0, [IntPtr]::Zero, 0, [IntPtr]::Zero) -ne 0) { return }
+            # (RM_PROCESS_INFO, 668 bytes: the process's number first, its name 12 in, 256 characters)
+            [uint32]$needed = 0; [uint32]$count = 16; [uint32]$why = 0
+            $found = New-Object byte[] (668 * 16)
+            if ($rm::RmGetList($session, [ref]$needed, [ref]$count, $found, [ref]$why) -ne 0) { return }
+            for ($i = 0; $i -lt $count; $i++) {
+                if ([BitConverter]::ToInt32($found, 668 * $i) -eq $PID) { continue }
+                ([Text.Encoding]::Unicode.GetString($found, 668 * $i + 12, 512) -split "`0")[0]
+            }
+        } finally { [void]$rm::RmEndSession($session) }
+    } catch { }
 }
 
 function Get-Json {
@@ -1086,6 +1149,9 @@ function Invoke-Python {
     $exe = $Script:Python[0]
     $pre = @()
     if ($Script:Python.Count -gt 1) { $pre = @($Script:Python[1..($Script:Python.Count - 1)]) }
+    # (a tool of ours is begun again when another program had one of its files open: tools\again.py)
+    $again = Join-Path $Root 'tools\again.py'
+    if ($Arguments[0] -like '*\tools\*.py' -and (Test-Path -LiteralPath $again)) { $pre += $again }
     # stderr too, as text: the transcript (install.log) does not take a program's own stderr, so a tool's error
     # and its traceback were only in the window (issue #493: "The build failed (see above)" with nothing above)
     $old = $ErrorActionPreference
@@ -1392,19 +1458,20 @@ function Update-FromZipLocked {
             if ((Test-Path -LiteralPath $to -PathType Leaf) -and (Get-Sha256 $to) -eq (Get-Sha256 $from)) { continue }
             $dir = Split-Path -Parent $to
             if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-            Invoke-WithRetry { Copy-Item -LiteralPath $from -Destination $to -Force; (Get-Item -LiteralPath $to).LastWriteTime = $now }
+            # (one that nothing needs is not waited for as long: many of them may be held)
+            Invoke-WithRetry { Copy-Item -LiteralPath $from -Destination $to -Force; (Get-Item -LiteralPath $to).LastWriteTime = $now } -File $to -Seconds $(if (Test-OptionalUpdatePath $rel $optional) { 2 } else { $HeldSeconds })
             $changed++
         } catch {
             # (tests\ - SSBU_UPDATE_TESTS=1 only - is never in the way of an update: nothing a player's copy runs reads it)
             # (0.6.2: ssbu-recomp\scripts\ as well - "Could not replace ssbu-recomp/scripts/bootstrap.ps1", Defender)
             if (Test-OptionalUpdatePath $rel $optional) { Write-Warn "$rel was not replaced ($($_.Exception.Message)): nothing the game or the launcher runs needs it"; continue }
-            throw "Could not replace $rel ($($_.Exception.Message)). Close the game and any window using this folder, then run this again."
+            throw "Could not replace $rel ($($_.Exception.Message.Trim())). Close the game and any window using this folder, then run this again."
         }
     }
     $gone = 0
     foreach ($rel in $removed) {
         $p = Join-Path $Root $rel
-        if (Test-Path -LiteralPath $p -PathType Leaf) { Remove-Item -LiteralPath $p -Force; $gone++ }
+        if (Test-Path -LiteralPath $p -PathType Leaf) { Invoke-WithRetry { Remove-Item -LiteralPath $p -Force -ErrorAction Stop } -File $p; $gone++ }
     }
     # last: until this is written, a stopped update is simply done again next time
     Invoke-WithRetry { [IO.File]::WriteAllText((Join-Path $Root $SourceVersionFile), "$New $NewDate`n") }
@@ -1722,10 +1789,10 @@ function Install-OwnPython {
     $zip = Join-Path $Root "deps\python-$($pick.Version)-embed-amd64.zip"
     foreach ($round in 1, 2) {
         if (-not (Test-Path -LiteralPath $zip)) { Invoke-Download $pick.Url $zip "Python $($pick.Version)" }
-        if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+        if (Test-Path -LiteralPath $target) { Invoke-WithRetry { if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop } } }
         $fault = $null
         try { Expand-Zip $zip $target } catch { $fault = $_.Exception.Message }   # (a file an antivirus took, a cut download)
-        Remove-Item -LiteralPath $zip -Force
+        Invoke-WithRetry { Remove-Item -LiteralPath $zip -Force -ErrorAction Stop } -File $zip
         $v = $null
         if (-not $fault) {
             # the embeddable Python ignores site-packages until its ._pth file says "import site"
@@ -1798,7 +1865,7 @@ function Step-Python {
             $fault = if (-not $v) { 'it does not run' } elseif ($made -ne 0) { "exit code $made" } else { Get-PythonFault @($venvPy) }
             if ($fault) {
                 Write-Warn "deps\venv could not be made from Python $($base.Version) ($fault): OpenSmash uses a Python of its own instead"
-                if (Test-Path -LiteralPath $venv) { Remove-Item -LiteralPath $venv -Recurse -Force }
+                if (Test-Path -LiteralPath $venv) { Invoke-WithRetry { if (Test-Path -LiteralPath $venv) { Remove-Item -LiteralPath $venv -Recurse -Force -ErrorAction Stop } } }
             } else { $found = @{ Command = @($venvPy); Version = $v } }
         }
     }
@@ -2046,11 +2113,11 @@ function Step-Sdl3 {
         Write-Warn 'the release lists no SHA-256 for it; taking the download as it is'
     }
     $extract = Join-Path $Root 'deps\SDL3-extract'
-    if (Test-Path -LiteralPath $extract) { Remove-Item -LiteralPath $extract -Recurse -Force }
+    if (Test-Path -LiteralPath $extract) { Invoke-WithRetry { if (Test-Path -LiteralPath $extract) { Remove-Item -LiteralPath $extract -Recurse -Force -ErrorAction Stop } } }
     Expand-Zip $zip $extract
     $inner = Get-ChildItem -LiteralPath $extract -Directory | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'include\SDL3\SDL_gamepad.h') } | Select-Object -First 1
     if (-not $inner) { throw "$($asset.Name) does not hold include\SDL3 as expected." }
-    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+    if (Test-Path -LiteralPath $dir) { Invoke-WithRetry { if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Stop } } }
     Move-Patiently $inner.FullName $dir "SDL3 $($asset.Version)"
     Remove-SdlSymbols $dir
     try { Invoke-WithRetry { Remove-Item -LiteralPath $extract, $zip -Recurse -Force -ErrorAction Stop } } catch { }   # (still held: left there)
@@ -2441,7 +2508,7 @@ function Step-Extras {
     # the desktop and in the Start menu's OpenSmash folder.
     $desk = Get-DesktopFolder
     $programs = Get-ProgramsFolder
-    $places = @($desk) + @(if ($programs) { Join-Path $programs 'OpenSmash' })
+    $places = @(if ($desk) { $desk }) + @(if ($programs) { "$programs\OpenSmash" })   # (no Join-Path: it stops on a drive that is not there)
     $avalonia = Join-Path $Root 'OpenSmash.Avalonia.exe'
     $launcher = if (Test-Path -LiteralPath $avalonia -PathType Leaf) { $avalonia } else { Join-Path $Root 'OpenSmash.exe' }
     $shortcuts = @(
@@ -2453,26 +2520,34 @@ function Step-Extras {
     } elseif ($DryRun) {
         Write-Would "put OpenSmash-Launcher and OpenSmash-Ultimate on the desktop and in the Start menu, pointing at OpenSmash.exe"
     } else {
-        $ws = New-Object -ComObject WScript.Shell
+        # (a shortcut is a convenience: one that Windows does not let be made never stops the setup. 0.6.4 stopped on a desktop it
+        # could not write to)
+        $ws = $null
+        try { $ws = New-Object -ComObject WScript.Shell } catch { Write-Warn "no shortcut could be made ($($_.Exception.Message)): start OpenSmash with $launcher" }
+        if (-not $ws) { $places = @() }
         foreach ($old in @('OpenSmash.lnk', 'Play SSBU.lnk')) {
-            $p = Join-Path $desk $old
+            $p = "$desk\$old"
             try {
-                if ((Test-Path -LiteralPath $p) -and ($ws.CreateShortcut($p).TargetPath -ieq $launcher)) { Remove-Item -LiteralPath $p -Force }
+                if ($desk -and $ws -and (Test-Path -LiteralPath $p) -and ($ws.CreateShortcut($p).TargetPath -ieq $launcher)) { Remove-Item -LiteralPath $p -Force }
             } catch { }
         }
         foreach ($place in $places) {
-            if (-not (Test-Path -LiteralPath $place)) { [void](New-Item -ItemType Directory -Force -Path $place) }
             foreach ($sc in $shortcuts) {
-                $lnk = Join-Path $place $sc.Name
-                if (Test-Path -LiteralPath $lnk) { Write-Info "shortcut: already there ($lnk)"; continue }
-                $s = $ws.CreateShortcut($lnk)
-                $s.TargetPath = $launcher
-                $s.Arguments = $sc.Args
-                $s.WorkingDirectory = $Root
-                $s.IconLocation = $launcher + ',0'
-                $s.Description = $sc.What
-                $s.Save()
-                Write-Info "shortcut: $lnk"
+                $lnk = "$place\$($sc.Name)"
+                try {
+                    if (-not (Test-Path -LiteralPath $place)) { [void](New-Item -ItemType Directory -Force -Path $place) }
+                    if (Test-Path -LiteralPath $lnk) { Write-Info "shortcut: already there ($lnk)"; continue }
+                    $s = $ws.CreateShortcut($lnk)
+                    $s.TargetPath = $launcher
+                    $s.Arguments = $sc.Args
+                    $s.WorkingDirectory = $Root
+                    $s.IconLocation = $launcher + ',0'
+                    $s.Description = $sc.What
+                    $s.Save()
+                    Write-Info "shortcut: $lnk"
+                } catch {
+                    Write-Warn "the shortcut $lnk could not be made ($($_.Exception.Message)): the setup goes on without it. OpenSmash starts with $launcher"
+                }
             }
         }
     }
@@ -2500,7 +2575,19 @@ function Invoke-PluginBuild {
     <# The plugins built into the game, and their check in it (tools\skyline.py build). #>
     $sky = @((Join-Path $Root 'tools\skyline.py'), 'build')
     if ($Jobs) { $sky += @('--jobs', "$Jobs") }
-    if ((Invoke-Python $sky) -ne 0) { Write-Warn 'building the plugins in stopped (see above); the game itself is built' }
+    $code = Invoke-Python $sky
+    if ($code -eq 44) { throw $AntivirusAdvice }   # (tools\again.py VIRUS: the game was built, but it is not allowed to start)
+    if ($code -ne 0) { Write-Warn 'building the plugins in stopped (see above); the game itself is built' }
+}
+
+$AntivirusAdvice = 'An antivirus blocked a file of OpenSmash (the message above names it). If you trust OpenSmash, restore the file in the antivirus''s protection history (Windows Security > Virus & threat protection > Protection history), then set up again: it carries on where it stopped.'
+
+function Assert-GameStillThere {
+    <# The program that was just built, taken away again: that is an antivirus. Said here, not after the shaders. #>
+    if (-not (Test-Path -LiteralPath (Join-Path $Root 'build\ssbu.exe') -PathType Leaf)) {
+        Write-Host 'ERROR: An antivirus blocked build\ssbu.exe (the game was built, and its program was taken away).' -ForegroundColor Red
+        throw $AntivirusAdvice
+    }
 }
 
 function Step-Build {
@@ -2941,6 +3028,7 @@ function Main {
             if (-not $env:SSBU_SHADERS_EARLY) { $env:SSBU_SHADERS_EARLY = '1' }
         }
         $built = Step-Build $answers
+        if ($built -and -not $DryRun -and -not $SkipBuild) { Assert-GameStillThere }
         if ($built) { Step-StaleShaders }
         # the launcher before the shaders (an hour or more on some PCs): the game can be played while they compile,
         # and the launcher can go on with them later (Prepare Shaders). OPENSMASH_SHADERS_FIRST=1: the old order.
