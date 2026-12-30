@@ -13,6 +13,7 @@ numbers, the players the game's sockets talk to) is run for real by tests/test_r
 - a load puts back what the game's sockets took since its save (datagrams, NEX's stream bytes) and leaves out what
   the game sends again on a stream (the NEX connection and Pia's session survive rollbacks);
 - a lost player or a desync writes the log's last [rb] lines to reports\\rollback_<time>.txt."""
+import re
 from pathlib import Path
 import unittest
 
@@ -173,6 +174,17 @@ class OnlineMatch(unittest.TestCase):
         self.assertIn('0x71016cb360', mods)
         self.assertIn('if (rb_solo_hle_step(c, self))', step)
         self.assertIn('net_rollback(c, 0, solo_done, bad);', solo, 'solo rollback must return to solo_done so frame K hits vi_double_wait()')
+
+    def test_computer_players_think_in_frames_run_again(self):
+        # Bit 4 (main+0x1358ef0) is the step of the computer players' minds. Left out of a frame run again, their presses and
+        # random draws are others than the first time: a match whose fourth player had gone, a computer playing on for it, was
+        # out of step at its first rollback. (With the game: the ring test, SSBU_RB_RING, against a computer - 99 of 99 frames
+        # run again differ with 53, none with 37.)
+        core, wraps = src('hle_rb_core.c'), src('hle_rb_wraps.c')
+        m = re.search(r'getenv\("SSBU_RB_SKIPF"\); skipf_bits = e && \*e \? \(int\)strtol\(e, NULL, 0\) : (\d+);', core)
+        self.assertIsNotNone(m)
+        self.assertEqual(int(m[1]) & (1 << 1 | 1 << 3 | 1 << 4), 0, 'a frame run again needs these')
+        self.assertIn('HLE_WRAP(7101358ef0) { if (rb_skipf(c, 4)) return;', wraps)
 
     def test_net_sim_on_the_relay_link(self):
         relay = src('hle_rb_relay.c')
