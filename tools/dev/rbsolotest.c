@@ -96,12 +96,13 @@ static int verbose;
 #define CAP 40
 #define FIRST 65000                 /* the lockstep's first number: it goes over 65535 in the fight */
 #define GO 100
-#define TOTAL 4000
-static int games, delay, fight_len = 3000, lockstep_only;
-static double way, jitter, loss, catch_frame_ms;
+#define TOTAL_MAX 40000
+static int TOTAL = 4000;
+static int games, delay, fight_len = 3000, lockstep_only;   /* (FIGHT=<frames>: a longer fight, and TOTAL after it) */
+static double way, jitter, loss, catch_frame_ms, late_all, delay_all; static long late_all_n, delay_changes;
 static u32 rs = 4711; static u32 rnd(void) { rs = rs * 1664525u + 1013904223u; return rs >> 8; }
 static u64 mix(u64 h, u64 v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); return h * 0xff51afd7ed558ccdull; }
-static u64 after[GAMES][TOTAL + 200]; static u32 ran[GAMES];
+static u64 after[GAMES][TOTAL_MAX + 200]; static u32 ran[GAMES];
 static long waits[GAMES], fight_waits[GAMES], late_waits; static int me;
 
 static u64 ring(int st, int history) { return SELF + 16344ull * (u64)st + (history ? 38768 : 45296); }
@@ -119,7 +120,7 @@ static void setup(int g) {
     st64(0x71052C4D08ull, HEAP + 0x71000); st64(HEAP + 0x71008, SELF); st64(PAD_FRAME_CTRL, PC);
     st64(SO_RNG, RNGP); st64(RNGP, RNGP + 16); st64(RNGP + 16, RNGP + 32); st64(RNGP + 24, RNGP + 72);
     st64(SELF + 40, SEND_BUF); st8(SELF + 68, 7); st8(SELF + 29, 0);
-    st8(SELF + 1, (u8)g); st8(SELF + 65, (u8)delay); st8(SELF + 66, 1); st8(SELF + 98, 4); st8(SELF + 56, 1);
+    st8(SELF + 1, (u8)g); st8(SELF + 65, (u8)(g && getenv("PEER_DELAY") ? atoi(getenv("PEER_DELAY")) : delay)); st8(SELF + 66, 1); st8(SELF + 98, 4); st8(SELF + 56, 1);
     st16(SELF + 2, FIRST); st16(SELF + 4, FIRST); st16(SELF + 6, FIRST);
     float trip = (float)(2 * way); memcpy(at_(SELF + 20, 4), &trip, 4);
     st32(PC + 8, 1); st8(PC + 13, (u8)((1 << games) - 1));
@@ -449,6 +450,7 @@ int main(int argc, char **argv) {
     const char *mode = argv[7]; verbose = getenv("VERBOSE") != NULL;
     lockstep_only = !strcmp(mode, "lockstep"); bug_packets = !strcmp(mode, "packets"); bug_pads = !strcmp(mode, "pads");
     bug_checks = !strcmp(mode, "checks"); bug_end = !strcmp(mode, "end"); bug_sent_clock = !strcmp(mode, "sent_clock");
+    if (getenv("FIGHT")) { fight_len = atoi(getenv("FIGHT")); if (fight_len > TOTAL_MAX - 1000) fight_len = TOTAL_MAX - 1000; TOTAL = fight_len + 1000; }
     if (getenv("CATCH_FRAME_MS")) catch_frame_ms = atof(getenv("CATCH_FRAME_MS"));
     const double period[GAMES] = {1000.0 / 60 / (1 + (argc > 8 ? atof(argv[8]) : 0) / 100), 1000.0 / 60 * 1.0004, 1000.0 / 60 * 0.9998, 1000.0 / 60 * 1.0002};
     double next[GAMES] = {0, 7, 12, 4};
@@ -459,7 +461,7 @@ int main(int argc, char **argv) {
     for (;;) {
         int g = 0; for (int i = 1; i < games; i++) if (next[i] < next[g]) g = i;
         me = g; M = &mem[g]; clock_now = next[g];
-        if (clock_now > 200000) break;
+        if (clock_now > 200000 + (TOTAL - 4000) * 20.0) break;
         receive(); stretch = 0; pass();
         next[g] += period[g] + (g ? 0 : stretch);
         while (catch_frame_ms > 0 && next[g] < clock_now) next[g] += period[g];
@@ -481,6 +483,18 @@ int main(int argc, char **argv) {
         {   static int md_done; const char *md = getenv("MID_DELAY"); int at, val;
             if (!g && md && !md_done && sscanf(md, "%d:%d", &at, &val) == 2 && ld32(TOY + 8) >= (u32)at) {
                 md_done = 1; own_set = val; own_gen++;
+            }
+        }
+        {   /* (WAY_STEP=<frame>:<ms>: from that frame on one way takes this long) */
+            static int done; const char *ws = getenv("WAY_STEP"); int at; double ms;
+            if (!g && ws && !done && sscanf(ws, "%d:%lf", &at, &ms) == 2 && ld32(TOY + 8) >= (u32)at) { done = 1; way = ms; }
+        }
+        {   /* (what the first game played with: how late the others' pads came, by the frame; how often its delay changed) */
+            static int e; static u32 at;
+            if (!g && solo_live && solo_done > 600 && solo_done != at && rb_fast <= 0) {
+                at = solo_done; late_all += (double)(i32)(solo_done - net_remote_low()); late_all_n++; delay_all += SO.e;
+                if (e && SO.e != e) delay_changes++;
+                e = SO.e;
             }
         }
         {   /* (REPLAY_TRIP=<trace file from SSBU_RB_SOLO_TRACE>: feed recorded RTT ms per frame into station 1) */
@@ -507,8 +521,10 @@ int main(int argc, char **argv) {
     if (!lockstep_only && dropped) { printf("%s: FAILED: the others dropped %ld packets numbered as older ones\n", mode, dropped); return 1; }
     double speed = t_over > t_go ? (fight_len - 300) * 1000.0 / 60 / (t_over - t_go) * 100 : 0;
     long theirs = 0; for (int i = 1; i < games; i++) theirs += fight_waits[i];
-    printf("%s: frames run %u %u, first different %u, checks alike %lld different %lld, rollbacks %ld, stood still %ld, the others %ld, speed %.2f %%, own delay %d, packets dropped %ld, deep6plus %lld, trip %d, hle %d pongs %lld\n",
-           mode, ran[0], ran[1], bad, SO.cmp_ok, SO.cmp_bad, loads, fight_waits[0], theirs, speed, SO.e, dropped, net_depth[6] + net_depth[7] + net_depth[8], SO.trip[1], SO.hle, SO.hle_pongs);
+    long long again = 0; for (int i = 0; i < 16; i++) again += i * net_depth[i];
+    printf("%s: frames run %u %u, first different %u, checks alike %lld different %lld, rollbacks %ld, stood still %ld, the others %ld, speed %.2f %%, own delay %d, packets dropped %ld, deep6plus %lld, trip %d, hle %d pongs %lld, late %.2f, mean delay %.2f, changed %ld, run again %lld\n",
+           mode, ran[0], ran[1], bad, SO.cmp_ok, SO.cmp_bad, loads, fight_waits[0], theirs, speed, SO.e, dropped, net_depth[6] + net_depth[7] + net_depth[8], SO.trip[1], SO.hle, SO.hle_pongs,
+           late_all_n ? late_all / late_all_n : 0.0, late_all_n ? delay_all / late_all_n : 0.0, delay_changes, again);
     if (ran[0] < TOTAL || ran[1] < TOTAL) { puts("FAILED: the games did not get to the end"); return 1; }
     if (bad) { puts("FAILED: the games went apart"); return 1; }
     if (!lockstep_only && (SO.cmp_bad || SO.cmp_ok < 1000)) { puts("FAILED: the checks"); return 1; }

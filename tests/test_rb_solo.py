@@ -44,7 +44,7 @@ class SoloTests(unittest.TestCase):
                 self.assertEqual(code, 0, out)
                 code, out, solo = self.run_one(*line, 'solo', clock)
                 self.assertEqual(code, 0, out)
-                if line[0] >= 20:   # (at 5 ms one-way with delay 3 there is room for zero rollbacks)
+                if line[0] >= 20 and line[4] >= 0:   # (at 5 ms one-way with delay 3 there is room for zero rollbacks; Auto (-1) goes for none)
                     self.assertGreater(solo[0], 0, out)
                 self.assertEqual(solo[1], 0, out)
                 self.assertLessEqual(solo[2], alone[2] + 2, out)
@@ -66,6 +66,69 @@ class SoloTests(unittest.TestCase):
         code, out, solo = self.run_one(41, 3, 0, 5, 2, 2, 'solo')
         self.assertEqual(code, 0, out)
         self.assertLess(solo[0], 100, out)   # (324 when this game ran further ahead than its pads need)
+
+    def fight(self, way, jitter, delay, own, players=2, seed=1, frames=9000, **env):
+        """A fight of 150 s without loss: rollbacks, frames run again and the own delay of the first game."""
+        code, out, solo = self.run_one(way, jitter, 0, delay, own, players, 'solo', seed=seed, extra_env={'FIGHT': str(frames), **env})
+        self.assertEqual(code, 0, out)
+        self.assertGreater(solo[3], 97.5, out)
+        m = re.search(r'own delay (\d+),.* late (-?[\d.]+), mean delay ([\d.]+), changed (\d+), run again (\d+)', out)
+        self.assertIsNotNone(m, out)
+        return {'rollbacks': solo[0], 'last': int(m[1]), 'late': float(m[2]), 'mean': float(m[3]), 'changed': int(m[4]), 'again': int(m[5]), 'out': out}
+
+    def fights(self, cases):
+        with ThreadPoolExecutor(max(1, (os.cpu_count() or 2) // 2)) as pool:
+            return list(pool.map(lambda c: self.fight(*c[0], **c[1]), cases))
+
+    def test_auto_delay_gets_the_pads_here_in_time(self):
+        # (one way ms, the game's delay, players, frames of delay at most): 2 frames of own delay leave the others' pads
+        # 1 to 1.5 frames late here, and nearly every new pad is a rollback; Auto takes a frame or two more for it.
+        for way, delay, players, most in ((64, 6, 2, 4), (77, 7, 2, 4), (64, 6, 4, 5)):
+            for jitter in (3, 10):
+                with self.subTest(way=way, jitter=jitter, players=players):
+                    low, auto = self.fights([((way, jitter, delay, own, players), {}) for own in (2, -1)])
+                    self.assertGreater(low['rollbacks'], 600, low['out'])   # (or this shows nothing)
+                    self.assertLess(auto['rollbacks'], low['rollbacks'] / 3, auto['out'])
+                    self.assertLess(auto['mean'], most + .3, auto['out'])
+
+    def test_auto_delay_stays_low_on_a_short_line(self):
+        for way, delay in ((15, 3), (30, 4), (40, 5), (48, 6)):
+            with self.subTest(way=way):
+                auto = self.fight(way, 3, delay, -1)
+                self.assertEqual(auto['last'], 2, auto['out'])
+                self.assertLess(auto['mean'], 2.4, auto['out'])
+                self.assertLess(auto['rollbacks'], 60, auto['out'])
+
+    def test_auto_delay_follows_the_line(self):
+        # (the trip goes from 100 to 140 ms, then from 150 to 92, a third into the fight)
+        low, up, down = self.fights([((50, 4, 6, 2), {'WAY_STEP': '3000:70'}), ((50, 4, 6, -1), {'WAY_STEP': '3000:70'}),
+                                     ((75, 4, 7, -1), {'WAY_STEP': '3000:46'})])
+        self.assertGreater(up['last'], 2, up['out'])
+        self.assertLess(up['again'], low['again'] / 3, up['out'])
+        self.assertLess(down['last'], 4, down['out'])
+        self.assertLess(down['rollbacks'], 60, down['out'])
+
+    def test_auto_delay_ignores_a_standstill(self):
+        # One stop of the line of 0.8 s, and the ten seconds this game runs further ahead after it, must not cost a frame
+        # of delay: the same fight without the stop has as many changes. (It went up and came back 30 s later when they
+        # counted.)
+        for way, delay in ((30, 4), (45, 5), (50, 6)):
+            for seed in (1, 2):
+                with self.subTest(way=way, seed=seed):
+                    calm, stop = self.fights([((way, 3, delay, -1), {'seed': seed}),
+                                              ((way, 3, delay, -1), {'seed': seed, 'STALL': '2000:800'})])
+                    self.assertRegex(stop['out'], r'stood still [1-9]')
+                    self.assertLessEqual(stop['changed'], calm['changed'], stop['out'])
+                    self.assertLessEqual(stop['last'], calm['last'], stop['out'])
+
+    def test_auto_delay_changes_seldom(self):
+        # A change is felt in the hands: one or two in 150 s, also where the pads come between two delays (4 with four
+        # players at 200 ms).
+        lines = [((way, jitter, delay, -1, players), {'seed': seed}) for way, delay in ((40, 5), (56, 6), (60, 6), (77, 7), (92, 8))
+                 for jitter in (3, 10) for players in (2, 4) for seed in (1, 2)]
+        changed = [f['changed'] for f in self.fights(lines)]
+        self.assertLessEqual(max(changed), 4, changed)
+        self.assertLess(sum(changed) / len(changed), 1.7, changed)
 
     def test_a_bad_line_stays_in_step(self):
         for case in ((41, 60, 2, 5, -1, 2), (75, 10, 10, 5, -1, 2), (160, 10, 1, 8, 1, 2), (50, 10, 3, 5, 1, 3)):

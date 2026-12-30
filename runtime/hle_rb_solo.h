@@ -23,6 +23,18 @@
  * seconds of a fight run up to 5 % faster for it, the own delay going down frame by frame; later the pace is trimmed by a
  * percent or less, as two PCs' clocks differ a little and a trip changes.
  *
+ * THE OWN DELAY on Auto. Every frame of it is a frame of input lag, and every frame it is short makes the others' pads
+ * come a frame later than this game needs them. How late they come decides what the player sees (tools/dev/rbsolotest.c, a
+ * new pad every 9 frames): on time, no rollbacks; half a frame late on average, half the new pads roll back, by one
+ * frame; a frame late, all of them do; later still, all of them do and by more frames. And here every little waver of
+ * the others' sticks is a new pad: only rollback's own link sends them smoothed (rbn_local), and to leave one out would put
+ * the games apart. So Auto takes the least delay with which the pads come on time or less than about half a frame late.
+ * The start is worked out from the round trip (solo_auto_start); from then on the lateness itself is measured, at each
+ * frame run, once a second (solo_auto): it holds whatever the line does, how ever many players there are and whatever
+ * delay the others play with. It goes up after a few seconds of late pads and down only after many calm ones, as a
+ * change is felt in the hands. Above SO_AUTO_FELT frames the lag costs more than a rollback of a frame, so there a frame
+ * more of lateness is let be.
+ *
  * A LOAD puts the netcode's memory back as well. What went out before stays as it was: the pad of a frame is read once and
  * kept here (solo_pad), the frames run again send nothing (solo_step_before), the packets go on from the last number
  * given (rb_solo_packet; the other game drops a packet with an older one), and the check of a frame, the state of the script
@@ -45,6 +57,10 @@
 #define SO_PKT_MAX_FRAMES 40         /* frames per 0x81 packet (~976 B for 1 local pad, well under 1 MTU) */
 #define SO_FRAME (1000.0 / 60)
 #define SO_SPARE 1.5                 /* (frames: how early this game's pads are to be there: solo_pace) */
+#define SO_AUTO_FELT 4               /* (solo_auto: up to here the others' pads are to be on time, above a frame late will do) */
+#define SO_AUTO_LATE 0.6             /* (frames late on average, a few seconds long: one more) */
+#define SO_AUTO_EARLY 0.9            /* (frames early, SO.auto_calm seconds long: one less, which leaves them about on time) */
+#define SO_AUTO_N 160                /* (the seconds kept) */
 #define SO_FAR 1000000000000000ll    /* (ns: a last send this far ahead: nothing is due) */
 static volatile LONG solo_packets;             /* (rb_solo_packet: from the first such fight on) */
 static volatile LONG64 solo_packets_on;
@@ -93,7 +109,10 @@ static struct {
     int drops, dropped_at, fast; double turn, gain;   /* frames of own delay to leave out; of the pace to make good (+) or give back */
     double early, jitter, here; int lead_said;       /* (the log's: frames this game's pads are early there, jitter, theirs here) */
     double wait_ms[8]; int wait_n;
-    double last_wait_ep_ms, last_bump_ms, clean_since_ms;
+    double last_wait_ep_ms, last_bump_ms;
+    /* solo_auto: how many frames late the others' pads were at each frame run: this second's, and the seconds' since the
+     * delay last changed */
+    double late_sum, late_s[SO_AUTO_N], late; int late_n, late_k, auto_calm; double auto_from_ms, auto_down_ms, auto_jit;
     long long waits, waits_s, rolled, frames, refused; int deep_s, waiting;
     double t0, t_line, stood_t0, stood_ms; long long shown;   /* (stood_ms: how long it stood still in all) */
     volatile int trip[16];                   /* (ms, -1 not known: solo_ping_view) */
@@ -313,13 +332,25 @@ static int solo_idle_fight(void) {
 }
 static double solo_trip_raw(int station);
 static double solo_trip(int station);
+static int solo_auto_least(void) { return SO.n > 2 ? 3 : 2; }
+/* Auto's first delay. This game runs so far ahead that its pads are SO_SPARE frames early at the other: trip / 2 + SO_SPARE -
+ * own delay frames. The other's pads take trip / 2 and are for the game's own delay later, so they are here on time with an
+ * own delay of trip + SO_SPARE - the game's. With more than one other game the latest one counts: one more. */
+static int solo_auto_start(double trip) {
+    int e = (int)(trip / SO_FRAME + SO_SPARE - (SO.e_game - 1) + 0.999) + (SO.n > 2);   /* (rounded up) */
+    if (e > SO_AUTO_FELT) e = e - 1 > SO_AUTO_FELT ? e - 1 : SO_AUTO_FELT;
+    if (e < solo_auto_least()) e = solo_auto_least();
+    return e > SO.e_game ? SO.e_game : e;
+}
+static void solo_auto_reset(double from) { SO.late_sum = 0; SO.late_n = SO.late_k = 0; SO.auto_from_ms = from; }
 static int solo_delay_target(int set) {
     double trip = -1;
     for (int s = 0; s < 16; s++) { double t = solo_trip(s); if (t > trip) trip = t; }
     if (trip <= 0) { u32 worst = ld32(SO.self + 20); float ms; memcpy(&ms, &worst, 4); trip = ms > 0 && ms < 2000 ? ms : 0; }
-    int want = set >= 0 ? (set < 1 ? 1 : set) : (SO.n > 2 ? 3 : 2);
-    int max_rb = set >= 0 ? 6 : (SO.n > 2 ? 2 : 4);
-    int least = (int)((trip > 0 && trip < 2000 ? trip / SO_FRAME : 0) + SO_SPARE + 0.999) - SO.e_game - max_rb;
+    if (trip >= 2000) trip = 0;
+    if (set < 0) return solo_auto_start(trip);
+    int want = set < 1 ? 1 : set;
+    int least = (int)(trip / SO_FRAME + SO_SPARE + 0.999) - SO.e_game - 6;
     if (want < least) want = least;
     if (want > SO.e_game) want = SO.e_game;
     return want;
@@ -411,7 +442,8 @@ static int solo_begin(void) {
     memset(SO.put_key, 0, sizeof SO.put_key); SO.put_bad = SO.apart = 0; SO.wr_n = 0; memset(SO.wr, 0, sizeof SO.wr);
     SO.cmp_ok = SO.cmp_bad = 0; SO.cmp_first_bad = 0;
     SO.gain = SO.turn = SO.early = SO.jitter = SO.here = 0; SO.drops = SO.dropped_at = SO.fast = SO.lead_said = 0; SO.wait_n = 0;
-    SO.last_wait_ep_ms = SO.last_bump_ms = SO.clean_since_ms = 0;
+    SO.last_wait_ep_ms = SO.last_bump_ms = 0;
+    SO.auto_calm = 30; SO.auto_down_ms = SO.auto_jit = 0; SO.late = 0; solo_auto_reset(0);
     for (int s = 0; s < 16; s++) { SO.acked[s] = 0; SO.trip[s] = -1; }
     SO.mark = 1; solo_window();
     { const char *tp = getenv("SSBU_RB_SOLO_TRACE"); if (SO.trace) { fclose(SO.trace); SO.trace = NULL; } if (tp && *tp) SO.trace = fopen(tp, "w"); }
@@ -996,7 +1028,7 @@ int rb_solo_release(Cpu *c, GuestFn *orig) {
 static void solo_waited(void) {
     double t = now_ms();
     SO.waits++; SO.waits_s++;
-    SO.clean_since_ms = t;
+    solo_auto_reset(t + 5000.0);   /* (a stop of the line, and what it takes to get over it, says nothing about the delay) */
     if (!SO.waiting) {
         SO.waiting = 1; SO.stood_t0 = t;
         /* Debounce per-frame wait flicker during a single stutter episode (500 ms), enforce a 10 s cooldown
@@ -1050,6 +1082,7 @@ int rb_solo_handler(Cpu *c) {
         u32 low = net_remote_low();
         int deep = (int)(solo_done + 1 - low);
         SO.o_sum -= deep; SO.o_n++;
+        SO.late_sum += deep; SO.late_n++;
         if (deep > SO.deep_s) SO.deep_s = deep;
     }
     u32 key = solo_done + 1;
@@ -1423,7 +1456,7 @@ static void solo_delay_poll(u32 key) {
     SO.e_want = solo_delay_target(set);
     net_own_fixed = set >= 0;
     SO.lead_said = 0; SO.wait_n = 0;
-    SO.last_wait_ep_ms = SO.last_bump_ms = SO.clean_since_ms = 0;
+    SO.last_wait_ep_ms = SO.last_bump_ms = 0; solo_auto_reset(0);
     SO.gain = 0; SO.drops = 0; SO.turn = 0;
     if (SO.e < SO.e_want) SO.e = SO.e_want;
     net_own_delay = SO.e;
@@ -1431,6 +1464,49 @@ static void solo_delay_poll(u32 key) {
     InterlockedIncrement(&rb_ping_gen);
     fprintf(stderr, "[rb] solo: frame %u: input delay setting changed to %s (target %d, was %d; now %d, was %d, the game's own: %d)\n",
             key, set >= 0 ? "fixed" : "auto", SO.e_want, was_want, SO.e, was_e, SO.e_game);
+}
+static int solo_auto_cmp(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
+static double solo_auto_mid(int n) {   /* (the middle one of the last n seconds: a bad second or two don't count) */
+    double v[SO_AUTO_N];
+    for (int i = 0; i < n; i++) v[i] = SO.late_s[(SO.late_k - 1 - i) % SO_AUTO_N];
+    qsort(v, (size_t)n, sizeof v[0], solo_auto_cmp);
+    return n & 1 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2;
+}
+/* (solo_frame, once a second, on Auto) the own delay after how late the others' pads come: see THE OWN DELAY above */
+static void solo_auto(void) {
+    double t = SO.t_line, late = SO.late_n ? SO.late_sum / SO.late_n : 0;
+    int n = SO.late_n, was = SO.e;
+    SO.late_sum = 0; SO.late_n = 0;
+    if (SO.e > SO.e_want || SO.drops) {   /* (the fight's first seconds, on the way down from the game's delay) */
+        if (!SO.auto_down_ms) {   /* (by the round trip as it is now: the one before GO! is the game's own, 15 ms off either way) */
+            int want = solo_delay_target(-1);
+            SO.e_want = want < SO.e ? want : SO.e;
+            if (SO.e <= SO.e_want) SO.drops = 0;
+        }
+        solo_auto_reset(t + 1000.0);
+        return;
+    }
+    if (n < 30 || SO.waiting || t < SO.auto_from_ms) return;
+    /* (a stop looks like jitter to solo_sync: for some ten seconds after it this game runs up to 1.5 frames further ahead,
+     * and the others' pads come that much later. A longer delay wouldn't be of use for longer than that) */
+    if (SO.wait_end_ms > 0 && t - SO.wait_end_ms < 15000.0 && SO.jitter > SO.auto_jit + 0.3) return;
+    SO.auto_jit = SO.jitter;
+    SO.late_s[SO.late_k++ % SO_AUTO_N] = late;
+    double more = SO.e < SO_AUTO_FELT ? SO_AUTO_LATE : 1 + SO_AUTO_LATE;      /* (later than this: a frame more) */
+    double less = SO.e <= SO_AUTO_FELT ? -SO_AUTO_EARLY : 1 - SO_AUTO_EARLY;  /* (less late than this: a frame less) */
+    if (SO.late_k >= 6 && SO.e < SO.e_game && (SO.late = solo_auto_mid(6)) > more) {
+        SO.e_want = ++SO.e;
+        /* (taken back soon after it went down: this line needs it, so the next try waits twice as long) */
+        if (SO.auto_down_ms > 0 && t - SO.auto_down_ms < 30000.0) SO.auto_calm = SO.auto_calm * 2 < SO_AUTO_N ? SO.auto_calm * 2 : SO_AUTO_N;
+        SO.drops = 0; SO.gain = 0; SO.turn = 0; SO.wait_n = 0;
+        net_own_delay = SO.e; InterlockedIncrement(&rb_ping_gen);
+    } else if (SO.late_k >= SO.auto_calm && SO.e > solo_auto_least() && (SO.late = solo_auto_mid(SO.auto_calm)) < less) {
+        SO.e_want = SO.e - 1; SO.auto_down_ms = t;
+        SO.lead_said = 0; SO.wait_n = 0;
+        SO.mark = SO.sent_new; solo_window();
+    } else return;
+    fprintf(stderr, "[rb] solo: the others' pads come %.1f frames %s: this game's input delay goes from %d to %d\n", SO.late < 0 ? -SO.late : SO.late, SO.late < 0 ? "early" : "late", was, SO.e_want);
+    solo_auto_reset(t + 2000.0);
 }
 /* (net_step) a frame shown is saved: the pace, a line a second, and an event of another thread that waits for real pads */
 static void solo_frame(u32 key) {
@@ -1444,24 +1520,12 @@ static void solo_frame(u32 key) {
         double max_trip = -1;
         for (int s = 0; s < 16; s++) { double tr = solo_trip(s); SO.trip[s] = tr > 0 ? (int)(tr + 0.5) : -1; if (tr > max_trip) max_trip = tr; }
         fprintf(stderr, "[rb] solo%s, fight frame %lld (%u), the last 60 shown in %.0f ms: the lockstep %d frames behind this game, the newest guess %d ahead of the real pads at most; %lld rollbacks, stood still %lld times "
-                "(%lld in the last second); own delay %d, rtt %.0f ms; its pads %.1f frames early there (jit %.1f), theirs %.1f here (turn %.1f); checks alike %lld, different %lld; packet numbers kept %lld times; a save %.2f ms, a load %.2f ms\n",
+                "(%lld in the last second); own delay %d, rtt %.0f ms; its pads %.1f frames early there (jit %.1f), theirs %.1f here (turn %.1f); checks alike %lld, different %lld; packet numbers kept %lld times; a save %.2f ms, a load %.2f ms; the others' pads %.1f frames late\n",
                 SO.hle ? " HLE" : "", S.frames, key, now_ms() - SO.t_line, behind, SO.deep_s, net_rollbacks, SO.waits, SO.waits_s, SO.e, max_trip, SO.early, SO.jitter, SO.here, SO.turn, SO.cmp_ok, SO.cmp_bad,
-                (long long)solo_packets_on, rb_save_count ? rb_save_parts[3] / (double)rb_save_count : 0.0, rb_load_count ? rb_load_parts[5] / (double)rb_load_count : 0.0);
+                (long long)solo_packets_on, rb_save_count ? rb_save_parts[3] / (double)rb_save_count : 0.0, rb_load_count ? rb_load_parts[5] / (double)rb_load_count : 0.0,
+                SO.late_n ? SO.late_sum / SO.late_n : 0.0);
         SO.waits_s = 0; SO.deep_s = 0; SO.t_line = now_ms();
-        if (!net_own_fixed) {
-            int base_want = solo_delay_target(SO.set_last);
-            if (SO.e_want > base_want) {
-                if (SO.waiting) SO.clean_since_ms = SO.t_line;
-                else if (SO.clean_since_ms == 0) SO.clean_since_ms = SO.t_line;
-                else if (SO.t_line - SO.clean_since_ms >= 15000.0 && SO.here >= -2.5) {
-                    SO.e_want--;
-                    SO.clean_since_ms = SO.t_line;
-                    SO.lead_said = 0; SO.wait_n = 0;
-                    SO.mark = SO.sent_new; solo_window();
-                    fprintf(stderr, "[rb] solo: connection steady for 15 s: lowering target input delay back to %d (now %d)\n", SO.e_want, SO.e);
-                }
-            }
-        }
+        if (!net_own_fixed) solo_auto(); else solo_auto_reset(0);
         memset(rb_load_parts, 0, sizeof rb_load_parts); rb_load_count = 0;
         memset(rb_save_parts, 0, sizeof rb_save_parts); rb_save_count = 0; rb_save_gpu_pages = rb_save_gpu_overrun = 0; rb_gdef_saves = rb_gdef_inline = rb_gdef_pages = 0; rb_gdef_wait_ms = 0;
     }
