@@ -5,8 +5,11 @@
 //    "launcher": {"windows-x64": {"file": "OpenSmash.exe", "sha256": "..."}},
 //    "runtime": {"windows-avx2": {"file": "opensmash-runtime-windows-avx2.zip", "sha256": "..."}, ...},
 //    "lobby": "<official lobby host:port>", "min_client_level": 1,
+//    "source": {"file": "opensmash-source.zip", "sha256": "..."},           (0.6.4 on: the project's files at that commit, what a
+//                                                                            first install downloads; without it none is made)
 //    "icons": {"file": "opensmash-fighter-icons.zip", "sha256": "..."}}     (0.5.5 on: the fighter icons, Fighters.cs)
 // Channels: "stable" = GitHub's latest release (never a pre-release); "testing" = the newest release, pre-releases too.
+// "prerelease" (0.6.4) = what a pre-release's launcher follows by itself: its own version's pre-releases and every final one.
 // A developer's git checkout follows its own branch and is never changed (the installer's own updater does that).
 //    "game_build": "recompile", "game_build_minutes": 10      (0.6.0 on, optional: what the game's update from the release
 //                                                            before does - "none", "runtime" or "recompile" - and how long a
@@ -47,6 +50,8 @@ namespace OpenSmash.Core
         public Dictionary<string, ReleaseFile> Runtime = new Dictionary<string, ReleaseFile>();    // by platform and ISA
         /// <summary>the fighter icons' zip (0.5.5 on: Fighters.cs), or null</summary>
         public ReleaseFile Icons;
+        /// <summary>the project's files at the release's commit (0.6.4 on), or null: what a first install downloads, checked</summary>
+        public ReleaseFile Source;
         /// <summary>the source archive of the release's commit (the first install and the game's updates)</summary>
         public string SourceZipUrl => "https://codeload.github.com/" + Releases.Repo + "/zip/" + Commit;
     }
@@ -54,8 +59,11 @@ namespace OpenSmash.Core
     public static class Releases
     {
         public const string ManifestName = "opensmash-release.json";
-        /// <summary>the repository of the releases (OPENSMASH_REPO: a fork's, for tests)</summary>
-        public static string Repo => Env("OPENSMASH_REPO") ?? "OpenSmash-Ultimate/OpenSmash-Ultimate";
+        /// <summary>the repository of the releases (OPENSMASH_REPO: another one, for tests). This fork's: the original's sources
+        /// have no Dragoon, and the installers of tools/ fetch from here too</summary>
+        public static string Repo => Env("OPENSMASH_REPO") ?? "AlephZeroChill/osu-dragoon";
+        /// <summary>the original's: only the fighter icons (Fighters.cs) come from its releases</summary>
+        public const string IconsRepo = "OpenSmash-Ultimate/OpenSmash-Ultimate";
         public static readonly string[] Channels = { "stable", "testing" };
 
         static string Env(string n) { string v = Environment.GetEnvironmentVariable(n); return string.IsNullOrWhiteSpace(v) ? null : v.Trim(); }
@@ -68,25 +76,39 @@ namespace OpenSmash.Core
         });
         internal static HttpClient Http => client.Value;
 
+        /// <summary>A connection that says nothing for this long is given up: the client's own limit ends where the answer's body
+        /// begins, and a download whose network dropped then waited for ever.</summary>
+        public static TimeSpan Silence = TimeSpan.FromSeconds(60);
+
         /// <summary>the bytes at url: https, or a local file (OPENSMASH_RELEASE_DIR's)</summary>
         public static async Task<byte[]> GetAsync(string url, CancellationToken cancel = default, string accept = null, IProgress<double> progress = null)
         {
             if (Uri.TryCreate(url, UriKind.Absolute, out var u) && u.IsFile) return await File.ReadAllBytesAsync(u.LocalPath, cancel);
             using var rq = new HttpRequestMessage(HttpMethod.Get, url);
             if (accept != null) rq.Headers.Accept.ParseAdd(accept);
-            using var rs = await Http.SendAsync(rq, HttpCompletionOption.ResponseHeadersRead, cancel);
-            rs.EnsureSuccessStatusCode();
-            long total = rs.Content.Headers.ContentLength ?? -1;
-            using var s = await rs.Content.ReadAsStreamAsync(cancel);
-            using var m = new MemoryStream();
-            var buf = new byte[1 << 16];
-            int n;
-            while ((n = await s.ReadAsync(buf, cancel)) > 0)
+            return await ReadAsync(Http, rq, cancel, progress);
+        }
+
+        internal static async Task<byte[]> ReadAsync(HttpClient http, HttpRequestMessage rq, CancellationToken cancel, IProgress<double> progress)
+        {
+            using var quiet = CancellationTokenSource.CreateLinkedTokenSource(cancel); quiet.CancelAfter(Silence);
+            try
             {
-                m.Write(buf, 0, n);
-                if (total > 0) progress?.Report((double)m.Length / total);
+                using var rs = await Downloads.Within(c => http.SendAsync(rq, HttpCompletionOption.ResponseHeadersRead, c), quiet.Token);
+                rs.EnsureSuccessStatusCode();
+                long total = rs.Content.Headers.ContentLength ?? -1;
+                using var s = await rs.Content.ReadAsStreamAsync(quiet.Token);
+                using var m = new MemoryStream();
+                var buf = new byte[1 << 16];
+                int n;
+                while ((n = await Downloads.Within(c => s.ReadAsync(buf, c).AsTask(), quiet.Token)) > 0)
+                {
+                    m.Write(buf, 0, n); quiet.CancelAfter(Silence);
+                    if (total > 0) progress?.Report((double)m.Length / total);
+                }
+                return m.ToArray();
             }
-            return m.ToArray();
+            catch (OperationCanceledException e) when (!cancel.IsCancellationRequested) { throw new HttpRequestException("Check your internet connection, then try again.", e); }
         }
 
         public static string Sha256(byte[] b) => Convert.ToHexString(SHA256.HashData(b)).ToLowerInvariant();
@@ -95,16 +117,17 @@ namespace OpenSmash.Core
         public static async Task<byte[]> DownloadCheckedAsync(ReleaseFile f, CancellationToken cancel = default, IProgress<double> progress = null)
         {
             if (f?.Url == null || string.IsNullOrEmpty(f.Sha256)) throw new InvalidDataException("the release does not list this file");
-            byte[] b = await GetAsync(f.Url, cancel, null, progress);
+            byte[] b = null;
+            await Downloads.Tried(async () => b = await GetAsync(f.Url, cancel, null, progress), cancel);
             if (!string.Equals(Sha256(b), f.Sha256, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException(f.File + ": the download does not match its SHA-256, not used");
             return b;
         }
 
         /// <summary>the newest release of a channel, or null (no release with a manifest yet). Throws when GitHub cannot be reached.</summary>
-        public static async Task<Release> LatestAsync(string channel, CancellationToken cancel = default)
+        public static async Task<Release> LatestAsync(string channel, CancellationToken cancel = default, string repo = null)
         {
-            channel = channel == "testing" ? "testing" : "stable";
+            channel = channel == "testing" || channel == "prerelease" ? channel : "stable";
             string local = Env("OPENSMASH_RELEASE_DIR");
             if (local != null)
             {
@@ -115,25 +138,26 @@ namespace OpenSmash.Core
             }
             LastCheckError = null;
             string apiWhy;
+            System.Net.HttpStatusCode? refused = null;   // (what GitHub answered with, the API first: a refusal, such as 403, is no missing connection)
             try
             {
                 using var apiCts = CancellationTokenSource.CreateLinkedTokenSource(cancel);
                 apiCts.CancelAfter(TimeSpan.FromSeconds(ApiTimeoutSeconds));
-                return await FromApiAsync(channel, apiCts.Token);
+                return await FromApiAsync(channel, apiCts.Token, repo);
             }
             catch (HttpRequestException e) when (e.StatusCode == System.Net.HttpStatusCode.NotFound) { return null; }   // (no release yet)
-            catch (Exception e) when (!cancel.IsCancellationRequested && e is not InvalidDataException) { apiWhy = Why(e); }
+            catch (Exception e) when (!cancel.IsCancellationRequested && e is not InvalidDataException) { apiWhy = Why(e); refused = (e as HttpRequestException)?.StatusCode; }
             // (0.6.0) the API did not answer: github.com's releases/latest page, and once more after a moment (the newest
             // stable release; the testing channel takes it too)
             string webWhy = null;
             for (int attempt = 1; attempt <= 2; attempt++)
             {
-                try { return await FromPageAsync(cancel); }
-                catch (Exception e) when (!cancel.IsCancellationRequested && e is not InvalidDataException) { webWhy = Why(e); }
+                try { return await FromPagesAsync(channel, cancel, repo); }
+                catch (Exception e) when (!cancel.IsCancellationRequested && e is not InvalidDataException) { webWhy = Why(e); refused ??= (e as HttpRequestException)?.StatusCode; }
                 if (attempt == 1) await Task.Delay(PageRetryMs, cancel);
             }
             LastCheckError = apiWhy == webWhy ? "GitHub did not answer: " + apiWhy : "GitHub did not answer (API: " + apiWhy + "; github.com: " + webWhy + ")";
-            throw new HttpRequestException(LastCheckError);
+            throw new HttpRequestException(LastCheckError, null, refused);
         }
 
         /// <summary>(0.6.0) why the last LatestAsync found nothing (GitHub did not answer), for the log and the player; null = it answered</summary>
@@ -150,9 +174,9 @@ namespace OpenSmash.Core
             return e.GetBaseException().Message;
         }
 
-        static async Task<Release> FromApiAsync(string channel, CancellationToken cancel)
+        static async Task<Release> FromApiAsync(string channel, CancellationToken cancel, string repo)
         {
-            string api = ApiBase + "/repos/" + Repo;
+            string api = ApiBase + "/repos/" + (repo ?? Repo);
             if (channel == "stable") return await FromGitHubAsync(await GetJsonAsync(api + "/releases/latest", cancel), cancel);
             using var list = await GetJsonAsync(api + "/releases?per_page=15", cancel);
             Release best = null;
@@ -161,10 +185,52 @@ namespace OpenSmash.Core
                 if (rel.TryGetProperty("draft", out var d) && d.GetBoolean()) continue;
                 Release r;
                 try { r = await FromGitHubAsync(JsonDocument.Parse(rel.GetRawText()), cancel); } catch (Exception) { continue; }
-                if (r != null && (best == null || r.Version > best.Version)) best = r;
+                if (r != null && Offered(r.Version, channel, Updater.Current) && (best == null || r.Version > best.Version)) best = r;
             }
             return best;
         }
+
+        /// <summary>(0.6.4) whether commit is that of a release newer than version, of any channel; null: GitHub's list could not be read</summary>
+        public static async Task<bool?> NewerThanAsync(SemVer version, string commit, CancellationToken cancel)
+        {
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+            limit.CancelAfter(TimeSpan.FromSeconds(ApiTimeoutSeconds));
+            bool? newer = false;
+            try
+            {
+                using var list = await GetJsonAsync(ApiBase + "/repos/" + Repo + "/releases?per_page=15", limit.Token).ConfigureAwait(false);
+                foreach (var rel in list.RootElement.EnumerateArray())
+                {
+                    if (rel.TryGetProperty("draft", out var d) && d.GetBoolean()) continue;
+                    if (!SemVer.TryParse(rel.GetProperty("tag_name").GetString(), out var v) || !(v > version)) continue;
+                    try { if ((await FromGitHubAsync(JsonDocument.Parse(rel.GetRawText()), limit.Token).ConfigureAwait(false))?.Commit == commit) return true; }
+                    catch (Exception) { newer = null; }   // (one that is newer and does not say its commit)
+                }
+                return newer;
+            }
+            catch (Exception) { return null; }
+        }
+
+        /// <summary>(0.6.4) whether a release's version is for a copy on channel with the launcher current: "testing" every one;
+        /// "prerelease" the final versions and the pre-releases of current's own version (0.6.4-rc.2: 0.6.4-rc.3 and 0.6.4, not
+        /// 0.6.5-rc.1: nobody is a tester of the next version without having chosen it); "stable" the final ones</summary>
+        public static bool Offered(SemVer v, string channel, SemVer current) =>
+            v != null && (!v.IsPreRelease || channel == "testing"
+                          || (channel == "prerelease" && current != null && v.Major == current.Major && v.Minor == current.Minor && v.Patch == current.Patch));
+
+        /// <summary>(0.6.4) without the API: github.com's latest release and, for a pre-release's launcher, its own release (its
+        /// address is known from its version): the newer of the two. So the API's limit never makes a tester's copy older.</summary>
+        static async Task<Release> FromPagesAsync(string channel, CancellationToken cancel, string repo)
+        {
+            var latest = await FromPageAsync(cancel, repo);
+            if (channel == "stable" || !Updater.IsPreRelease(Updater.Current)) return latest;
+            var own = await ByTagAsync("v" + Updater.Current, cancel, repo);
+            return own != null && (latest == null || own.Version > latest.Version) ? own : latest;
+        }
+
+        /// <summary>(0.6.4) this launcher's own release, read from github.com without the API; null when it is not published
+        /// (any more). Throws when GitHub cannot be reached.</summary>
+        public static Task<Release> OwnAsync(CancellationToken cancel = default) => ByTagAsync("v" + Updater.Current, cancel);
 
         static readonly Lazy<HttpClient> noRedirect = new Lazy<HttpClient>(() =>
         {
@@ -184,9 +250,9 @@ namespace OpenSmash.Core
         }
 
         /// <summary>(0.6.0) the latest release through github.com's pages, not the API</summary>
-        static async Task<Release> FromPageAsync(CancellationToken cancel)
+        static async Task<Release> FromPageAsync(CancellationToken cancel, string repo)
         {
-            string web = WebBase + "/" + Repo;
+            string web = WebBase + "/" + (repo ?? Repo);
             using var rq = new HttpRequestMessage(HttpMethod.Get, web + "/releases/latest");
             using var rs = await noRedirect.Value.SendAsync(rq, HttpCompletionOption.ResponseHeadersRead, cancel);
             int code = (int)rs.StatusCode;
@@ -196,6 +262,13 @@ namespace OpenSmash.Core
                 : (rs.Headers.Location.IsAbsoluteUri ? rs.Headers.Location.AbsoluteUri : new Uri(new Uri(web + "/"), rs.Headers.Location).AbsoluteUri);
             string tag = TagOfRedirect(location);
             if (tag == null) return null;      // (no release yet)
+            return await ByTagAsync(tag, cancel, repo);
+        }
+
+        /// <summary>the release of a tag, through github.com's download address; null: no such release, or one without a manifest</summary>
+        public static async Task<Release> ByTagAsync(string tag, CancellationToken cancel = default, string repo = null)
+        {
+            string web = WebBase + "/" + (repo ?? Repo);
             string dl = web + "/releases/download/" + Uri.EscapeDataString(tag) + "/";
             byte[] json;
             try { json = await GetAsync(dl + ManifestName, cancel); }
@@ -248,6 +321,7 @@ namespace OpenSmash.Core
             Files(root, "launcher", r.Launcher, url);
             Files(root, "runtime", r.Runtime, url);
             if (root.TryGetProperty("icons", out var icons) && icons.ValueKind == JsonValueKind.Object) r.Icons = File1(icons, url);
+            if (root.TryGetProperty("source", out var source) && source.ValueKind == JsonValueKind.Object) r.Source = File1(source, url);
             return r;
         }
 

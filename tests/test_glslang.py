@@ -133,59 +133,22 @@ class OlderToolsetFallback(unittest.TestCase):
             self.assertEqual(dll.read_bytes(), b'existing translator')
 
 
-@unittest.skipUnless(sys.platform.startswith('linux'), 'Linux native Vulkan glslang tests')
-class LinuxVulkanGlslangTests(unittest.TestCase):
-    def test_glslang_so_compiles_hlsl_to_spirv(self):
-        import ctypes
-        import glslang_lib
-        if not glslang_lib.have():
-            self.skipTest('deps/glslang is not unpacked')
-        with tempfile.TemporaryDirectory(prefix='glslang_linux_') as d:
-            so = os.path.join(d, glslang_lib.SO_NAME)
-            self.assertTrue(glslang_lib.build(so, log=lambda *_: None))
-            lib = ctypes.CDLL(so)
-            lib.ssbu_glslang_version.restype = ctypes.c_uint32
-            ver = lib.ssbu_glslang_version()
-            self.assertGreaterEqual(ver >> 24, 1)
-            self.assertNotEqual(ver & 0xFFFFFF, 0)
-            lib.ssbu_hlsl_to_spirv.argtypes = [
-                ctypes.c_int, ctypes.c_char_p,
-                ctypes.POINTER(ctypes.POINTER(ctypes.c_uint32)),
-                ctypes.POINTER(ctypes.c_size_t),
-                ctypes.c_char_p, ctypes.c_size_t,
-            ]
-            lib.ssbu_hlsl_to_spirv.restype = ctypes.c_int
-            lib.ssbu_spirv_free.argtypes = [ctypes.POINTER(ctypes.c_uint32)]
-            for stage, hlsl in (
-                (0, b'float4 main(float4 p : POSITION) : SV_Position { return p; }\n'),
-                (1, b'float4 main() : SV_Target0 { return float4(1, 0, 0, 1); }\n'),
-            ):
-                words = ctypes.POINTER(ctypes.c_uint32)()
-                count = ctypes.c_size_t(0)
-                log = ctypes.create_string_buffer(1024)
-                ok = lib.ssbu_hlsl_to_spirv(stage, hlsl, ctypes.byref(words), ctypes.byref(count), log, 1024)
-                try:
-                    self.assertEqual(ok, 1, log.value.decode('utf-8', 'replace'))
-                    self.assertGreater(count.value, 16)
-                    self.assertEqual(words[0], 0x07230203)
-                finally:
-                    if words:
-                        lib.ssbu_spirv_free(words)
-
-    def test_shaderaot_spirv_version_and_expected(self):
-        import glslang_lib
+@unittest.skipUnless(sys.platform.startswith('linux'), 'Linux only')
+class LinuxTests(unittest.TestCase):
+    def test_the_tool_has_its_translator_inside(self):
+        """No library beside the tool: it names the shader files by the translator linked into it, as tools/shader_aot.py asks for them."""
         import shader_aot
-        if not glslang_lib.have():
-            self.skipTest('deps/glslang is not unpacked')
+        sys.path.insert(0, str(ROOT / 'tools' / 'linux'))
+        import toolchain
+        if not os.path.isfile(os.path.join(toolchain.VKD3D_BUILD, 'linux', 'libvkd3d-shader.a')):
+            self.skipTest('no vkd3d-shader (tools/linux/build_vkd3d.py)')
         with tempfile.TemporaryDirectory(prefix='shaderaot_vk_') as d:
             exe = os.path.join(d, 'shaderaot')
             shader_aot.build_tool(exe)
+            self.assertEqual(os.listdir(d), ['shaderaot'])
             name = shader_aot.spirv_names(exe, log=lambda *_: None)
-            self.assertIsNotNone(name)
-            self.assertRegex(name, r'^g\d+\.[0-9a-f]{8}$')
-            expected = shader_aot.spirv_expected(str(ROOT))
-            if expected:
-                self.assertRegex(expected, r'^g\d+\.[0-9a-f]{8}$')
+            self.assertRegex(name or '', r'^g\d+\.[0-9a-f]{8}$')
+            self.assertEqual(int(name[-8:-6], 16), int(shader_aot.translator_version()))
 
     def test_renderer_header_linux_defaults_to_auto(self):
         import shutil

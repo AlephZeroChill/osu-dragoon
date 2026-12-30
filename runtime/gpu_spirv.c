@@ -9,6 +9,10 @@
 #include "gpu_spirv.h"
 
 #ifdef SSBU_HAVE_VKD3D
+#ifndef _WIN32
+#define COBJMACROS
+#include <windows.h>   /* (before vkd3d's own HRESULT) */
+#endif
 #include <vkd3d_types.h>
 #undef VKD3D_IMPORT
 #define VKD3D_IMPORT   /* (a static library: tools/vkd3d_lib.py) */
@@ -111,17 +115,10 @@ int spirv_from_dxbc(const void *dxbc, size_t size, int stage, SpirvCode *out, ch
 }
 #endif
 
-/* ---- glslang (ssbu_glslang.dll / libssbu_glslang.so) -------------------------------------- */
-#if defined(_WIN32) || defined(__linux__)
+/* ---- glslang (ssbu_glslang.dll) ---------------------------------------------------------- */
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#else
-#include <dlfcn.h>
-#include <limits.h>
-#include <pthread.h>
-#include <unistd.h>
-#endif
 
 typedef int (*HlslToSpirv)(int stage, const char *hlsl, unsigned **words, size_t *count, char *log, size_t log_size);
 typedef void (*SpirvWordsFree)(unsigned *words);
@@ -129,8 +126,6 @@ static HlslToSpirv glslang_compile;
 static SpirvWordsFree glslang_free;
 static unsigned glslang_version;
 static char glslang_why[300];
-
-#ifdef _WIN32
 static INIT_ONCE glslang_once = INIT_ONCE_STATIC_INIT;
 
 /* The DLL beside the program (not one found elsewhere on the search path). */
@@ -161,48 +156,8 @@ static BOOL CALLBACK glslang_load(PINIT_ONCE once, PVOID arg, PVOID *ctx) {
     return TRUE;
 }
 
-static void glslang_ensure(void) { InitOnceExecuteOnce(&glslang_once, glslang_load, NULL, NULL); }
-#else
-static pthread_once_t glslang_once = PTHREAD_ONCE_INIT;
-
-/* libssbu_glslang.so beside the program (or in lib/ beside it). */
-static void glslang_load(void) {
-    char exe[PATH_MAX], path[PATH_MAX + 64];
-    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
-    if (n <= 0) { snprintf(glslang_why, sizeof glslang_why, "the program's folder is unknown"); return; }
-    exe[n] = 0;
-    char *slash = strrchr(exe, '/');
-    if (slash) *slash = 0;
-    else { exe[0] = '.'; exe[1] = 0; }
-    snprintf(path, sizeof path, "%s/libssbu_glslang.so", exe);
-    void *m = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (!m) {
-        char libpath[PATH_MAX + 64];
-        snprintf(libpath, sizeof libpath, "%s/lib/libssbu_glslang.so", exe);
-        m = dlopen(libpath, RTLD_NOW | RTLD_LOCAL);
-    }
-    if (!m) {
-        const char *e = dlerror();
-        snprintf(glslang_why, sizeof glslang_why, "no libssbu_glslang.so beside the program (tools/glslang_lib.py makes it%s%s)",
-                 e ? ": " : "", e ? e : "");
-        return;
-    }
-    glslang_compile = (HlslToSpirv)dlsym(m, "ssbu_hlsl_to_spirv");
-    glslang_free = (SpirvWordsFree)dlsym(m, "ssbu_spirv_free");
-    if (!glslang_compile || !glslang_free) {
-        glslang_compile = NULL;
-        snprintf(glslang_why, sizeof glslang_why, "libssbu_glslang.so is not this program's (its functions are missing)");
-        return;
-    }
-    unsigned (*version)(void) = (unsigned (*)(void))dlsym(m, "ssbu_glslang_version");
-    if (version) glslang_version = version();
-}
-
-static void glslang_ensure(void) { pthread_once(&glslang_once, glslang_load); }
-#endif
-
 int spirv_have_glslang(char *err, size_t err_size) {
-    glslang_ensure();
+    InitOnceExecuteOnce(&glslang_once, glslang_load, NULL, NULL);
     if (!glslang_compile && err_size) snprintf(err, err_size, "%s", glslang_why);
     return glslang_compile != NULL;
 }
@@ -220,7 +175,7 @@ int spirv_from_hlsl(const char *hlsl, int stage, SpirvCode *out, char *err, size
         if (err_size && !*err) snprintf(err, err_size, "glslang made no SPIR-V");
         return 0;
     }
-    /* (copied: the library may have a C runtime of its own, so its memory is given back to it) */
+    /* (copied: the DLL has a C runtime of its own, so its memory is given back to it) */
     if (!(out->code = malloc(count * 4))) {
         glslang_free(words);
         if (err_size) snprintf(err, err_size, "out of memory");
@@ -231,9 +186,139 @@ int spirv_from_hlsl(const char *hlsl, int stage, SpirvCode *out, char *err, size
     glslang_free(words);
     return 1;
 }
+#elif defined(SSBU_OWN_SPIRV)
+/* Linux: tools/glslang_shim.c's own translator (hlsl_spirv.h, which knows gpu_shader.c's dialect: all of the game's
+ * 65,234 programs) is linked in, without glslang. A program it doesn't know - a mod's, say - goes the long way through
+ * vkd3d-shader: HLSL to DXBC, DXBC to SPIR-V (SSBU_HLSL=vkd3d: every program, to test it). */
+#include <windows.h>
+#include <d3dcompiler.h>
+#include <stdint.h>
+int ssbu_hlsl_to_spirv(int stage, const char *hlsl, uint32_t **words, size_t *count, char *log, size_t log_size);
+unsigned ssbu_glslang_version(void);
+
+int spirv_have_glslang(char *err, size_t err_size) { (void)err; (void)err_size; return 1; }
+unsigned spirv_glslang_version(void) { return ssbu_glslang_version(); }
+
+static int spirv_the_long_way(const char *hlsl, int stage, SpirvCode *out, char *err, size_t err_size) {
+    /* (vkd3d-shader's HLSL has no isnan, which the compute programs ask: said by the bits, which no optimiser takes away) */
+    static const char isnan_[] = "bool isnan(float x) { return (asuint(x) & 0x7fffffffu) > 0x7f800000u; }\n";
+    ID3DBlob *code = NULL, *errors = NULL;
+    char *with = NULL;
+    if (strstr(hlsl, "isnan(")) {
+        size_t n = strlen(hlsl);
+        if (!(with = malloc(sizeof isnan_ + n))) return 0;
+        memcpy(with, isnan_, sizeof isnan_ - 1);
+        memcpy(with + sizeof isnan_ - 1, hlsl, n + 1);
+        hlsl = with;
+    }
+    HRESULT hr = D3DCompile(hlsl, strlen(hlsl), NULL, NULL, NULL, "main", stage == 0 ? "vs_5_0" : stage == 1 ? "ps_5_0" : "cs_5_0", 0, 0, &code, &errors);
+    int ok = 0;
+    if (SUCCEEDED(hr) && code) ok = spirv_from_dxbc(ID3D10Blob_GetBufferPointer(code), ID3D10Blob_GetBufferSize(code), stage, out, err, err_size);
+    else if (err_size) snprintf(err, err_size, "vkd3d-shader: %s", errors ? (const char *)ID3D10Blob_GetBufferPointer(errors) : "no code");
+    if (code) ID3D10Blob_Release(code);
+    if (errors) ID3D10Blob_Release(errors);
+    free(with);
+    return ok;
+}
+
+/* gpu_shader.c's vertex programs whose attributes the card fetches (shader_vertex_input) read them as a block of uint4 at
+ * binding 31, which this makes the inputs they are: attribute n at Location n, each read of the block one of that input. A
+ * read it does not expect: 0 (the program is not made). Done here, not in hlsl_spirv.h, which Windows' prebuilt DLL is made
+ * from (glslang_lib.py prebuilt_key). */
+static int spirv_vertex_inputs(uint32_t **words, size_t *count) {
+    enum { DECORATE = 71, ENTRY = 15, NAME = 5, CONSTANT = 43, TYPE_INT = 21, TYPE_VECTOR = 23, VARIABLE = 59, CHAIN = 65, INBOUNDS = 66, FUNCTION = 54 };
+    uint32_t *w = *words, var = 0, uint_ = 0, uint4_ = 0, used = 0, bound = w[3];
+    size_t n = *count, entry = 0, types = 0;
+    for (size_t i = 5; i < n; i += w[i] >> 16) {
+        if (!(w[i] >> 16) || i + (w[i] >> 16) > n) return 0;
+        if ((w[i] & 0xFFFF) == DECORATE && w[i + 2] == 33 && w[i + 3] == 31) var = w[i + 1];
+    }
+    if (!var) return 1;   /* (a program without attributes) */
+    uint32_t *value = calloc(bound, sizeof *value);   /* (a constant's value + 1) */
+    if (!value) return 0;
+    for (size_t i = 5; i < n; i += w[i] >> 16) {
+        uint32_t op = w[i] & 0xFFFF;
+        if (op == ENTRY) entry = i;
+        else if (op == TYPE_INT && w[i + 2] == 32 && !w[i + 3]) uint_ = w[i + 1];
+        else if (op == TYPE_VECTOR && uint_ && w[i + 2] == uint_ && w[i + 3] == 4) uint4_ = w[i + 1];
+        else if (op == CONSTANT && w[i + 2] < bound) value[w[i + 2]] = w[i + 3] + 1;
+        else if (op == FUNCTION && !types) types = i;
+        else if (op == CHAIN || op == INBOUNDS) {
+            if (w[i + 3] != var) continue;
+            uint32_t len = w[i] >> 16, k = len == 7 || len == 8 ? value[w[i + 6]] : 0;   /* (block's member, struct's member, element, component) */
+            if (!k || k > 32) { free(value); return 0; }
+            used |= 1u << (k - 1);
+        }
+    }
+    size_t extra = 32 * (1 + 4 + 4) + 8;
+    uint32_t *o = entry && types && uint4_ ? malloc((n + extra) * 4) : NULL;
+    if (!o) { free(value); return 0; }
+    /* new ids: an input for each attribute, the pointers to a uint4 and to a uint of the inputs */
+    uint32_t in[32], ptr4 = bound, ptr1 = bound + 1, next = bound + 2;
+    for (uint32_t k = 0; k < 32; k++) in[k] = used >> k & 1 ? next++ : 0;
+    size_t m = 5;
+    memcpy(o, w, 20);
+    o[3] = next;
+    int decorated = 0;
+    for (size_t i = 5; i < n;) {
+        uint32_t op = w[i] & 0xFFFF, len = w[i] >> 16;
+        size_t at = i;
+        i += len;
+        if (op == DECORATE && !decorated++)
+            for (uint32_t k = 0; k < 32; k++)
+                if (in[k]) { o[m++] = 4u << 16 | DECORATE; o[m++] = in[k]; o[m++] = 30; o[m++] = k; }
+        if (at == types) {
+            o[m++] = 4u << 16 | 32; o[m++] = ptr4; o[m++] = 1; o[m++] = uint4_;
+            o[m++] = 4u << 16 | 32; o[m++] = ptr1; o[m++] = 1; o[m++] = uint_;
+            for (uint32_t k = 0; k < 32; k++) if (in[k]) { o[m++] = 4u << 16 | VARIABLE; o[m++] = ptr4; o[m++] = in[k]; o[m++] = 1; }
+        }
+        if ((op == DECORATE || op == NAME) && w[at + 1] == var) continue;
+        if (op == VARIABLE && w[at + 2] == var) continue;
+        if ((op == CHAIN || op == INBOUNDS) && w[at + 3] == var) {
+            o[m++] = (len - 3) << 16 | op; o[m++] = len == 8 ? ptr1 : ptr4; o[m++] = w[at + 2]; o[m++] = in[value[w[at + 6]] - 1];
+            if (len == 8) o[m++] = w[at + 7];
+            continue;
+        }
+        memcpy(o + m, w + at, len * 4);
+        size_t head = m;
+        m += len;
+        if (op == ENTRY) for (uint32_t k = 0; k < 32; k++) if (in[k]) { o[m++] = in[k]; o[head] += 1u << 16; }
+    }
+    free(value);
+    free(w);
+    *words = o;
+    *count = m;
+    return 1;
+}
+
+int spirv_from_hlsl(const char *hlsl, int stage, SpirvCode *out, char *err, size_t err_size) {
+    static int by = -1;
+    if (by < 0) { const char *e = getenv("SSBU_HLSL"); by = e && !strcmp(e, "vkd3d") ? 2 : e && !strcmp(e, "own") ? 1 : 0; }
+    uint32_t *words = NULL;
+    size_t count = 0;
+    char why[300] = "";
+    out->code = NULL;
+    out->size = 0;
+    if (by != 2) {
+        if (ssbu_hlsl_to_spirv(stage, hlsl, &words, &count, why, sizeof why) && words && count) {
+            if (stage == 0 && strstr(hlsl, "cbuffer VertexInputs") && !spirv_vertex_inputs(&words, &count)) {
+                free(words);
+                if (err_size) snprintf(err, err_size, "its vertex inputs");
+                return 0;
+            }
+            out->code = (void *)words;
+            out->size = count * 4;
+            return 1;
+        }
+        free(words);
+        if (err_size) snprintf(err, err_size, "%s", why);
+        if (by == 1) return 0;
+    }
+    return spirv_the_long_way(hlsl, stage, out, err, err_size);
+}
 #else
 int spirv_have_glslang(char *err, size_t err_size) {
-    if (err_size) snprintf(err, err_size, "glslang's library is not built for this system");
+    if (err_size) snprintf(err, err_size, "glslang's library is made for Windows only");
     return 0;
 }
 

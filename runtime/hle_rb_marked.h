@@ -24,6 +24,7 @@
 #define MK_STEP 4096u                                   /* entries committed at once: 1 MB */
 #define MK_SPAN (1u << (32 - RT_MARK_SHIFT))           /* entries of address space: 4 GB a state */
 #define MK_NONE 0xFFFFFFFFu
+_Static_assert(sizeof ((Chunk *)0)->bnoted == MK_BLOCKS / 8 && sizeof ((Chunk *)0)->taken == MK_BLOCKS / 8, "a bit for each block");
 
 static struct { long long saves, marked, changed, early, early_marked, early_changed, early_late, looks, look_marked, look_same; double save_ms, early_ms, passes_ms, look_ms; } mk_sum;
 static struct { u32 marked, changed; } mk_last;
@@ -226,7 +227,7 @@ void rb_early_pass(int look) {
 }
 
 /* ---- the records ----
- * `noted` says which blocks have an entry in the record being filled. It counts for that one only: mk_epoch goes up with each,
+ * `bnoted` says which blocks have an entry in the record being filled. It counts for that one only: mk_epoch goes up with each,
  * and a piece's bits are cleared when it is first looked at again. */
 static SRWLOCK mk_lock = SRWLOCK_INIT;
 /* Room for the record's entries up to `to`. */
@@ -255,7 +256,7 @@ static void mk_trim(Undo *u, u32 keep) {
 
 typedef struct MkPiece {
     volatile LONG pass;     /* the last pass that has it in a list */
-    u32 epoch;              /* the record that its `noted` is for */
+    u32 epoch;              /* the record that its `bnoted` is for */
     volatile u8 spill;      /* the block before it was marked: the first RT_MARK_BEYOND bytes of this one can have been written */
     u8 unused[7];
 } MkPiece;
@@ -279,14 +280,14 @@ static int mk_note(Undo *u, Chunk *c, u32 b, Mk *w) {
     if (!u) return 1;
     const u32 at = (u32)(((u64)(uintptr_t)c->base - RT_MARKED) >> RT_MARK_SHIFT) + b, page = b / MK_PER_PAGE;
     MkPiece *p = &mk_piece[at / MK_PIECE];
-    if (p->epoch != mk_epoch) { memset(c->noted + b / MK_PIECE * (MK_PIECE / 64), 0, MK_PIECE / 8); p->epoch = mk_epoch; }
-    if (c->noted[b >> 6] >> (b & 63) & 1 || c->pushed[page >> 6] >> (page & 63) & 1) return 1;
+    if (p->epoch != mk_epoch) { memset(c->bnoted + b / MK_PIECE * (MK_PIECE / 64), 0, MK_PIECE / 8); p->epoch = mk_epoch; }
+    if (c->bnoted[b >> 6] >> (b & 63) & 1 || c->pushed[page >> 6] >> (page & 63) & 1) return 1;
     if (w->from == w->end) {
         w->end = (u32)InterlockedAdd((volatile LONG *)&u->bn, MK_BATCH);
         w->from = w->end - MK_BATCH;
         if (!mk_room(u, w->end)) { InterlockedAdd((volatile LONG *)&u->bn, -(LONG)MK_BATCH); w->from = w->end = 0; return 0; }
     }
-    c->noted[b >> 6] |= 1ull << (b & 63);
+    c->bnoted[b >> 6] |= 1ull << (b & 63);
     u->bat[w->from] = at;
     memcpy(u->bdata + ((size_t)w->from << RT_MARK_SHIFT), c->copy + ((size_t)b << RT_MARK_SHIFT), RT_MARK_BLOCK);
     w->from++;
@@ -294,7 +295,7 @@ static int mk_note(Undo *u, Chunk *c, u32 b, Mk *w) {
 }
 /* Whether the record has block b. */
 static int mk_noted(const Chunk *c, u32 at) {
-    return mk_piece[at / MK_PIECE].epoch == mk_epoch && c->noted[at % MK_BLOCKS / 64] >> (at & 63) & 1;
+    return mk_piece[at / MK_PIECE].epoch == mk_epoch && c->bnoted[at % MK_BLOCKS / 64] >> (at & 63) & 1;
 }
 static void mk_note_end(Undo *u, u32 from, u32 end) { for (; from < end; from++) u->bat[from] = MK_NONE; }
 
@@ -623,7 +624,7 @@ static void mk_lead(void) {
 }
 
 /* A record's blocks go to the shadow, and to memory at once if no page came or went; else they are marked. From the oldest state
- * wanted to the newest: of a block that several have, the oldest counts (its bit in `noted`, which no save needs any more). */
+ * wanted to the newest: of a block that several have, the oldest counts (its bit in `bnoted`, which no save needs any more). */
 static const Undo *mk_record;
 static int mk_several, mk_direct;
 /* The record stays as it is: its state is the newest from now on, and the shadow ahead of it, as after an early pass. So only
@@ -660,13 +661,13 @@ static void mk_record_part(u32 item, Mk *w) {
         const u64 bit = 1ull << (b & 63);
         const u8 *was = u->bdata + ((size_t)i << RT_MARK_SHIFT);
         u8 *now = c->base + ((size_t)b << RT_MARK_SHIFT);
-        if (mk_several && __atomic_fetch_or(&c->noted[b >> 6], bit, __ATOMIC_RELAXED) & bit) continue;
+        if (mk_several && __atomic_fetch_or(&c->bnoted[b >> 6], bit, __ATOMIC_RELAXED) & bit) continue;
         memcpy(c->copy + ((size_t)b << RT_MARK_SHIFT), was, RT_MARK_BLOCK);
         if (mk_direct && is_present(c, b / MK_PER_PAGE) && !(mk_later && is_gpu_page(now))) memcpy(now, was, RT_MARK_BLOCK);
         else __atomic_store_n(&rt_marks[at], 1, __ATOMIC_RELEASE);
     }
 }
-static void mk_none_noted(u32 i, Mk *w) { (void)w; memset(chunk_map[chunk_ids[i]]->noted, 0, MK_BLOCKS / 8); }
+static void mk_none_noted(u32 i, Mk *w) { (void)w; memset(chunk_map[chunk_ids[i]]->bnoted, 0, MK_BLOCKS / 8); }
 static void mk_records(int oldest, int newest) {
     int used = 0;
     for (int a = newest; a <= oldest; a++) used += slot_undo(a)->bn != 0;
@@ -695,18 +696,20 @@ static void mk_layout(int to_shadow) {
     if (!n && !kernel_rb_map_changed) return;
     kernel_rb_map_changed = 0;
     const u64 sig = kmap(guest, &ng);
-    if (n > RB_CHANGES || (sig != kmap_sig && !n)) {
+    if (n > RB_CHANGES) for (u32 i = 0; i < nchunks; i++) memset(chunk_map[chunk_ids[i]]->away, 0, sizeof chunk_map[0]->away);
+    if ((n > RB_CHANGES && (rb_mem_wide || !ovf_on())) || (sig != kmap_sig && !n)) {
+        for (u32 i = 0; i < nchunks; i++) memset(chunk_map[chunk_ids[i]]->away, 0, sizeof chunk_map[0]->away);
         settle_all(to_shadow);
         mstat.whole = 1;
-        for (u32 i = 0; i < nchunks; i++) memset(chunk_map[chunk_ids[i]]->away, 0, sizeof chunk_map[0]->away);
     }
     else {
-        for (LONG i = 0; i < n; i++) mk_away(rb_mem_changed[i][0], rb_mem_changed[i][1], 0);
-        for (LONG i = 0; i < n; i++)
+        if (n > RB_CHANGES) settle_overflow(to_shadow);
+        for (LONG i = 0; i < n && i < RB_CHANGES; i++) mk_away(rb_mem_changed[i][0], rb_mem_changed[i][1], 0);
+        for (LONG i = 0; i < n && i < RB_CHANGES; i++)
             settle_range((u8 *)(uintptr_t)(rb_mem_changed[i][0] & ~0xFFFull), (u8 *)(uintptr_t)((rb_mem_changed[i][0] + rb_mem_changed[i][1] + 0xFFF) & ~0xFFFull), to_shadow);
         if (to_shadow) kmap_sig = sig;
     }
-    rb_mem_nchanged = 0;
+    mem_changes_clear();
 }
 
 /* host: what else a state holds. */
@@ -763,7 +766,7 @@ static int mk_load(int beside, u64 gmark, int age, void (*const *host)(void *), 
         mk_direct = 1;
         mk_new = !mk_kept;
         mk_later = mk_several = 0;
-        if (with < 0) { mk_epoch++; mk_noted_in = NULL; }   /* (`noted` says nothing; invalidate stale pointer) */
+        if (with < 0) { mk_epoch++; mk_noted_in = NULL; }   /* (`bnoted` says nothing; invalidate stale pointer) */
         mk_shares();
         if (with >= 0) { mk_record = slot_undo(with); mk_first(mk_kept ? mk_kept_part : mk_record_part, (mk_record->bn + MK_BATCH - 1) / MK_BATCH); }
         mk_with(host, nhost, arg);

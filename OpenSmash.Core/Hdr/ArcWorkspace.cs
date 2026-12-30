@@ -6,7 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
-using OpenSmash.Core.GameFiles;
+using OpenSmash.Core.GameImport;
 
 namespace OpenSmash.Core.Hdr
 {

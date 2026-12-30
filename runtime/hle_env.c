@@ -35,6 +35,7 @@ HLE(_ZN2nn2oe25TryPopNotificationMessageEPj) { c->x[0] = 0; }       /* no messag
  * auto or missing: the system's), else the system's display language - Windows' user interface
  * language (not its regional format), or LANG / LC_ALL elsewhere. Asked once; logged once. */
 static u64 desired_code;
+static const char *desired_name;      /* desired_code, as the text it is */
 static const char *chosen_language;   /* the pick when SSBU_LANGUAGE or display.ini named a language the game has */
 static BOOL CALLBACK find_language(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once; (void)param; (void)ctx;
@@ -65,6 +66,7 @@ static BOOL CALLBACK find_language(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     fprintf(stderr, "[env] the game's language: %s (from %s, \"%s\")\n", pick, from, name);
     if (chosen && language_known(name)) chosen_language = pick;   /* (a typo is not a choice: the save keeps its own) */
     desired_code = v;
+    desired_name = pick;
     return TRUE;
 }
 /* (asked by the game's thread and by the save's reader: worked out once, InitOnce) */
@@ -81,10 +83,22 @@ int save_language_wanted(const char **code) {
     if (code) *code = chosen_language;
     return chosen_language ? language_save_value(chosen_language) : -1;
 }
+/* (hle_fs.c) The text language a save the game makes now will hold: that of the language the game is given. */
+int save_language_new(const char **code) {
+    desired_language();
+    *code = desired_name;
+    return language_save_value(desired_name);
+}
 HLE(_ZN2nn2oe18GetDesiredLanguageEv) { c->x[0] = desired_language(); }   /* a LanguageCode, by value */
 HLE(_ZN2nn2oe25GetProgramTotalActiveTimeEv) { c->x[0] = rt_now_ns(); }
 HLE(_ZN2nn2oe24GetExpectedVolumeBalanceEPfS1_) { *PW(f32, c->x[0]) = 1.0f; *PW(f32, c->x[1]) = 1.0f; }
-HLE(_ZN2nn2oe28RequestToRelaunchApplicationEv) { rt_fatal("the game asked to be relaunched"); }
+/* Options > Language, once a language is picked: the game saves it and asks the console to start it again (0.6.4-rc.4: a player's
+ * choice there was shown and sent as a crash). As the settings menu's restart: the save is written by now. */
+HLE(_ZN2nn2oe28RequestToRelaunchApplicationEv) {
+    fprintf(stderr, "[env] the game asks to be started again (its Options > Language does)\n");
+    settings_restart();
+    rt_fatal("the game asked to be started again, and that did not work: start it again yourself, nothing is lost");
+}
 /* Requests that only matter to the console's system software. */
 HLE(_ZN2nn2oe15SetCpuBoostModeENS0_12CpuBoostModeE) { (void)c; }
 HLE(_ZN2nn2oe16DisableRecordingEv) { (void)c; }
@@ -393,15 +407,21 @@ HLE(_ZN2nn3nsd9ResolveExEPNS0_4FqdnERKS1_) { memcpy(G2W(c->x[0], 256), P(void, c
 void watchdog_pause(int on);   /* debug_watchdog.c */
 void *gfx_window_handle(void);
 void menu_toast(const char *text);   /* gpu_menu.h */
+int menu_lobby_refused(void);
 static void error_dialog(u32 category, u32 number) {
     /* (2306: the game's online service - most often its login at the start, when the lobby's game server does not
      * answer. Players saw "Error Code: 2306-0103" as a box over the game at every start while offline play went on
      * fine (#195, a player's report 2026-11-11): a message at the bottom of the picture instead, the game not held.) */
+    if ((category == 2306 || category == 2124) && menu_lobby_refused()) return;   /* (2124-0300: no network. The lobby did answer: update, or sign in) */
     if (category == 2306) {
         char t[160];
         snprintf(t, sizeof t, "Online: the game server didn't answer (error %04u-%04u). Offline play works; online, check online_server.txt.",
                  category, number);
         menu_toast(t);
+        return;
+    }
+    if (category == 2214 && number == 101) {   /* (hle_offline.c: the video maker) */
+        menu_toast("Replays can't be turned into videos in OpenSmash yet.");
         return;
     }
 #ifdef _WIN32

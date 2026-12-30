@@ -11,7 +11,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
-using OpenSmash.Core.GameFiles;
+using OpenSmash.Core.GameImport;
 
 namespace OpenSmash.Core.Hdr
 {

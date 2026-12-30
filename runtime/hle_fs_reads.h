@@ -194,7 +194,7 @@ static int fr_fetch(void *kthread, HANDLE host, u64 at, u8 *buf, u32 size) {
 /* Guest memory [buf, buf + size) from what the system has in memory. 0: not all of it is there. */
 static int fr_memory(HANDLE host, u64 at, u8 *buf, u32 size) {
     int ok = 0;
-#ifdef __linux__
+#ifdef PREAD_NOW
     if (fr_test_slow(at, size)) return 0;
     pread_now = 1;
     ok = host ? pread_all(host, at, buf, size) : rom_read(at, buf, size);
@@ -282,6 +282,7 @@ static int fr_read(void *kthread, HANDLE host, u64 at, u8 *buf, u64 size, u64 en
         }
         if (fr_memory(host, at + done, buf + done, n)) memory++;
         else ok = fr_fetch(kthread, host, at + done, buf + done, n);
+        rt_wrote(H2G(buf + done), n);   /* (now: a save may come before the next piece) */
         done += n;
     }
     if (fr_fight()) {

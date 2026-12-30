@@ -109,13 +109,14 @@ namespace OpenSmash.Core
             File.WriteAllText(Path.Combine(root, "config", SettingFile), on ? "on\n" : "off\n");
         }
 
-        static bool IsShippedDragoon(string root)
+        /// <summary>the game in this folder is Dragoon's (dragoon.txt beside the program): what goes wrong in it is not for the
+        /// servers of OpenSmash-Ultimate, so nothing of it is sent there - no setup error, crash, test data or performance summary</summary>
+        public static bool Dragoon(string root)
         {
             if (string.IsNullOrEmpty(root)) return false;
             try
             {
-                return File.Exists(Path.Combine(root, "build", "shipped.txt"))
-                    || File.Exists(Path.Combine(root, "build-linux", "shipped.txt"));
+                return new[] { "build", "build-linux", "build-mac" }.Any(b => new[] { "dragoon.txt", "shipped.txt" }.Any(f => File.Exists(Path.Combine(root, b, f))));
             }
             catch (IOException) { return false; }
             catch (UnauthorizedAccessException) { return false; }
@@ -128,9 +129,9 @@ namespace OpenSmash.Core
         }
 
         /// <summary>reports go out: the switch, this setting, and the crash reports' setting (config/crash_reports.txt) all on.
-        /// Shipped Dragoon builds keep reports off by default so fork errors do not post to upstream's endpoint.</summary>
+        /// None from a Dragoon build, unless the switch is set to 1.</summary>
         public static bool Enabled(string root) =>
-            (!IsShippedDragoon(root) || ExplicitOn()) && SwitchOn() && SettingOn(root)
+            (!Dragoon(root) || ExplicitOn()) && SwitchOn() && SettingOn(root)
             && (string.IsNullOrEmpty(root) || !FileSaysOff(Path.Combine(root, "config", CrashSettingFile)));
 
         // ------------------------------------------------------------------ kind and code
@@ -198,7 +199,26 @@ namespace OpenSmash.Core
         /// <summary>CrashReport.Clean (the install's folder, the user's folder, user and PC names, tickets, signatures, internet
         /// and e-mail addresses), then anything that looks like a secret: JWTs, Supabase keys, "Bearer ...", key = value pairs
         /// whose name says key, token, secret, password or ticket, such values in an address</summary>
-        public static string Scrub(string t, string root = null)
+        // ("keys: D:\My folder\x" is no secret but a folder: hidden up to its first space, the rest of the player's folders stayed. It is
+        // left to BetaPaths' rule: at once here, or, pathsNext, by the caller, who cleans the whole text with it.)
+        static readonly Regex Secret = new Regex(@"\b([\w.-]*(key|token|secret|password|passwd|ticket|apikey|refresh)[\w.-]*)(\s*[=:]\s*)((""?)[^\s""]{6,}\5)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        static readonly Regex SecretName = new Regex(@"(?:key|token|secret|password|passwd|ticket|refresh)[\w.-]*\s*[=:]\s*(?=\S)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        static string Secrets(string t, bool pathsNext)
+        {
+            string r = Secret.Replace(t, m => m.Groups[4].Value is "prod.keys" or "title.keys" || BetaPaths.At(t, m.Groups[4].Index) ? m.Value : m.Groups[1].Value + m.Groups[3].Value + "<hidden>");
+            if (pathsNext || !SecretName.IsMatch(r)) return r;
+            string[] lines = r.Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string l = lines[i];
+                if (SecretName.Matches(l).Any(m => BetaPaths.At(l, m.Index + m.Length)))
+                    try { lines[i] = BetaPaths.Hide(l, 2000); } catch (Exception e) when (e is RegexMatchTimeoutException || e is TimeoutException) { lines[i] = BetaPaths.Hidden; }
+            }
+            return string.Join("\n", lines);
+        }
+
+        public static string Scrub(string t, string root = null, bool pathsNext = false)
         {
             if (string.IsNullOrEmpty(t)) return t ?? "";
             t = t.Replace("﻿", "").Replace("\0", "");
@@ -207,7 +227,7 @@ namespace OpenSmash.Core
             t = Regex.Replace(t, @"\bsb_(publishable|secret)_[A-Za-z0-9_-]{8,}", "<key>");
             t = Regex.Replace(t, @"\bgh[pousr]_[A-Za-z0-9]{20,}", "<key>");
             t = Regex.Replace(t, @"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}", "Bearer <token>");
-            t = Regex.Replace(t, @"(?im)\b([\w.-]*(key|token|secret|password|passwd|ticket|apikey|refresh)[\w.-]*)(\s*[=:]\s*)(""?)[^\s""]{6,}\4", "$1$3<hidden>");
+            t = Secrets(t, pathsNext);
             t = Regex.Replace(t, @"(?i)([?&](token|key|ticket|state|code|refresh_token|access_token)=)[^&\s""]+", "$1<hidden>");
             // a Windows user folder the other rules did not know (another account's, a path written on another PC)
             t = Regex.Replace(t, @"(?i)\b([A-Z]:[\\/]+(Users|Documents and Settings)[\\/]+)[^\\/\r\n""'<>|:*?]+", "$1<user>");
@@ -296,7 +316,7 @@ namespace OpenSmash.Core
             sb.Append("launcher:  ").Append(Updater.Current.ToString()).Append(OperatingSystem.IsWindows() ? "" : " (shared launcher)").Append('\n');
             sb.Append("sources:   ").Append(commit ?? "not known").Append(string.IsNullOrEmpty(f.Root) ? "" : ", game " + (VersionInfo.Game(f.Root) is string g && g.Length > 0 ? g : "?")).Append('\n');
             sb.Append("build:     ").Append(BuildLine(f.Root)).Append('\n');
-            sb.Append("os:        ").Append(Os()).Append(", ").Append(Environment.ProcessorCount).Append(" threads, culture ").Append(CultureInfo.CurrentCulture.Name).Append('\n');
+            sb.Append("os:        ").Append(Os()).Append(", ").Append(Environment.ProcessorCount).Append(" threads, culture ").Append(Region.Own.Name).Append('\n');
             sb.Append("gpu:       ").Append(gpu ?? "not known").Append('\n');
             var files = LogFiles(f.Root, f.Logs);
             sb.Append("files:     ").Append(files.Count == 0 ? "none found" : string.Join(", ", files.Select(l => l.Name))).Append('\n');

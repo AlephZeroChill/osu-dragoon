@@ -83,6 +83,7 @@ static volatile int keep_pending;
 static u8 shown[sizeof queue.slots[0].buffer];
 static u32 shown_size;
 static u64 shown_mark;
+static int shown_cut;   /* (vi_slot_cut) */
 static int shown_slot = -1, shown_left;   /* (SSBU_LAT_TRACE: the slot shown, the pictures still queued behind it) */
 static int speed_mode, report_draws;   /* SSBU_SPEED (not 1), SSBU_SEQ: decided at start */
 
@@ -216,6 +217,10 @@ static int vi_slot_drawn(int slot) {
     u64 m = ready_mark[slot];
     return m && done >= m;
 }
+/* A rollback's load left out some of its drawing (gpu_queue.c gpu_queue_cut): it is not shown, and goes with the queue the load
+ * puts back a moment later. */
+int gpu_queue_was_cut(u64 mark);
+static int vi_slot_cut(int slot) { u64 m = ready_mark[slot]; return gpu_queue_was_cut(m ? m : queue.slots[slot].gpu_mark); }
 /* (vsync thread, at a refresh, before take_oldest) 1: the oldest queued buffer is not drawn yet - show nothing new now */
 /* On offline (no savestates, or outside a net fight: low_latency can release late enough that the card is still
  * drawing it), in an Online match (rb_online_match_now), for a few refreshes after a rollback's load (vi_rb_load),
@@ -244,13 +249,14 @@ static int vi_ready_skip(void) {
     u64 at = oldest >= 0 ? queue.slots[oldest].queued_at : 0;
     queue_unlock();
     if (oldest < 0) { int same_pass_now(void); return same_pass_now(); }   /* (one queued right now is not drawn yet) */
+    if (vi_slot_cut(oldest)) return 1;
     if (vi_slot_drawn(oldest)) return 0;
     LARGE_INTEGER f, q0, q; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&q0);
     for (;;) {
         if (vi_slot_drawn(oldest)) {
             QueryPerformanceCounter(&q);
             vi_ready_waited = q.QuadPart - q0.QuadPart;
-            return 0;
+            return vi_slot_cut(oldest);
         }
         if (rt_now_ns() - at > 50000000ull) {
             QueryPerformanceCounter(&q);
@@ -387,12 +393,12 @@ static void double_refresh(void) {   /* (vsync thread, at a refresh, before its 
         double_prev_late = 0;
         return;
     }
-    int newest = -1, let_go = 0, queued = 0;
+    int newest = -1, let_go = 0, queued = 0, cut = 0;
     queue_lock();
     if (!double_now) { double_turns = 0; double_now = 1; double_drained_at = 0; double_late = 0; double_prev_late = 1; }
-    for (int i = 0; i < SLOTS; i++) queued += queue.slots[i].state == QUEUED;
+    for (int i = 0; i < SLOTS; i++) { queued += queue.slots[i].state == QUEUED; cut |= queue.slots[i].state == QUEUED && vi_slot_cut(i); }
     for (int i = 0; i < SLOTS; i++)
-        if (queue.slots[i].state == QUEUED && (newest < 0 || queue.slots[i].queued_at > queue.slots[newest].queued_at) && vi_slot_drawn(i)) newest = i;
+        if (queue.slots[i].state == QUEUED && !vi_slot_cut(i) && (newest < 0 || queue.slots[i].queued_at > queue.slots[newest].queued_at) && vi_slot_drawn(i)) newest = i;
     if (newest >= 0)
         for (int i = 0; i < SLOTS; i++)
             if (queue.slots[i].state == QUEUED && queue.slots[i].queued_at < queue.slots[newest].queued_at) {
@@ -403,7 +409,8 @@ static void double_refresh(void) {   /* (vsync thread, at a refresh, before its 
     if (queued >= 2 && !let_go && now - double_drained_at >= DOUBLE_DRAIN_MS) { double_drain = 1; double_drained_at = now; double_drains++; }
     queue_unlock();
     if (let_go) { double_let_go += (u64)let_go; WakeAllConditionVariable(&queue.freed); kernel_signal_event(queue.buffer_event); }
-    if (newest < 0) {   /* (none queued, or not drawn yet) */
+    if (newest < 0 && cut) ;   /* (a rollback right now) */
+    else if (newest < 0) {   /* (none queued, or not drawn yet) */
         double_lates++;
         /* Count distinct late episodes rather than every empty refresh during a single stall (e.g. a
          * fight-start rollback save or shader/JIT hitch produces 6 consecutive empty refreshes, which
@@ -448,6 +455,7 @@ static int take_oldest_held(int hold) {
             memcpy(shown, queue.slots[oldest].buffer, shown_size);
         }
         shown_mark = queue.slots[oldest].gpu_mark;
+        shown_cut = vi_slot_cut(oldest);
         shown_slot = oldest; shown_left = 0;
         for (int i = 0; i < SLOTS; i++) shown_left += queue.slots[i].state == QUEUED;   /* (SSBU_LAT_TRACE: still queued behind it) */
     }
@@ -469,7 +477,7 @@ static void show_held(int hold) {   /* (hold: the buffer event is left to ll_rel
     double p0 = lat_tf ? lat_ms() : 0;
     extern volatile int gpu_lat_shown_known; extern volatile u32 gpu_lat_shown_tick;
     gpu_lat_shown_known = 0;
-    present_frame(shown, shown_size);
+    if (!shown_cut && !gpu_queue_was_cut(shown_mark)) present_frame(shown, shown_size);   /* (else half drawn: the picture before stays) */
     test_fight_presented();
     { void perf_frame_shown(void); perf_frame_shown(); }   /* (debug_perf_session.c: the session's summary) */
     if (lat_tf) lat_line("S %.3f %.3f %llu %lld %u %u %d %d %d\n", p0, lat_ms(), (unsigned long long)queue.frames, test_fight_frame,
@@ -1075,13 +1083,15 @@ static void transact(u32 code, In *in, Out *out, Cpu *c) {
         for (int i = 0; i < SLOTS; i++)
             if (queue.slots[i].has_buffer && queue.slots[i].state == FREE) { freemask |= 1ull << i; if (slot < 0) slot = i; }
         slot = vi_turn_pick(freemask, slot);   /* (in turn: see vi_last_dq) */
-        /* (round 4, SSBU_VI_DEQUEUE_WAIT_MS=<ms>, off unless set: with no free buffer the answer was "would block" at
+        /* (round 4, SSBU_VI_DEQUEUE_WAIT_MS=<ms>, 2 by default since OpenSmash runtime round 3, 0: off: with no free buffer the answer was "would block" at
          * once, and the buffer event stays signalled, so the game's main thread asked again some 3200 times a frame -
          * 8-9 ms of every frame at full speed on one core, measured by the rollback bench. With a wait, the call sleeps
          * here until a buffer comes free, at most that long, and only then says "would block": the same buffer at the
-         * same moment, the core left to the workers and the GPU's threads meanwhile.) */
+         * same moment, the core left to the workers and the GPU's threads meanwhile. OpenSmash runtime round 2, BF offline
+         * ABBA: the main thread's CPU 16.4 -> 3.6 ms a frame, frame times and late frames unchanged; two IDENTICAL stress
+         * pairs, -7..-10 ms of process CPU a frame in a rollback match.) */
         static int wait_ms = -1;
-        if (wait_ms < 0) { const char *e = getenv("SSBU_VI_DEQUEUE_WAIT_MS"); wait_ms = e && atoi(e) > 0 ? atoi(e) : 0; if (wait_ms > 20) wait_ms = 20; }
+        if (wait_ms < 0) { const char *e = getenv("SSBU_VI_DEQUEUE_WAIT_MS"); wait_ms = e && *e ? (atoi(e) > 0 ? atoi(e) : 0) : 2; if (wait_ms > 20) wait_ms = 20; }
         if (slot < 0 && wait_ms > 0) {
             extern void (*kernel_pace_hook)(int phase);
             if (kernel_pace_hook) kernel_pace_hook(2);   /* (the bench: the wait for the display begins here) */
@@ -1097,10 +1107,8 @@ static void transact(u32 code, In *in, Out *out, Cpu *c) {
             extern void (*kernel_pace_hook)(int phase);
             if (kernel_pace_hook) kernel_pace_hook(slot < 0 ? 2 : 3);
         }
-#if defined(_WIN32) || defined(__linux__)
         {   extern volatile LONG rb_vi_point; extern volatile LONG rb_fast;   /* (hle_rb_core.c rb_wait_point, called once this request is answered) */
             if (rb_fast <= 0) rb_vi_point = slot < 0 ? 2 : 1; }
-#endif
         if (slot < 0) {
             w32(out, 0xFFFFFFFF);
             w32(out, 0);

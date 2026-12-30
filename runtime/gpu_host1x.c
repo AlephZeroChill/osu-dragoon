@@ -493,7 +493,7 @@ static void vic_execute(Engine *e) {
             const u8 *u = p->u + (size_t)r * cw, *v = p->v + (size_t)r * cw;
             for (u32 x = 0; x < w / 2; x++) { d[2 * x] = u[x]; d[2 * x + 1] = v[x]; }
         }
-        rt_wrote(yg, (u64)pitch * h);   /* (again, now that they are: rt_marks.h) */
+        rt_wrote(yg, (u64)pitch * h);   /* (again, now that they are written: no save waits for this thread, rt_marks.h) */
         rt_wrote(uvg, (u64)pitch * (h / 2));
     } else if (format == 0x1F || format == 0x20 || format == 0x23) {   /* RGBA, BGRA, RGBX: BT.601, studio range */
         u32 pitch = (w * 4 + 255) & ~255u;

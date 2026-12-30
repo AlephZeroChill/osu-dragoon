@@ -87,10 +87,11 @@ class Start(unittest.TestCase):
         self.assertEqual(os.listdir(self.home), ['thesis.txt'])
 
     def test_a_launcher_was_used_before(self):
-        """The launcher keeps the fighters' pictures and the licences there, wherever OpenSmash itself is."""
-        for name in 'fighter-icons', 'licenses':
+        """The launcher keeps the fighters' pictures and more there, wherever OpenSmash itself is."""
+        for name in 'fighter-icons', 'licenses', 'menu-sounds', 'beta':
             os.makedirs(os.path.join(self.home, name))
         pathlib.Path(self.home, 'fighter-icons', 'mario.png').write_text('picture')
+        pathlib.Path(self.home, 'project_folder.txt').write_text('/games/smash')
         self.start.install(self.package('one', {'a.py': 'a'}), self.home)
         self.assertEqual((self.read('a.py'), self.read('fighter-icons/mario.png')), ('a', 'picture'))
 

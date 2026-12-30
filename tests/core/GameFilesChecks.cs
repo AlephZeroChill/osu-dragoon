@@ -4,8 +4,9 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using OpenSmash.Core;
-using OpenSmash.Core.GameFiles;
+using OpenSmash.Core.GameImport;
 
 static class GameFilesChecks
 {
@@ -74,6 +75,22 @@ static class GameFilesChecks
         check(With("").Any(l => l.Contains("there already")) && names.All(n => File.Exists(Path.Combine(fonts, n))) && !File.Exists(fonts + ".none"), "fonts: they stay when the firmware is gone");
     }
 
+    static uint Crc(byte[] data)   // (written out by the definition, bit by bit from the highest: not as the launcher has it)
+    {
+        static uint Turned(uint v, int bits) { uint r = 0; for (int i = 0; i < bits; i++) r |= (v >> i & 1) << (bits - 1 - i); return r; }
+        uint crc = 0xFFFFFFFF;
+        foreach (byte b in data)
+        {
+            crc ^= Turned(b, 8) << 24;
+            for (int i = 0; i < 8; i++) crc = (crc & 0x80000000) != 0 ? crc << 1 ^ 0x04C11DB7 : crc << 1;
+        }
+        return Turned(~crc, 32);
+    }
+
+    /// <summary>the first line of a romfs.crypt, as tools/nca.py write_crypt and runtime/hle_fs.c rom_crypt_open have it</summary>
+    static bool Headed(string[] lines) => lines[0] == "#romfs.crypt\t" + (lines.Length - 1) + "\t"
+        + Crc(Encoding.UTF8.GetBytes(string.Concat(lines.Skip(1).Select(l => l[(l.IndexOf('\t') + 1)..] + "\n")))).ToString("x8");
+
     static byte[] Whole(string cfg) { using var image = new RomfsImage(cfg); return Images.Read(image, 0, image.Size); }
 
     static void Setup(Action<bool, string> check, string root)
@@ -93,6 +110,21 @@ static class GameFilesChecks
         var saved = GameSetup.SavedFolders(home);
         check(saved["game"] == game && saved["keys"] == keys && !saved.ContainsKey("firmware"), "setup: the folders for the next time");
         check(!File.ReadAllText(Path.Combine(home, "build", "logs", "installer_window.log")).Contains("header_key"), "setup: no key is ever written down");
+
+        // romfs.crypt: its first line fits (the game refuses the data otherwise), and what 0.6.4's tools wrote for the same file goes
+        string crypt = Path.Combine(modules, "romfs.crypt"), update = Path.Combine(game, "Update.nsp");
+        string[] wrote = File.ReadAllLines(crypt);
+        check(Headed(wrote) && wrote.Count(l => l.Split('\t')[1] == "=" && l.StartsWith(update + "\t")) > 3, "setup: romfs.crypt has its sum, and samples of the update");
+        check(GameSource.Missing(home).Count == 0 && GameSource.Fits(home, update, update) == "", "setup: the samples are the update's own bytes");
+        var old = wrote.Skip(1).Append(update + "\t=\t0\t16\t00000000").Append(update + "\t0\t99999999\t7\t" + new string('0', 32) + "\t" + new string('0', 16)).Append("elsewhere.nsp" + wrote.First(l => l.Split('\t').Length == 6)[wrote.First(l => l.Split('\t').Length == 6).IndexOf('\t')..]).ToArray();
+        File.WriteAllLines(crypt, old.Prepend("#romfs.crypt\t1\t00000000"));
+        File.SetLastWriteTimeUtc(update, DateTime.UtcNow.AddMinutes(-9));
+        SetUp(home, game, keys);
+        string[] anew = File.ReadAllLines(crypt);
+        check(Headed(anew) && anew.Count(l => l.StartsWith("elsewhere.nsp")) == 1 && anew.Where(l => !l.StartsWith("elsewhere.nsp") && !l.StartsWith("#")).ToHashSet().SetEquals(wrote.Skip(1)),
+              "setup again: romfs.crypt is written anew, without the old lines and samples of the same file");
+        check(Whole(Path.Combine(modules, "romfs.cfg")).SequenceEqual(made.Updated), "setup again: the data is right");
+        check(Encoding.UTF8.GetBytes("123456789") is var nine && Crc(nine) == 0xCBF43926, "the sum is the usual CRC-32");
 
         // again, with mods on: they read romfs.cfg with theirs in it, and it stays
         string cfg = Path.Combine(modules, "romfs.cfg"), vanilla = Path.Combine(modules, "romfs_vanilla.cfg");
@@ -204,7 +236,7 @@ static class GameFilesChecks
             check(said.Any(l => l.Contains("from an emulator: " + installed)) && Whole(Path.Combine(home, "dump", "modules", "romfs.cfg")).SequenceEqual(made.Updated), "an emulator's update over the game's own file");
         }
         finally { Environment.SetEnvironmentVariable("OPENSMASH_EMULATOR_REGISTERED", "0"); }
-        check(GameScan.Of(installed, keys).Problem.Contains("The emulator keeps only what was installed"), "the emulator's own folder: what to choose instead");
+        check(GameScan.Of(installed, keys).Problem.Contains("The emulator keeps only updates and DLC here."), "the emulator's own folder: what to choose instead");
     }
 
     static void Picks(Action<bool, string> check)

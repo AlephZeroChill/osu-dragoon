@@ -276,6 +276,7 @@ namespace OpenSmash.Core.Hdr
                 throw new InvalidOperationException("OpenSmash's HDR version file names no download or checksum: update OpenSmash");
             var client = http ?? Http;
             const int tries = 6;
+            bool came = false;   // (something arrived in this run: a connection that drops is worth waiting for, one that isn't there is not)
             for (int attempt = 1; attempt <= tries; attempt++)
             {
                 ct.ThrowIfCancellationRequested();
@@ -308,6 +309,7 @@ namespace OpenSmash.Core.Hdr
                                 await fs.WriteAsync(buf.AsMemory(0, n), ct).ConfigureAwait(false);
                                 streamSha?.AppendData(buf, 0, n);
                                 done += n;
+                                came = true;
                                 if (asset.Size > 0) progress?.Invoke(0.9 * done / asset.Size);
                             }
                         }
@@ -317,7 +319,7 @@ namespace OpenSmash.Core.Hdr
                     catch (Exception e)
                     {
                         streamSha?.Dispose();
-                        if (attempt == tries)
+                        if (attempt == tries || !came && attempt == 2)
                             throw new InvalidOperationException($"HDR didn't download ({e.Message}): try again - it carries on from where it stopped", e);
                         log?.Invoke($"the download stopped ({e.Message}); trying again ({attempt + 1} of {tries})");
                         await Task.Delay(3000 * attempt, ct).ConfigureAwait(false);
@@ -926,6 +928,34 @@ namespace OpenSmash.Core.Hdr
             return sb.ToString();
         }
 
+        // ---- Plugins the player turned off (dump/skyline/skip.txt, as tools/skyline.py and tools/hdr.py) ----
+
+        static HashSet<string> Names(string path)
+        {
+            try { return File.ReadAllLines(path, Encoding.UTF8).Select(l => l.Split('#')[0].Trim()).Where(l => l.Length > 0).ToHashSet(StringComparer.Ordinal); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return new HashSet<string>(StringComparer.Ordinal); }
+        }
+        static HashSet<string> SkipList(string root) => Names(Path.Combine(root, "dump", "skyline", "skip.txt"));
+        static string TurnedOnPath(string root) => Path.Combine(HdrDir(root), "plugins_on.txt");
+        static bool Skipped(HashSet<string> skip, string name, string file) => skip.Contains(name) || skip.Contains("../skyline/plugins/" + file);
+
+        /// <summary>The plugins HDR needs that the player turned off and did not turn on for HDR (tools/hdr.py turned_off).</summary>
+        public static List<string> TurnedOff(string root)
+        {
+            HashSet<string> skip = SkipList(root), on = Names(TurnedOnPath(root));
+            return StdPlugins.HdrRequired.Where(f => !on.Contains(StdPlugins.All[f].ModuleName) && Skipped(skip, StdPlugins.All[f].ModuleName, f))
+                .Select(f => StdPlugins.All[f].ModuleName).ToList();
+        }
+
+        /// <summary>The player's yes: those run in HDR mode, and stay off in every other start (tools/hdr.py turn_on).</summary>
+        public static void TurnOn(string root, Action<string> log = null)
+        {
+            var off = TurnedOff(root);
+            if (off.Count == 0) return;
+            WriteTextAtomic(TurnedOnPath(root), string.Join("\n", Names(TurnedOnPath(root)).Union(off).OrderBy(n => n, StringComparer.Ordinal)) + "\n");
+            log?.Invoke("turned on for HDR: " + string.Join(", ", off));
+        }
+
         /// <summary>Writes dump/skyline/{mods_all.txt,mods.txt,plugins_all.txt,plugins.txt} and dump/mods/applied.json
         /// directly in C# so Dragoon boots straight from raw skyline/plugins/*.nro and mods/*/plugin.nro.</summary>
         public static void WriteSkylineLists(string root, JsonObject state, Action<string> log = null)
@@ -978,13 +1008,20 @@ namespace OpenSmash.Core.Hdr
             // 2. Collect standard plugins + any non-ARCropolis plugins from skyline/plugins/
             string stdDir = StdPlugins.Folder(root);
             var allPlugs = new List<(string Name, string Owner)>();
+            HashSet<string> skip = SkipList(root), forHdr = Names(TurnedOnPath(root)), off = new(StringComparer.Ordinal);
             if (Directory.Exists(stdDir))
             {
                 foreach (string f in Directory.GetFiles(stdDir, "*.nro").OrderBy(x => Path.GetFileName(x), StringComparer.Ordinal))
                 {
                     string fn = Path.GetFileName(f);
                     string modName = StdPlugins.All.TryGetValue(fn, out var spec) ? spec.ModuleName : NormalizePluginName(fn);
-                    if (!allPlugs.Any(p => p.Name == modName)) allPlugs.Add((modName, "(standard) " + fn));
+                    if (allPlugs.Any(p => p.Name == modName)) continue;
+                    if (Skipped(skip, modName, fn))
+                    {
+                        if (!forHdr.Contains(modName)) continue;   // (dump/skyline/skip.txt)
+                        off.Add(modName);
+                    }
+                    allPlugs.Add((modName, "(standard) " + fn));
                 }
             }
             // Preserve any non-standard plugin entries from existing plugins_all.txt
@@ -1018,10 +1055,12 @@ namespace OpenSmash.Core.Hdr
             foreach (var (name, owner) in allPlugs)
             {
                 if (dropStage && (name == "stage_alts" || name == "stage_config")) continue;
+                if (!hdrMode && off.Contains(name)) continue;   // (on for HDR alone)
                 if (hdrMode && !allowedHdr.Contains(name) && !hdrRootSet.Contains(owner)) continue;
                 activePlugs.Add(name);
             }
             WriteTextAtomic(Path.Combine(skyDir, "plugins.txt"), string.Join("\n", activePlugs) + (activePlugs.Count > 0 ? "\n" : ""));
+            File.Delete(Path.Combine(skyDir, "plugins_vanilla.txt"));   // (the list is no longer Vanilla's: tools/skyline.py write_list)
 
             // 3. Write dump/mods/applied.json (read by runtime/net_relay.c for online mod matching)
             var onlineMods = hdrMode ? own : enabled;

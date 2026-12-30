@@ -6,7 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using OpenSmash.Core;
-using OpenSmash.Core.GameFiles;
+using OpenSmash.Core.GameImport;
 using OpenSmash.Core.Hdr;
 
 /// <summary>Unit tests for native C# HDR install, motion baking, ARCropolis workspace, standard plugins, and Dragoon FileCheck.</summary>

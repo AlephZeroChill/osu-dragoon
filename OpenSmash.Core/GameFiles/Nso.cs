@@ -5,7 +5,7 @@ using System;
 using System.IO;
 using System.Security.Cryptography;
 
-namespace OpenSmash.Core.GameFiles
+namespace OpenSmash.Core.GameImport
 {
     public static class Nso
     {

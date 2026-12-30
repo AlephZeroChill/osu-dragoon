@@ -52,6 +52,7 @@
 #include <dxgi.h>
 #endif
 #ifdef _WIN32
+#include "monitor_rate.h"
 #include "gpu_display_loading.inc"   /* (the loading animation until the game's first present, Windows) */
 #endif
 
@@ -151,6 +152,7 @@ static const char DEFAULT_INI[] =
     "; hide_cursor = 1: hide the mouse pointer over the game after 2 seconds without moving it.\n"
     "hide_cursor = 1\n"
     "; overlay = 1: show the frame rate in the corner from the start (F1 shows or hides it while playing).\n"
+    ";   2: with the details that F2 adds.\n"
     "overlay = 1\n"
     "; volume = 0-100: the game's whole sound, over its own sound settings (0 is silent). The settings menu changes it while playing.\n"
     "volume = 100\n"
@@ -198,11 +200,24 @@ static const char DEFAULT_INI[] =
 #endif
 #ifndef __APPLE__
     "\n"
+#ifdef _WIN32
     "; renderer = auto | direct3d11 | vulkan\n"
     ";   auto:       Vulkan on an AMD, NVIDIA or Intel graphics card, Direct3D 11 on any other (and whenever Vulkan cannot\n"
     ";               start, or stopped the game in its first seconds twice in a row).\n"
-    ";   direct3d11: Direct3D 11 on any card (through DXVK on Linux).\n"
+    ";   direct3d11: Direct3D 11 on any card.\n"
     ";   vulkan:     Vulkan on any card (Direct3D 11 if it cannot start; the log says why).\n"
+#elif defined(__linux__)
+    "; renderer = auto | direct3d11 | vulkan\n"
+    ";   auto:       Vulkan, and DXVK (Direct3D 11 on Vulkan) whenever Vulkan cannot start, or stopped the game in its\n"
+    ";               first seconds twice in a row.\n"
+    ";   direct3d11: DXVK.\n"
+    ";   vulkan:     Vulkan (DXVK if it cannot start; the log says why).\n"
+#else
+    "; renderer = dxvk | vulkan\n"
+    ";   dxvk:   Direct3D 11 through DXVK, the renderer the game is played and tested with.\n"
+    ";   vulkan: the Vulkan renderer, in development. Until it can draw the game, the game checks Vulkan\n"
+    ";           on this PC at its start, says what it found in its log, and draws as before.\n"
+#endif
     "renderer = " RENDERER_DEFAULT_NAME "\n"
 #endif
     ;
@@ -324,7 +339,7 @@ static BOOL CALLBACK load_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
         else if (!_stricmp(key, "low_latency")) cfg.low_latency = atoi(value) != 0;
         else if (!_stricmp(key, "runahead")) (void)value;   /* (ignored: run-ahead is off for everyone, issue #250; SSBU_RUNAHEAD only) */
         else if (!_stricmp(key, "hide_cursor")) cfg.hide_cursor = atoi(value) != 0;
-        else if (!_stricmp(key, "overlay")) cfg.overlay = atoi(value) != 0;
+        else if (!_stricmp(key, "overlay")) cfg.overlay = atoi(value) == 2 ? 2 : atoi(value) != 0;
         else if (!_stricmp(key, "overlay_scale")) parse_overlay_scale(value);
         else if (!_stricmp(key, "net_ping")) net_ping = atoi(value) != 0;
         else if (!_stricmp(key, "gpu")) snprintf(cfg.gpu, sizeof cfg.gpu, "%s", value);
@@ -607,6 +622,7 @@ void display_dpi_aware(void) {}   /* (SDL gives the window's pixels: linux/windo
 static volatile LONG pending_size;          /* client w << 16 | h, 0 = none */
 #ifdef _WIN32
 static volatile LONG monitor_changed = 1;
+static MonitorRate rate;   /* (its thread: rate_on, below) */
 static int current_mode, hidden_cursor;
 static WINDOWPLACEMENT windowed_place = {sizeof(WINDOWPLACEMENT)};
 static int have_place;
@@ -759,8 +775,6 @@ void display_show_window(void) {
     if (InterlockedCompareExchange(&shown, 1, 0) != 0) return;
     PostMessageW(game_window, WM_DISPLAY_SHOW, 0, 0);
 }
-#else
-void display_show_window(void) {}
 #endif
 
 int display_take_size(unsigned *w, unsigned *h) {
@@ -876,6 +890,7 @@ int display_message(HWND h, UINT msg, WPARAM w, LPARAM l, LRESULT *result) {
     case WM_MOVE:
     case WM_DISPLAYCHANGE:
         InterlockedExchange(&monitor_changed, 1);
+        monitor_rate_ask(&rate);
         if (msg == WM_DISPLAYCHANGE && current_mode != MODE_WINDOWED) {   /* the monitor's resolution changed */
             RECT m = monitor_rect(h);
             SetWindowPos(h, NULL, m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1034,6 +1049,25 @@ static int monitor_hz(void) {
         return 0;
     return (int)dm.dmDisplayFrequency;
 }
+static int monitor_hz_asked(void) {   /* (SSBU_TEST_MONITOR_RATE_MS=<ms>: as slow as Windows once was, tests) */
+    static int test_ms = -1;
+    if (test_ms < 0) { const char *e = getenv("SSBU_TEST_MONITOR_RATE_MS"); test_ms = e && atoi(e) > 0 ? atoi(e) : 0; }
+    if (test_ms) Sleep((DWORD)test_ms);
+    return monitor_hz();
+}
+/* 1: the rate is asked on its own thread (monitor_rate.h) and rate.hz is the answer, -1 before the first. 0
+ * (SSBU_MONITOR_RATE_THREAD=0, no window yet, no thread): asked where it is needed, as before. The frames' thread only. */
+static int rate_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("SSBU_MONITOR_RATE_THREAD");
+        if (e && *e == '0') on = 0;
+        else if (!gfx_window_handle()) return 0;
+        else on = monitor_rate_start(&rate, monitor_hz_asked);
+    }
+    return on;
+}
+static int rate_hz(void) { return rate_on() ? (int)rate.hz : monitor_hz_asked(); }
 
 /* `display` pacing: the next vblank the game should see, or 0 to use the clock this time. mult: the game's refreshes in a
  * 60 Hz frame (frame_rate / 60, display_refresh_mult): a tick every per60 / mult of the monitor's, when that is whole. */
@@ -1043,10 +1077,18 @@ static int vblank_tick(int mult) {
     static LONGLONG last;   /* (the refresh the last tick returned at, performance counter; 0 none) */
     if (failed) { InterlockedExchange(&vblank_hz, 0); return 0; }
     if (mult != mult_was) { mult_was = mult; last = 0; told = 0; }
-    if (InterlockedExchange(&monitor_changed, 0) || !output) {
+    static LONG answer;   /* (the rate's thread: a new answer says the monitor changed, not the message, which comes before it) */
+    int changed = (int)InterlockedExchange(&monitor_changed, 0);
+    if (rate_on()) {
+        if (rate.hz < 0) return 0;   /* (no answer yet: the clock) */
+        LONG now = rate.answers;
+        changed = now != answer;
+        answer = now;
+    }
+    if (changed || !output) {
         if (output) IDXGIOutput_Release(output);
         output = (IDXGIOutput *)gfx_display_output();
-        int hz = monitor_hz();
+        int hz = rate_hz();
         hz_now = hz;
         last = 0;
         told = 0;
@@ -1119,6 +1161,7 @@ static int vblank_tick(int mult) {
 int rt_window_wait_vblank(int n, int timeout_ms);   /* (macos/window.m) */
 
 static int monitor_hz(void) { return (int)refresh_hz; }
+static int rate_hz(void) { return monitor_hz(); }
 
 /* `display` pacing: the next refresh the game should see - every 1st/2nd/4th of a 60/120/240 Hz
  * display's (a display link's) - or 0 to use the clock this time: at other rates, and for a
@@ -1140,6 +1183,7 @@ static int vblank_tick(int mult) {
 }
 #else
 static int monitor_hz(void) { return (int)refresh_hz; }
+static int rate_hz(void) { return monitor_hz(); }
 
 static int vblank_tick(int mult) {
     static int logged;
@@ -1212,8 +1256,12 @@ void display_wait_tick(void) {
         if (freq.QuadPart) { QueryPerformanceCounter(&base); ticks = 0; }
     }
     InterlockedExchange(&tick_mult, mult);
-    {   static int look;   /* (the monitor's rate for display_fifo_tearfree: about once a second) */
-        if (--look <= 0 && gfx_window_handle()) { look = 60 * mult; InterlockedExchange(&tf_hz, monitor_hz()); } }
+    {   static int look;   /* (the monitor's rate for display_fifo_tearfree: about once a second. On Windows the last answer of its thread) */
+        if (--look <= 0 && gfx_window_handle()) {
+            int hz = rate_hz();
+            look = hz < 0 ? 1 : 60 * mult;   /* (-1: no answer yet) */
+            InterlockedExchange(&tf_hz, hz > 0 ? hz : 0);
+        } }
     if (!freq.QuadPart) {
         QueryPerformanceFrequency(&freq);
         __atomic_store_n(&tick_qpc_freq, freq.QuadPart, __ATOMIC_RELEASE);
@@ -1221,9 +1269,9 @@ void display_wait_tick(void) {
         timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         if (!timer) { timeBeginPeriod(1); timer = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS); }
     }
-    if (!logged && gfx_window_handle()) {
+    if (!logged && gfx_window_handle() && rate_hz() >= 0) {
         logged = 1;
-        int hz = monitor_hz();
+        int hz = rate_hz();
         fprintf(stderr, "[display] %d Hz monitor, %s pacing%s\n", hz,
                 cfg.pacing == PACING_VRR ? "vrr" : cfg.pacing == PACING_DISPLAY ? "display" : "clock",
                 cfg.pacing == PACING_VRR && !tearing ? " (no tearing support: as clock)" : "");
@@ -1440,5 +1488,13 @@ int display_clipboard_copy(const char *text) {
 void display_before_present(void) {
 #ifdef _WIN32
     if (!g_la_first) la_stop();
+#endif
+}
+/* (a renderer with a frame of the game's but no window to show it in: the display off, a window with no size yet)
+ * SSBU_LOADING_ANIM_STOP=1: the animation stops there too - the game is drawing; else it ran all game with the monitor
+ * in standby. */
+void display_frame_unshown(void) {
+#ifdef _WIN32
+    if (!g_la_first && la_stop_unshown()) la_stop();
 #endif
 }

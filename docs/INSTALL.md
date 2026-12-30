@@ -26,9 +26,9 @@ Quickest path from download to playing. Nothing in this repository or its releas
    It unpacks into `~/.local/share/OpenSmash` (`OPENSMASH_HOME` overrides this) and opens the launcher.
 3. If your game and keys are in an emulator's folders (yuzu, its forks, Ryujinx, Flatpak installs too), the launcher finds them and sets itself up. Otherwise choose your **Game files** folder and your **Keys** folder; setup starts by itself.
    - Setup takes a few seconds. It reads your game and its 13.0.5 update where they are.
-   - Leave your game files there; if you move them later, set up again from **Settings → Game**.
+   - Leave your game files there; if you move them later, set up again from **Settings → Manage Install → Update**.
    - Your name for online play, and the optional firmware for your console's own fonts, are in the settings.
-4. Click **Play Now**.
+4. Choose a way to play, then **Play**.
 
 ## Building from source (Linux & Windows)
 
@@ -49,16 +49,16 @@ See [DRAGOON.md](DRAGOON.md#building-from-source) for manual build steps and cro
 
 ## Updating
 
-- **Shipped AppImage / binary builds:** Open **Settings → Update** (or accept the startup prompt). The launcher checks [GitHub Releases](https://github.com/AlephZeroChill/osu-dragoon/releases), verifies SHA-256 checksums, and updates the installation in place while keeping your saves, mods, and settings.
+- **Shipped AppImage / binary builds:** Open **Settings → Manage Install → Update** (or accept the startup prompt). The launcher checks [GitHub Releases](https://github.com/AlephZeroChill/osu-dragoon/releases), verifies SHA-256 checksums, and updates the installation in place while keeping your saves, mods, and settings.
 - **Source checkouts:** Pull the latest commits with `git pull` and rebuild with `python3 tools/build_game.py --dragoon`.
 
 ## Mods & Online
 
 - **Mods:** Manage GameBanana mods, local `.zip` archives, conflict checks, mod lists, and one-click HDR installation in the launcher's **Mods** and **Play** views. ARCropolis, Smashline 2, `lib_paramconfig`, and CSK Collection are built into the runtime — do not install separate copies. See [SKYLINE.md](SKYLINE.md).
-- **Online:** Configure your display name, lobby mode, and server region in **Settings → Online** or in-game (<kbd>Esc</kbd> → **Online**). All players must run version 13.0.5 with matching mods. See [MULTIPLAYER.md](MULTIPLAYER.md).
+- **Online:** Configure your display name, lobby mode, and server region in **Settings → Online** or in-game (<kbd>Esc</kbd> → **Online**). All players need game version 13.0.5, OpenSmash 0.6.4 or newer (this fork's or the original), and the same mods. See [MULTIPLAYER.md](MULTIPLAYER.md).
 
 ## Troubleshooting
 
 - Check `build/opensmash-play.log` / `build/play.log` and `build/logs/installer_window.log` (review for local paths or IPs before sharing).
-- If Vulkan hits a driver issue on your GPU, switch to **Settings → Graphics → Renderer → Direct3D 11** (or set `SSBU_RENDERER=direct3d11`).
+- If Vulkan hits a driver issue on your GPU, switch to **Settings → Display & Graphics → Renderer → Direct3D 11** (or set `SSBU_RENDERER=direct3d11`).
 - See [BUILDING.md](BUILDING.md) for manual setup or static recompilation (`--no-dragoon`).

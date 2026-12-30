@@ -145,7 +145,8 @@ static void nm_log(const char *fmt, ...) {
     fflush(stderr);
 }
 static u64 rd64(u64 a) { return *P(u64, a); }
-static void wr64(u64 a, u64 v) { st64(a, v); }
+#define NM_PATH_ROOM 512   /* bytes that nm_path writes at most: the text, and the engine's length behind 256 of it */
+static void wr64(u64 a, u64 v) { *PW(u64, a) = v; }
 static u32 rd32(u64 a) { return *P(u32, a); }
 
 /* ---- manifests */
@@ -660,7 +661,6 @@ static int nm_owner_path(char *buf, u64 lr) {
     if (fixed) *len = (u16)k;
     return 1;
 }
-#define NM_PATH_ROOM 512   /* bytes that it writes at most: the text, and the engine's length behind 256 of it */
 static void nm_path(char *buf, u64 lr) {
     if (t_nm_owner && nm_owner_path(buf, lr)) return;
     for (int i = 0; i < g_nm_count; i++) {
@@ -739,8 +739,8 @@ static void nm_h_fmt(Ctx *c, void *user) {
                 c->sp = sp;
                 return;
             }
-            st8(req + 0x132, 1);   /* "loaded", as the worker writes it */
-            st8(buf, 0);         /* an empty path: the worker goes back to its queue */
+            *PW(u8, req + 0x132) = 1;   /* "loaded", as the worker writes it */
+            *PW(char, buf) = 0;        /* an empty path: the worker goes back to its queue */
             nm->answered++;
             nm_log("[registry] module request lua2cpp_%s (request object %llx): answered by OUR module (no NRO of that name); donor image %s already loaded", name,
                    (unsigned long long)req, nm->donor_module);
@@ -852,7 +852,7 @@ static void nm_h_nameid(Ctx *c, void *user) {
         *len = (i32)strlen(nm->f.name);
         u32 hs = 0x811c9dc5u;   /* out + 0: the string's own checksum, as the engine's append recomputes it */
         for (const char *q = nm->f.name; *q; q++) hs = (hs * 0x89u) ^ (u8)*q;
-        st32(out, hs);
+        *PW(u32, out) = hs;
         return;
     }
 }

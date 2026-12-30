@@ -2,7 +2,7 @@
 """OpenSmash as one file for players: an AppImage with the finished program (Dragoon), the launcher and a
 Python of its own. Nothing is compiled or installed on the player's PC, and no game data is in it.
 
-Usage: ready_made.py [--commit <commit>] [--out <dir>]      (default: HEAD, dist-linux)
+Usage: ready_made.py [--commit <commit>] [--icons <zip>] [--out <dir>]      (default: HEAD, dist-linux)
 
 It is made from commits, not from the files as they are here: OpenSmash's source and Dragoon's (its HEAD, in
 third_party/dragoon) are taken out of git into <out>/ready-made/OpenSmash and built there, against Ubuntu
@@ -11,10 +11,14 @@ AppImage holds; tools/linux/appimage_start.py puts it on the player's disk.
 
 Needs what docs/LINUX.md and docs/DRAGOON.md name for a build, the .NET 8 SDK, podman (or Docker) for SDL, and
 mksquashfs (squashfs-tools; MKSQUASHFS names another one). The other parts are downloaded once into deps/linux-toolchain
-and checked. A package with this PC's folders or user name anywhere in it is not finished."""
+and checked. A package with this PC's folders or user name anywhere in it is not finished.
+
+--icons takes the fighters' pictures for the launcher, a zip that tools/release/fighter_icons.py has made. Without it the
+launcher downloads them, and draws initials where it cannot."""
 import argparse
 import glob
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -91,7 +95,8 @@ BUILD_ONLY = [
     "ssbu-recomp", "tests", "OpenSmash.Avalonia", "OpenSmash.Launcher", "OpenSmash.Core", ".github",
     "third_party/dragoon", "third_party/opus", "third_party/libvpx", "third_party/enet", "third_party/vulkan-headers",
     "Build Launcher Linux.sh", "recomplauncher.json", "install-opensmash.sh", "install-windowsmash.sh",
-    "tools/dev", "tools/mac",
+    "tools/dev", "tools/mac", "tools/coverage", "tools/release", "tools/spirv_tools",
+    "media/metal_first.txt", "media/metal_pipelines.more",   # (Mac)
 ]
 OTHER_SYSTEMS = (".bat", ".cmd", ".command", ".ps1")
 GLIBC = (2, 35)
@@ -192,9 +197,6 @@ def build_program(tree, work, env, commit=None, tag=None, repo=None):
     os.makedirs(os.path.join(out, "lib"))
     for name in ("ssbu", "ssbu.syms", "isa.txt", "lib/libdxvk_d3d11.so.0", "lib/libdxvk_dxgi.so.0"):
         shutil.copy2(os.path.join(made, name), os.path.join(out, name))
-    glslang_so = os.path.join(made, "libssbu_glslang.so")
-    if os.path.isfile(glslang_so):
-        shutil.copy2(glslang_so, os.path.join(out, "libssbu_glslang.so"))
     run([sys.executable, "-c", "import sys, shader_aot; shader_aot.build_tool(sys.argv[1])", os.path.join(out, "shaderaot")], cwd=tool, **env)
     with open(os.path.join(out, dragoon.NOTE), "w") as f:   # (its folder here has no git to ask)
         f.write(f"Dragoon {git(dragoon.folder(), 'rev-parse', '--short', 'HEAD')}\n")
@@ -212,7 +214,6 @@ def build_launcher(tree, work, env):
 
 def build(tree, work, commit=None, tag=None, repo=None):
     env = {"SSBU_LINUX_TOOLCHAIN": T.TOOLCHAIN, "SSBU_DRAGOON_DIR": os.path.join(tree, DRAGOON), "SSBU_ISA": "avx2",
-           "SSBU_GLSLANG_DIR": os.path.join(T.TOOLCHAIN, "glslang"),
            "GIT_CEILING_DIRECTORIES": work, "PYTHONDONTWRITEBYTECODE": "1"}
     with ThreadPoolExecutor() as pool:
         jobs = [pool.submit(build_program, tree, work, env, commit, tag, repo),
@@ -236,6 +237,17 @@ def add_parts(tree):
     for pattern in NOT_NEEDED:
         for path in glob.glob(os.path.join(python, pattern), recursive=True):
             shutil.rmtree(path) if os.path.isdir(path) and not os.path.islink(path) else os.remove(path)
+
+
+def add_icons(tree, icons):
+    """The fighters' pictures beside the launcher (OpenSmash.Core/Fighters.cs looks there first)."""
+    spec = importlib.util.spec_from_file_location("fighter_icons", os.path.join(REPO, "tools", "release", "fighter_icons.py"))
+    pack = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pack)
+    with open(icons, "rb") as f:
+        data = pack.pack(pack.icons_of(f.read()))   # (checked and written anew, with who drew them)
+    with open(os.path.join(tree, pack.NAME), "wb") as f:
+        f.write(data)
 
 
 def licences(tree, part, texts):
@@ -380,6 +392,7 @@ def main():
     parser.add_argument("--commit", default="HEAD")
     parser.add_argument("--tag", help="release tag recorded in shipped.txt for binary self-updates (default: exact git tag on --commit, if any)")
     parser.add_argument("--repo", default="AlephZeroChill/osu-dragoon", help="GitHub owner/repo checked for binary releases")
+    parser.add_argument("--icons", help="the fighters' pictures (tools/release/fighter_icons.py)")
     parser.add_argument("--out", default=os.path.join(REPO, "dist-linux"))
     a = parser.parse_args()
     if not shutil.which(os.environ.get("MKSQUASHFS") or "mksquashfs"):
@@ -402,6 +415,8 @@ def main():
     build(tree, work, commit=commit_sha, tag=tag, repo=a.repo)
     add_parts(tree)
     add_licences(tree)
+    if a.icons:
+        add_icons(tree, a.icons)
     prune_runtime(tree)
     os.makedirs(os.path.join(tree, "deps", "package"))
     check(tree)

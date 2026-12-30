@@ -13,7 +13,8 @@ namespace OpenSmash.Core
     public static class Shortcuts
     {
         public static bool Available => OperatingSystem.IsWindows() || OperatingSystem.IsLinux();
-        public static string Label => OperatingSystem.IsLinux() ? "ADD TO MENU" : "ADD TO DESKTOP";
+        public static string Label => OperatingSystem.IsLinux() ? "Add to menu" : "Add to desktop";
+        public static string Help => OperatingSystem.IsLinux() ? "Adds OpenSmash to your applications menu." : "Adds a shortcut to your desktop.";
 
         /// <summary>makes it; what was done, for the player</summary>
         public static string Add(string root)
@@ -30,7 +31,7 @@ namespace OpenSmash.Core
             string entry = Path.Combine(data, "applications", "opensmash-launcher.desktop");
             Directory.CreateDirectory(Path.GetDirectoryName(entry));
             File.WriteAllText(entry, Entry(root), new UTF8Encoding(false));
-            return "OpenSmash Launcher is in your applications menu. From there you can add it to Steam as well (Add a Non-Steam Game).";
+            return "OpenSmash Launcher is in your applications menu. Steam can add it from there.";
         }
 
         /// <summary>the applications menu's entry (tools/linux/install_linux.py launcher_desktop_entry writes the same)</summary>

@@ -1,11 +1,13 @@
 """An update inside a package that holds the game too: update.py's choice of the update's program,
 and the build passing that choice on. Made-up NCAs; no game files."""
 from pathlib import Path
+import os
 import runpy
 import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'tools'))
@@ -77,9 +79,17 @@ class BuildPassesTheChoiceTests(unittest.TestCase):
         self.assertEqual(call[call.index('apply') + 1], str(self.game / 'game+update.nsp'))
         self.assertEqual(call[call.index('--inner') + 1], 'update.nca')
         self.assertIn('--no-exefs', call)
-        self.assertIn('--no-verify-exact', call)
+        self.assertNotIn('--no-verify-exact', call)
         decrypt = next(c for c in self.calls if 'decrypt' in c)
         self.assertEqual(decrypt[decrypt.index('--inner') + 1], 'base.nca')     # the base out of the same package
+
+    def test_an_update_over_the_original_release_is_sampled_with_dragoon(self):
+        """SSBU_VERIFY_UPDATE=0, which build_game.py sets for a build with Dragoon."""
+        env = {}
+        self.g['dragoon_defaults'](env)
+        with mock.patch.dict(os.environ, SSBU_VERIFY_UPDATE=env['SSBU_VERIFY_UPDATE']):
+            call = self.apply_call(self.record('update.nca', 'update', 'patch', None), self.record('base.nca', 'base', 'plain', None))
+        self.assertIn('--no-verify-exact', call)
 
     def test_loose_update_nca(self):
         program = self.record('update.nca', 'update', 'patch', None)
@@ -116,21 +126,17 @@ class BuildPassesTheChoiceTests(unittest.TestCase):
         self.apply_call(self.record('update.nca', 'update', 'patch', None), self.record('base.nca', 'base', 'plain', None))
         self.assertFalse([line for line in logged if 'WARNING' in line])
 
-    def test_in_place_flag_passed_when_enabled(self):
-        """With SSBU_DATA_IN_PLACE=1, update.py apply gets --in-place so no 3.6 GB romfs_patch.bin is written."""
-        import os
-        old = os.environ.get('SSBU_DATA_IN_PLACE')
-        os.environ['SSBU_DATA_IN_PLACE'] = '1'
-        try:
-            program = self.record('update.nca', 'update', 'patch', 'game+update.nsp')
-            base = self.record('base.nca', 'base', 'encrypted', 'game+update.nsp')
-            call = self.apply_call(program, base)
-            self.assertIn('--in-place', call)
-        finally:
-            if old is None:
-                os.environ.pop('SSBU_DATA_IN_PLACE', None)
-            else:
-                os.environ['SSBU_DATA_IN_PLACE'] = old
+    def test_a_build_with_dragoon_reads_in_place(self):
+        """Neither the game nor its update is copied, unless a variable says so."""
+        env = {}
+        self.g['dragoon_defaults'](env)
+        self.assertEqual((env['SSBU_DATA_IN_PLACE'], env['SSBU_UPDATE_IN_PLACE']), ('1', 'new'))
+        env = {'SSBU_DATA_IN_PLACE': '0'}
+        self.g['dragoon_defaults'](env)
+        self.assertEqual((env['SSBU_DATA_IN_PLACE'], env.get('SSBU_UPDATE_IN_PLACE')), ('0', None))
+        env = {'SSBU_UPDATE_IN_PLACE': '0', 'SSBU_VERIFY_UPDATE': '1'}
+        self.g['dragoon_defaults'](env)
+        self.assertEqual((env['SSBU_UPDATE_IN_PLACE'], env['SSBU_VERIFY_UPDATE']), ('0', '1'))
 
 
 class InPlacePatchTests(unittest.TestCase):
@@ -166,12 +172,12 @@ class InPlacePatchTests(unittest.TestCase):
                 ctr_k = ctr_upd[:4] + (k + 1).to_bytes(4, 'big')
                 pt = bytes(((i + k * 29) & 0xFF) for i in range(0x1000))
                 encrypt_into(upd_nca_off, s, e, key_upd, ctr_k, pt)
-                upd_regions.append((s, e, key_upd, ctr_k))
+                upd_regions.append((s, e, upd_nca_off, key_upd, ctr_k))
                 upd_plains.append((s, pt))
             blob.write_bytes(raw)
 
             nca.add_crypt(cfg, str(blob), base_nca_off + 0x200, base_nca_off + 0x2200, base_nca_off, key_base, ctr_base)
-            nca.add_crypt_regions(cfg, str(blob), upd_nca_off, upd_regions)
+            nca.add_crypts(cfg, str(blob), upd_nca_off, len(raw), upd_regions)
             crypt = nca.read_crypt(cfg)
             self.assertEqual(len(crypt[nca._same(str(blob))]), 31)   # base + 30 update BKTR regions coexist
 

@@ -24,7 +24,7 @@
 #define JOBS 4096        /* submissions queued at most (the submitter waits beyond) */
 #define INLINE 16        /* GPFIFO entries kept in the job itself; more are allocated */
 
-typedef struct Job { u32 channel, count, syncpoint, fence, tick; int fast, hide; u64 *entries; u64 inline_entries[INLINE]; } Job;
+typedef struct Job { u32 channel, count, syncpoint, fence, tick; int fast, hide; u64 *entries; u64 inline_entries[INLINE]; GpuJobNow now; } Job;
 extern volatile LONG rb_fast;   /* (kernel.c) */
 /* (run-ahead's profile, hle_rb_core.c: the GPU thread's time in submissions, those made in hidden frames [1] and the others [0]) */
 double gpu_q_busy_ms[2]; long long gpu_q_jobs[2];
@@ -34,6 +34,7 @@ u32 vi_lat_tick(void);   /* (ipc_vi.c) */
 volatile int gpu_hidden_since_present;   /* (SSBU_PRESENT_HASH: a hidden submission ran since the last picture shown) */
 volatile int gpu_hide_fast;          /* (hle_rb_core.c, run-ahead: the submissions of hidden frames draw nothing; 2: those of a net catch-up's frames but the last) */
 
+GpuJobNow gpu_job_now;   /* (gpu.h; the GPU thread's) */
 static Job jobs[JOBS];
 static u64 queued, done;   /* submissions so far: queued, and run (jobs[n % JOBS] is number n) */
 static SRWLOCK lock = SRWLOCK_INIT;
@@ -71,7 +72,7 @@ static u32 rbb_len[RBB];
  * way, rbb_cut raised by the save, rbb_in by the GPU thread while it logs. */
 static volatile LONG rbb_cut, rbb_in;
 void gpu_rb_wrote(u64 g, u64 n) {
-    if (g) rt_wrote(g, n);   /* (again: this thread's writes go on while a save looks at the marks) */
+    if (g) rt_wrote(g, n);   /* (after the write: a save does not wait for this thread) */
     if (!rb_on) return;   /* (no savestates: nothing logged, nothing paid) */
     if (!rbw_mine || !g || !n) return;
     {
@@ -127,41 +128,60 @@ int gpu_queue_after(u64 mark, void (*fn)(void)) {
     if (enabled != 1) return 0;
     AcquireSRWLockExclusive(&lock);
     int later = (i64)(mark - done) > 0;
-    if (later) { after_fn = fn; after_mark = mark; after_busy = 1; }
+    if (later) { after_fn = fn; after_mark = mark; __atomic_store_n(&after_busy, 1, __ATOMIC_RELEASE); }
     ReleaseSRWLockExclusive(&lock);
     return later;   /* 0: they have run already (the caller does it itself) */
 }
+int gpu_queue_after_done(void) { return !__atomic_load_n(&after_busy, __ATOMIC_ACQUIRE); }
 void gpu_queue_after_wait(void) {
-    if (!after_busy) return;
+    if (!__atomic_load_n(&after_busy, __ATOMIC_ACQUIRE)) return;
     AcquireSRWLockExclusive(&lock);
     while (after_busy) SleepConditionVariableSRW(&progress, &lock, INFINITE, 0);
     ReleaseSRWLockExclusive(&lock);
 }
 
+#ifdef __linux__
+#include "gpu_renderer.h"
+#include "renderer.h"
+#include "linux/include/read_guard.h"
+#include "linux/gpu_apart.inc"
+#endif
 /* (rollback) A load that runs the frames since again throws the last frame's picture away (ipc_vi.c vi_rb_load), often while it
  * is still drawn: 1.5 ms on average that the load waited for. That frame is the one of those run again that is drawn, so all
  * of its work comes once more, and what has not run yet can be left out. Not so the frames before it, which run again without
  * drawing: what they drew stays. round_from: the first submission since the last safe point; cut_to: those from there to this
- * one are left out. (Both under the lock.) */
+ * one are left out. (Both under the lock.)
+ * Without Dragoon a load on Linux lets that frame go on apart instead (linux/gpu_apart.inc): never both. */
 extern volatile int gpu_cut;   /* (gpu.c) */
 static u64 round_from = ~0ull, cut_to;
+static volatile u64 gone_lo, gone_hi;   /* (the last cut's submissions that did not run whole: gone_lo .. gone_hi - 1) */
 static u64 kept_for = ~0ull;   /* (GPU thread) the round that the registers were kept for */
 long long gpu_q_cuts, gpu_q_cut_jobs;
+static int cuts(void) {
+#if defined(__linux__) && !defined(SSBU_DRAGOON)
+    return !ap_want();
+#else
+    return 1;
+#endif
+}
 void gpu_queue_round(void) {
+    if (!cuts()) return;
     AcquireSRWLockExclusive(&lock);
     round_from = queued;
     ReleaseSRWLockExclusive(&lock);
 }
 void gpu_queue_cut(void) {
-    if (enabled != 1) return;
+    if (enabled != 1 || !cuts()) return;
     AcquireSRWLockExclusive(&lock);
     if (done < queued && round_from < queued) {
         gpu_q_cuts++;
+        gone_lo = done > round_from ? done : round_from; gone_hi = queued;
         cut_to = queued;
         if (done >= round_from) gpu_cut = 1;   /* (the one that runs now) */
     }
     ReleaseSRWLockExclusive(&lock);
 }
+int gpu_queue_was_cut(u64 mark) { return mark > gone_lo && mark <= gone_hi; }   /* (ipc_vi.c: a picture whole once `mark` submissions have run) */
 
 int gpu_rb_written_at(u64 i, u64 *lo, u64 *hi) {
     if (gpu_rb_written_count() - i > RBW) return 0;
@@ -189,10 +209,14 @@ static DWORD WINAPI gpu_thread(LPVOID unused) {
             motion_job_done(number); }
         u64 q0 = rt_now_ns();
         gpu_job_hidden = j->hide;
+        gpu_job_now = j->now; gpu_job_now.draws = gpu_stat_draws;
         gpu_lat_job_tick = j->tick;   /* (SSBU_LAT_TRACE: the logic frame it was submitted in, gpu.c) */
         if (j->hide) gpu_hidden_since_present = 1;
         gpu_submit(j->channel, j->entries, j->count);   /* (the job stays put until `done` passes it) */
         gpu_job_hidden = 0;
+#ifdef __linux__
+        if (gpu_apart_on) gpu_apart_end();
+#endif
         rbw_publish();   /* (before `done` passes it: a save that waited for this submission finds its writes) */
         gpu_q_busy_ms[j->fast] += (double)(rt_now_ns() - q0) / 1e6; gpu_q_jobs[j->fast]++;
         AcquireSRWLockExclusive(&lock);
@@ -207,7 +231,7 @@ static DWORD WINAPI gpu_thread(LPVOID unused) {
             ReleaseSRWLockExclusive(&lock);
             fn();
             AcquireSRWLockExclusive(&lock);
-            after_busy = 0;
+            __atomic_store_n(&after_busy, 0, __ATOMIC_RELEASE);
         }
         LARGE_INTEGER done_at; QueryPerformanceCounter(&done_at);
         done_qpc[done % JOBS] = (i64)done_at.QuadPart;
@@ -256,6 +280,14 @@ void gpu_queue_submit(u32 channel, const u64 *entries, u32 count, u32 syncpoint,
     j->syncpoint = syncpoint;
     j->fence = fence;
     j->fast = rb_fast > 0;
+    if (rb_on) {   /* (this lock held: one submitter at a time) */
+        int rb_fight_counts(long long *frame, long long *rollbacks);   /* (hle_rb_core.c) */
+        static long long rolled, load_frame;
+        rb_fight_counts(&j->now.frame, &j->now.rollbacks);
+        if (j->now.rollbacks != rolled) { rolled = j->now.rollbacks; load_frame = j->now.frame; }
+        j->now.since = j->now.frame - load_frame;
+        j->now.again = (int)rb_fast;
+    }
     j->tick = gpu_lat_on ? vi_lat_tick() : 0;
     j->hide = gpu_hide_fast == 2 ? rb_fast > 1 : j->fast && gpu_hide_fast;   /* (2, a net catch-up: all but its last frame, the one shown) */
     j->entries = count <= INLINE ? j->inline_entries : malloc(sizeof *entries * count);

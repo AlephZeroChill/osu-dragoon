@@ -1,6 +1,7 @@
 from pathlib import Path
 import io
 import os
+import platform
 import runpy
 import shutil
 import subprocess
@@ -115,12 +116,12 @@ class BuildStepsTests(unittest.TestCase):
         self.ns.update(
             ROOT=str(top / 'port'), DUMP=str(dump), EXEFS=str(exefs), FONTS=str(dump / 'fonts'), MODULES=str(dump / 'modules'),
             SAVED=str(dump / 'build_folders.txt'), SOURCE=str(dump / 'game_source.txt'), EXE=str(top / 'port' / 'build' / 'ssbu.exe'),
-            log=lambda msg='': self.logged.append(msg), check_tools=lambda: None, install_packages=lambda: None,
+            log=lambda msg='': self.logged.append(msg), check_tools=lambda **_kw: None, install_packages=lambda: None,
             ask_folder=lambda key, given, saved: folders[key],
-            find_program=lambda game, keys: (self.program['path'], BASE, self.program, {'contents': self.contents}),
+            find_program=lambda game, keys, quick=False: (self.program['path'], BASE, self.program, {'contents': self.contents}),
             romfs_cfg_ok=lambda cfg: True, missing_fonts=lambda folder: [], check_same_game=lambda rec: None,
             check_game_data=lambda cfg, game: None,
-            run=lambda args, failure: self.calls.append([str(a) for a in args]))
+            run=lambda args, failure, by_code=None: self.calls.append([str(a) for a in args]))
         self.args = types.SimpleNamespace(game=str(self.game), keys=str(keys), firmware=str(firmware), jobs=None,
                                           prepare_only=True)
 
@@ -149,19 +150,45 @@ class BuildStepsTests(unittest.TestCase):
     def test_mods_read_the_game_from_where_it_is_now(self):
         """The game's files were moved: tools/mods.py's copy of romfs.cfg follows, if there is one."""
         vanilla = self.cfg.parent / 'romfs_vanilla.cfg'
-        self.ns.update(romfs_cfg_ok=lambda cfg: False, write_romfs_cfg=lambda *_: self.cfg.write_text('/new/game.nsp\n0\n'))
+        self.ns.update(romfs_cfg_ok=lambda cfg: False, write_romfs_cfg=lambda *_: self.cfg.write_text('/new/game.nsp\n0\n') and None)   # (no check left to start)
         self.ns['build'](self.args)
         self.assertFalse(vanilla.exists())
         vanilla.write_text('/old/game.nsp\n0\n')
         self.ns['build'](self.args)
         self.assertEqual(vanilla.read_text(), '/new/game.nsp\n0\n')
 
+    def test_data_still_checked_that_cannot_be_read_is_checked_first(self):
+        # (a merged base whose bad block is data.arc's own header: its version reads wrong until the block is found)
+        (self.top / 'port' / 'dump' / 'modules').mkdir(parents=True, exist_ok=True)
+        told = []
+        check = types.SimpleNamespace(start=lambda: told.append('start'), finish=lambda: told.append('finish'))
+
+        def version(cfg, game):
+            told.append('read')
+            if 'finish' not in told:
+                raise self.ns['Failed']('another version')
+        self.ns.update(write_romfs_cfg=lambda *a: check, romfs_cfg_ok=lambda cfg: False, check_game_data=version)
+        self.ns['build'](self.args)
+        self.assertEqual(told, ['read', 'start', 'finish', 'read'])   # (and not a second time at the build)
+        told.clear()
+        self.ns.update(write_romfs_cfg=lambda *a: None)   # (nothing left to check: a real other version stops it)
+        with self.assertRaises(self.ns['Failed']):
+            self.ns['build'](self.args)
+
+    def test_no_shaders_beside_the_link_while_blocks_are_searched_for(self):
+        early, merged = self.ns['shaders_early'], types.SimpleNamespace(merged=lambda: True)
+        self.assertTrue(early(16, None))
+        self.assertTrue(early(16, types.SimpleNamespace(merged=lambda: False)))
+        self.assertFalse(early(16, merged))
+        self.assertFalse(early(8, None))
+        self.assertFalse(early(None, None))
+
     def test_compiler_downloaded_while_the_game_files_are_prepared(self):
         # no compiler: step 1 hands back the download, started once the packages are in (step 2),
         # running through the game-file steps, waited for at step 9 (also with --prepare-only)
         download = types.SimpleNamespace(start=lambda: self.calls.append(['compiler start']),
                                          finish=lambda: self.calls.append(['compiler finish']))
-        self.ns.update(check_tools=lambda: download, install_packages=lambda: self.calls.append(['packages']))
+        self.ns.update(check_tools=lambda **_kw: download, install_packages=lambda: self.calls.append(['packages']))
         self.ns['build'](self.args)
         order = [' '.join(c) for c in self.calls]
         start, finish = order.index('compiler start'), order.index('compiler finish')
@@ -340,7 +367,7 @@ class BuildStepsTests(unittest.TestCase):
         self.program.update(version=None)
         probe = self.top / 'port' / 'dump' / 'exefs.probe'
         for build_id, refused in (('1234567890ABCDEF1234567890ABCDEF12345678', True), (MAIN_13, False)):
-            def run(args, failure, build_id=build_id):
+            def run(args, failure, by_code=None, build_id=build_id):
                 self.calls.append([str(a) for a in args])
                 if 'exefs.probe' in ' '.join(map(str, args)):
                     write_main(probe / 'main', build_id)
@@ -447,7 +474,7 @@ class BuildStepsTests(unittest.TestCase):
         asked = []
         self.ns['ask_folder'] = lambda key, given, saved: asked.append(key) or given
 
-        def no_program(game, keys):
+        def no_program(game, keys, quick=False):
             raise self.ns['Failed']('Looked for the game\'s program among the 0 game files in X: there is no Program NCA among them.')
         for keys_there, find in ((False, self.ns['find_program']), (True, no_program)):
             asked.clear()
@@ -463,7 +490,7 @@ class BuildStepsTests(unittest.TestCase):
             self.assertTrue(any('arc.py' in ' '.join(c) for c in self.calls))
         # the game files readable: read for DLC as before, scanned once
         scans = []
-        self.ns['find_program'] = lambda game, keys: scans.append(game) or (self.program['path'], BASE, self.program, {'contents': self.contents})
+        self.ns['find_program'] = lambda game, keys, quick=False: scans.append(game) or (self.program['path'], BASE, self.program, {'contents': self.contents})
         self.args.game, self.args.keys = str(self.game), str(self.top / 'keys')
         self.ns['build'](self.args)
         self.assertEqual(asked, ['game', 'keys'])
@@ -618,15 +645,16 @@ class FirmwareQuestionTests(unittest.TestCase):
         empty = self.top / 'empty'
         empty.mkdir()
         self.assertEqual(self.answer([str(empty), str(self.firmware)]), str(self.firmware))   # (asked again)
-        with self.assertRaises(self.ns['Failed']):   # (given: stops)
-            self.answer([], given=str(empty))
+        self.assertIsNone(self.answer([], given=str(empty)))   # (given: optional, so none - it does not stop the build)
+        self.assertIsNone(self.answer([], given=str(self.top / 'gone')))
 
     def test_no_firmware_argument(self):
         # (build() tells "not given" (None, asked) from --no-firmware ("") and a folder)
         given = []
         self.ns['build'] = given.append
         for argv, firmware in (([], None), (['--no-firmware'], ''), (['--firmware', 'F'], 'F')):
-            with mock.patch.object(sys, 'argv', ['build_game.py', *argv]):
+            # (patch.dict: main() applies "Save disk space", on by default since 0.6.4, to os.environ - not left for the next tests)
+            with mock.patch.object(sys, 'argv', ['build_game.py', *argv]), mock.patch.dict(os.environ):
                 self.assertEqual(self.ns['main'](), 0)
             self.assertEqual(given[-1].firmware, firmware)
 
@@ -691,7 +719,7 @@ class UnattendedFolderTests(unittest.TestCase):
     def test_flag_parsed_and_passed_by_the_launcher_build(self):
         given = []
         self.ns['build'] = given.append
-        with mock.patch.object(sys, 'argv', ['build_game.py', '--no-input']):
+        with mock.patch.object(sys, 'argv', ['build_game.py', '--no-input']), mock.patch.dict(os.environ):
             self.assertEqual(self.ns['main'](), 0)
         self.assertTrue(self.ns['NO_INPUT'])
         script = (ROOT / 'tools/rebuild-all.ps1').read_text(encoding='utf-8')
@@ -699,6 +727,31 @@ class UnattendedFolderTests(unittest.TestCase):
         launcher = (ROOT / 'OpenSmash.Launcher/LauncherForm.cs').read_text(encoding='utf-8')
         start = launcher.index('void StartMaintenanceBuild()')
         self.assertIn('RedirectStandardInput = true', launcher[start:start + 3000])
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows only')
+    def test_only_the_game_with_the_launcher_open(self):
+        # (Settings > Update > Rebuild OpenSmash: the launcher that asks is this folder's OpenSmash.exe and stays open)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'tools').mkdir()
+            for name in ('rebuild-all.ps1', 'find_python.ps1'):
+                shutil.copy(ROOT / 'tools' / name, root / 'tools')
+            (root / 'tools/build_game.py').write_text("print('GAME BUILT')", encoding='utf-8')
+            (root / 'tools/build_launcher.ps1').write_text("Write-Output 'LAUNCHER BUILT'", encoding='utf-8')
+            shutil.copy(Path(os.environ['SystemRoot'], 'System32', 'PING.EXE'), root / 'OpenSmash.exe')
+            launcher = subprocess.Popen([str(root / 'OpenSmash.exe'), '-n', '120', '127.0.0.1'], stdout=subprocess.DEVNULL)
+            try:
+                run = lambda *more: subprocess.run(
+                    ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(root / 'tools/rebuild-all.ps1'), *more],
+                    capture_output=True, text=True, timeout=100)
+                only, whole = run('-GameOnly'), run()
+            finally:
+                launcher.kill()
+                launcher.wait()
+        self.assertEqual(only.returncode, 0, only.stdout + only.stderr)
+        self.assertIn('GAME BUILT', only.stdout)
+        self.assertNotIn('LAUNCHER BUILT', only.stdout)
+        self.assertNotEqual(whole.returncode, 0, whole.stdout)   # (run by hand, it still asks to close the launcher)
 
 
 class CompilerDownloadTests(unittest.TestCase):
@@ -767,6 +820,72 @@ class CompilerDownloadTests(unittest.TestCase):
             with self.assertRaisesRegex(self.ns['Failed'], 'could not build'):
                 self.ns['check_tools']()
 
+    def update_with_an_old_compiler(self, compiles, accept=False, asks='', download=0):
+        """build_with_newer after the soft check, with a made-up recomp.py that stops before its first compile as
+        cc.want_newer does: (its runs' exit codes, the error or None)"""
+        import cc
+        codes, error = [], None
+
+        def recomp(args, **kw):
+            codes.append(cc.COMPILER_OLD if compiles and os.environ.get('SSBU_COMPILER_OLD') == '1' else 0)
+            return subprocess.CompletedProcess(args, codes[-1])
+        self.deps.result = download
+        env = {'SSBU_COMPILER_CHECK_SOFT': '1', 'OPENSMASH_ASKS_LICENSE': asks}
+        self.ns['NO_INPUT'] = True
+        with mock.patch.dict(os.environ, env), mock.patch.object(cc, 'clang_version', lambda clang: (10, 'clang version 10.0.0')), \
+                mock.patch('importlib.reload', lambda module: module), mock.patch.object(subprocess, 'run', recomp), \
+                mock.patch('sys.stdout', new_callable=io.StringIO) as out:
+            for name in ('SSBU_CLANG', 'SSBU_COMPILER_OLD'):
+                os.environ.pop(name, None)
+            self.problems = ['The compiler on this PC is too old: clang version 10.0.0.']
+            self.assertIsNone(self.ns['check_tools']())
+            self.assertEqual(os.environ.get('SSBU_COMPILER_OLD'), '1')
+            try:
+                self.ns['build_with_newer']((['recomp'], 'the build failed', {}), accept)
+            except self.ns['Failed'] as e:
+                error = str(e)
+        self.said = out.getvalue() + '\n'.join(self.logged)
+        return codes, error
+
+    def test_an_update_with_an_old_compiler(self):
+        import cc
+        old = cc.COMPILER_OLD
+        self.assertEqual(self.update_with_an_old_compiler(False, accept=True), ([0], None))   # (compiles nothing)
+        self.assertEqual(self.deps.accepted, [])   # (so nothing was asked or downloaded)
+        self.assertNotIn('WARNING', self.said)
+        self.assertEqual(self.update_with_an_old_compiler(True, accept=True), ([old, 0], None))
+        self.assertEqual(self.deps.accepted, [True])
+        self.assertNotIn('WARNING', self.said)
+        for kw in ({'accept': True, 'download': 1}, {'accept': True, 'download': OSError('no network')}, {}, {'asks': '0'}):
+            self.logged.clear()
+            self.assertEqual(self.update_with_an_old_compiler(True, **kw), ([old, 0], None), kw)   # (it goes on, with the warning)
+            for word in ('WARNING', 'clang version 10.0.0', 'ARCropolis'):
+                self.assertIn(word, self.said, kw)
+
+    def test_the_launcher_asks_for_the_license(self):
+        import cc
+        codes, error = self.update_with_an_old_compiler(True, asks='1')
+        self.assertEqual(codes, [cc.COMPILER_OLD])
+        self.assertIn("Microsoft's license terms", error)
+        self.assertIn('__OPENSMASH_NEED_LICENSE__\n', self.said)
+        launcher = (ROOT / 'OpenSmash.Launcher/LauncherForm.cs').read_text(encoding='utf-8')
+        self.assertIn('__OPENSMASH_NEED_LICENSE__', launcher)
+        self.assertIn('"OPENSMASH_ASKS_LICENSE", "1"', launcher)
+        setup = (ROOT / 'OpenSmash.Launcher/InstallerForm.cs').read_text(encoding='utf-8')
+        question = "The compiler needs Microsoft's C runtime and the Windows SDK (about 570 MB)."
+        self.assertTrue(question in launcher and question in setup)
+
+    def test_nothing_is_removed_before_a_newer_compiler(self):
+        """cc.want_newer: ends the program only with SSBU_COMPILER_OLD=1"""
+        import cc
+        with mock.patch.dict(os.environ, {'SSBU_COMPILER_OLD': '1'}), mock.patch('sys.stdout', new_callable=io.StringIO):
+            with self.assertRaises(SystemExit) as stop:
+                cc.want_newer()
+        self.assertEqual(stop.exception.code, cc.COMPILER_OLD)
+        with mock.patch.dict(os.environ):
+            os.environ.pop('SSBU_COMPILER_OLD', None)
+            self.assertIsNone(cc.want_newer())
+
     def test_downloaded(self):
         self.problems = ['No compiler (clang-cl.exe) was found.']
         import cc
@@ -786,7 +905,7 @@ class CompilerDownloadTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop('SSBU_CLANG', None)
             self.problems = ['the test program does not run.']
-            with mock.patch.object(self.ns['CompilerDownload'], 'ask', classmethod(lambda cls, broken=False: broken)):
+            with mock.patch.object(self.ns['CompilerDownload'], 'ask', classmethod(lambda cls, broken=False, accept=False: broken)):
                 import cc
                 with mock.patch.object(cc, 'WINSYSROOT', 'C:\\x\\deps\\msvc'):
                     self.assertIs(self.ns['check_tools'](), True)   # (asked with broken=True)
@@ -803,19 +922,70 @@ class CompilerDownloadTests(unittest.TestCase):
             self.ns['CompilerDownload'].ask()
 
     def test_download_failed(self):
-        for result in (1, OSError('disk full')):
+        # (the reason as it is: a tester was told "could not be downloaded" of a compiler that was there whole and that
+        # Windows refused to put in its place)
+        for result, said in ((1, 'set up: see above. '), (OSError('disk full'), 'set up: disk full. '),
+                             (PermissionError('Windows refused putting deps\\llvm in place for 30 s.'), r'set up: Windows refused putting deps.llvm in place for 30 s\. ')):
             self.deps.result = result
             download = self.ns['CompilerDownload'].ask()
             download.start()
-            with self.assertRaisesRegex(self.ns['Failed'], 'could not be downloaded'):
+            with self.assertRaisesRegex(self.ns['CompilerFailed'], 'The compiler could not be ' + said):
                 download.finish()
             self.assertIs(self.deps.log, print)
+
+    def test_broken_deps_that_cannot_be_removed(self):
+        # (row 3951 of the testers' reports: a traceback; now the installer's other ways come next)
+        def refused():
+            raise PermissionError('Windows refused deleting msvc for 30 s.')
+        self.deps.remove = refused
+        with self.assertRaisesRegex(self.ns['CompilerFailed'], 'could not be removed to set it up again: Windows refused deleting msvc'):
+            self.ns['CompilerDownload'].ask(broken=True)
 
     def test_ssbu_clang_is_not_replaced(self):
         self.problems = ['SSBU_CLANG\'s compiler could not build a test program.']
         with mock.patch.dict(os.environ, {'SSBU_CLANG': 'C:\\mine\\clang-cl.exe'}):
             with self.assertRaisesRegex(self.ns['Failed'], 'could not build'):
                 self.ns['check_tools']()
+
+
+class OldCompilerTests(unittest.TestCase):
+    """windows_compiler_problem with a clang older than cc.MIN_CLANG (a tester's LLVM in Program Files knew neither
+    __builtin_roundeven nor /MAP:): refused before anything is compiled, so check_tools gets one of ours."""
+    def problem(self, said, env=None):
+        import cc
+        ran = []
+
+        def run(args, **kw):
+            ran.append(args)
+            if '--version' in args:
+                return subprocess.CompletedProcess(args, 0, said, '')
+            return subprocess.CompletedProcess(args, 1, '', 'made up: not compiled')
+        with mock.patch.object(subprocess, 'run', run), mock.patch.object(cc, 'CLANG', sys.executable), \
+                mock.patch.dict(os.environ, env or {}):
+            if not env:
+                os.environ.pop('SSBU_CLANG', None)
+            return BUILD['windows_compiler_problem'](cc), ran
+
+    def test_versions(self):
+        for said, old in (('clang version 10.0.0\nTarget: x86_64-pc-windows-msvc\n', True), ('clang version 16.0.6\n', True),
+                          ('clang version 17.0.1\n', False), ('clang version 23.1.3 (https://github.com/llvm/llvm-project 1234)\n', False),
+                          ('clang version 9.0.1 (tags/RELEASE_901/final)\n', True), ('something else\n', False)):
+            problem, ran = self.problem(said)
+            self.assertEqual('too old' in problem, old, said)
+            self.assertEqual(len(ran), 1 if old else 2, said)   # (an old one: nothing compiled)
+        self.assertIn('clang version 10.0.0', self.problem('clang version 10.0.0\n')[0])
+        self.assertIn('SSBU_CLANG', self.problem('clang version 10.0.0\n', {'SSBU_CLANG': 'C:\\mine\\clang-cl.exe'})[0])
+
+
+class RunTests(unittest.TestCase):
+    def test_a_failed_link_does_not_blame_the_memory(self):
+        """run(): the text for the exit code that has one of its own, else the general one"""
+        ns = dict(BUILD, log=lambda *a: None)
+        run = types.FunctionType(BUILD['run'].__code__, ns, 'run', BUILD['run'].__defaults__)
+        for code, said in ((29, 'the linker'), (1, 'fewer jobs')):
+            with mock.patch.object(subprocess, 'run', lambda args, **kw: subprocess.CompletedProcess(args, code)):
+                with self.assertRaisesRegex(BUILD['Failed'], said):
+                    run(['x'], 'fewer jobs', {29: 'the linker'})
 
 
 class MarkerTests(unittest.TestCase):
@@ -1041,7 +1211,7 @@ class VersionFileTests(unittest.TestCase):
         self.arc = types.ModuleType('arc')
         self.arc.Arc = lambda cfg: types.SimpleNamespace(version=0x0D0005)   # (data.arc 13.0.5)
         nso = types.ModuleType('nso')
-        nso.Module = lambda path: types.SimpleNamespace(build_id='ABCD')
+        nso.build_id = lambda path: 'ABCD'
         patcher = mock.patch.dict(sys.modules, {'arc': self.arc, 'nso': nso})
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -1062,6 +1232,19 @@ class VersionFileTests(unittest.TestCase):
         self.ns['write_version']()
         self.assertFalse((self.top / 'version.txt').exists())
         self.assertIn('could not be read', self.logged[-1])
+
+
+
+class MacWritersTests(unittest.TestCase):
+    """The processes writing the C on macOS: a processor each with our own compiler, what the memory holds with clang's."""
+    def test_writers(self):
+        def writers(machine, **env):
+            with mock.patch.object(platform, 'machine', lambda: machine), \
+                    mock.patch.object(os, 'cpu_count', lambda: 8), mock.patch.dict(os.environ, env):
+                if not env:
+                    os.environ.pop('SSBU_OCC', None)
+                return BUILD['mac_writers'](4)
+        self.assertEqual([writers('arm64'), writers('arm64', SSBU_OCC='0'), writers('x86_64')], [8, 4, 4])
 
 
 if __name__ == '__main__':

@@ -2,29 +2,29 @@
 
 [← README](../README.md) · [Install](INSTALL.md) · [Linux](LINUX.md) · [Technical guide](TECHNICAL.md)
 
-Upstream OpenSmash translates the game's ARM64 code into C and compiles it ahead of time, taking 30 minutes to several hours and ~60 GB of disk space. **OSU-Dragoon** replaces static recompilation with **Dragoon**, an MIT-licensed optimizing JIT library written in Rust (in its own repository), while keeping the Switch HLE runtime (Vulkan/Direct3D 11 graphics, audio, controllers, modding, and rollback netplay).
+Upstream OpenSmash translates the game's ARM64 code into C and x86-64 code and compiles it on your PC. **OSU-Dragoon** (based on OpenSmash 0.6.4) replaces static recompilation with **Dragoon**, an MIT-licensed optimizing JIT library written in Rust (in its own repository), while keeping the Switch HLE runtime (Vulkan/Direct3D 11 graphics, audio, controllers, modding, and rollback netplay).
 
 ## Comparison with static recompilation
 
 | | Static recompilation (upstream) | Dragoon JIT |
 | :--- | :--- | :--- |
-| Setup & build | Generates and compiles gigabytes of C (30 min – hours, ~60 GB) | Pre-built runtime; the launcher finds the game files and reads them in place (seconds) |
+| Setup & build | Generates and compiles the game's code (5–30 min on most PCs, a compiler to download, ~8 GB free; 0.6.3: 30 min – hours) | Pre-built runtime; the launcher finds the game files and reads them in place (seconds) |
 | Function hooks | Immediate, except inlined call sites require a rebuild | Immediate |
 | Inline hooks & code patches | Logged in `dump/skyline/`, active after rebuild + restart | Immediate |
 | Dynamic / fighter NROs | Extracted to `dump/nro/` and recompiled ahead of time | Loaded directly from guest memory on `nn::ro::LoadModule` |
-| Rollback dirty tracking | OS page protection (`GetWriteWatch` / `userfaultfd`) | Inline 256-byte store marks (`dragoon_marks`), ~18× faster saves |
+| Rollback dirty tracking | Store marks of its own since 0.6.4 (not compared yet); 0.6.3: OS page protection (`GetWriteWatch` / `userfaultfd`) | Inline 256-byte store marks (`dragoon_marks`), ~18× faster saves than with page protection |
 | First start | — | Precompiles game functions on low-priority background threads |
 | Subsequent starts | — | Also compiles what prior sessions recorded (`dump/modules/ran.bin`), and what ran before comes first |
 
 ## Linux AppImage
 
-The pre-built Linux package (`OpenSmash-x86_64.AppImage`, ~95 MB) bundles the Dragoon runtime (`build-linux/ssbu`), the Vulkan shader translator (`libssbu_glslang.so`), `shaderaot`, SDL2 (with libusb for GameCube adapters), DXVK fallback libraries, the Avalonia launcher, and an isolated Python environment (for mods and HDR, and for unpacking the AppImage). Nothing is compiled or installed system-wide.
+The pre-built Linux package (`OpenSmash-x86_64.AppImage`, ~95 MB) bundles the Dragoon runtime (`build-linux/ssbu`), the shader tool (`build-linux/shaderaot`) with the lists it works from (`media/`: `vulkan_pipelines.warm`, `vulkan_pipelines.groups`, `shader_prewarm*.txt`), SDL2 (with libusb for GameCube adapters), DXVK fallback libraries, the Avalonia launcher, and an isolated Python environment (for mods and HDR, and for unpacking the AppImage). Nothing is compiled or installed system-wide.
 
 **Requirements:** x86-64 CPU with **AVX2**, a **Vulkan** driver, Ubuntu 22.04+ (glibc 2.35+), and your own copy of *Super Smash Bros. Ultimate* **13.0.5** with `prod.keys` and `title.keys`.
 
 1. Make `OpenSmash-x86_64.AppImage` executable and run it. It unpacks into `~/.local/share/OpenSmash` (`OPENSMASH_HOME` overrides the path) and opens the launcher.
 2. If your game and keys are in an emulator's folders (yuzu, its forks, Ryujinx, Flatpak installs too), the launcher finds them and sets itself up. Otherwise choose the two folders. Modding plugins are fetched only if you enable mods or HDR.
-3. Click **Play Now**.
+3. Choose a way to play, then **Play**.
 
 Game data (`.nsp`/`.xci`/`.nca`) and the 13.0.5 BKTR update patch are read **in place** via `romfs.crypt`. Leave your source game files where they are; if you move them, re-run setup.
 
@@ -33,7 +33,7 @@ Game data (`.nsp`/`.xci`/`.nca`) and the 13.0.5 BKTR update patch are read **in 
 The launcher does it itself ([`OpenSmash.Core/GameFiles/`](../OpenSmash.Core/GameFiles)), with no Python, PowerShell or installer: it reads the packages' headers, copies the game's program into `dump/exefs`, takes the fonts from the firmware if you chose one, writes the map of the game's data with its update (`dump/modules/romfs.cfg`), and lists your DLC (`aoc.cfg`). The game reads its own program when it starts ([`runtime/dragoon_modules.c`](../runtime/dragoon_modules.c)). Without a window: `OpenSmash-Launcher --setup --game <folder> --keys <folder> [--firmware <folder>]`.
 
 ### Updating & removing
-- **Automatic updates:** **Settings → Update** checks [GitHub Releases](https://github.com/AlephZeroChill/osu-dragoon/releases), verifies the SHA-256 digest, and updates the installation in place (`--update-only`) while preserving saves, mods, and settings.
+- **Automatic updates:** **Settings → Manage Install → Update** checks [GitHub Releases](https://github.com/AlephZeroChill/osu-dragoon/releases), verifies the SHA-256 digest, and updates the installation in place (`--update-only`) while preserving saves, mods, and settings.
 - **Manual update:** Run a newer AppImage directly.
 - **Without FUSE:** Run with `APPIMAGE_EXTRACT_AND_RUN=1`.
 - **Uninstall:** Delete `~/.local/share/OpenSmash` (back up `save/` first if needed).
@@ -41,17 +41,20 @@ The launcher does it itself ([`OpenSmash.Core/GameFiles/`](../OpenSmash.Core/Gam
 ### Packaging an AppImage from git
 
 ```bash
-python3 tools/linux/ready_made.py [--tag vX.Y.Z] [--out dist-linux]
+python3 tools/linux/ready_made.py [--tag vX.Y.Z-dragoon.N] [--icons opensmash-fighter-icons.zip] [--out dist-linux]
 ```
 
 Requires the build dependencies below, the .NET 8 SDK, `mksquashfs` (`squashfs-tools`, or `MKSQUASHFS=...`), and Podman or Docker. Links against an Ubuntu 22.04 sysroot (glibc 2.35) and fails if any local host path leaks into the output.
 
+- **Tag:** `v<OpenSmash version>-dragoon.<N>`. The launcher installs a release only if its tag is higher than its own. A test package needs one between two releases, such as `v0.6.4-dragoon.6.1`: with an older tag, or none, the launcher offers to replace it. Put the `.AppImage` and its `.sha256` into a normal GitHub release: one marked as a pre-release is not found.
+- **Fighter icons:** with `--icons`, a zip made by [`tools/release/fighter_icons.py`](../tools/release/fighter_icons.py), the launcher has the fighters' pictures from the start. Without it, it downloads them, or shows initials.
+
 ## Native Vulkan on Linux
 
 Linux defaults to **native Vulkan** (`renderer = auto`) on AMD, NVIDIA, and Intel GPUs:
-- **Shaders:** Maxwell GPU bytecode is translated directly to SPIR-V via `libssbu_glslang.so` (glslang 16.6.0, with `vkd3d-shader` built in as fallback) and cached in `dump/shadercache/`.
+- **Shaders:** Maxwell GPU bytecode is translated to HLSL and then to SPIR-V by OpenSmash's own translator ([`tools/hlsl_spirv.h`](../tools/hlsl_spirv.h)), with `vkd3d-shader` for the few programs it does not know. Both are linked into the program. The results are kept in `dump/shadercache/`.
 - **Windowing:** Uses SDL2's Vulkan surface API across both X11 and Wayland.
-- **Fast startup:** Launch does not block on upfront 65,000-shader pre-compilation (`SSBU_PREPARE_SHADERS=1` opts into blocking pre-compilation). Shaders compile asynchronously on demand while the launcher pre-compiles the remaining cache in the background between sessions.
+- **Fast startup:** A start does not wait for shaders that are not prepared yet: they are made at their first use, and the launcher prepares all of them in the background while no game runs. Once that is done, every start loads them all before the menus. `SSBU_PREPARE_SHADERS=1` prepares them before the first frame instead.
 - **Fallback:** Set `renderer = direct3d11` (or `SSBU_RENDERER=direct3d11`) to use DXVK (Direct3D 11 on Vulkan). Under `auto`, Vulkan automatically falls back to DXVK if Vulkan cannot initialize, loses the device on the current driver, or exits before 600 frames twice in a row.
 
 ## Building from source
@@ -70,6 +73,10 @@ python3 tools/build_game.py --dragoon
 powershell -ExecutionPolicy Bypass -File tools\install_opensmash.ps1 -SkipBuild
 deps\venv\Scripts\python.exe tools\build_game.py --dragoon
 ```
+
+OpenSmash's own compiler (`tools/occ*.py`), the recompiled game's store marks and the pre-built runtime belong to a build without Dragoon: with `--dragoon` none of them is run or downloaded, and there is no big compile to wait for. The Linux build kit has no Rust, so on systems that come as an image (Bazzite, SteamOS) `install-opensmash.sh --dragoon` builds in a container.
+
+Such a build reads the game and its update where they are, like the AppImage (`SSBU_DATA_IN_PLACE=0` or `SSBU_UPDATE_IN_PLACE=0` copies them instead; [UPDATES.md](UPDATES.md) has the details).
 
 Subsequent builds remember the last mode (`dragoon.txt` beside `ssbu`). Pass `--no-dragoon` to switch back to static recompilation.
 
@@ -138,7 +145,7 @@ Mark-based rollback ([`runtime/rt_marks.h`](../runtime/rt_marks.h), [`runtime/hl
 
 Mario vs. Fox on Battlefield, 3-frame latency, 2-frame input delay (~1 rollback every 9 frames), 900 frames, mean (min–max) across 4 alternating runs in milliseconds:
 
-| Metric | Dragoon | Dragoon (`SSBU_RB_MARKS=0`) | Static recomp |
+| Metric | Dragoon | Dragoon (`SSBU_RB_MARKS=0`) | Static recomp (0.6.3) |
 | :--- | ---: | ---: | ---: |
 | Save | 0.15 (0.14–0.15) | 2.7 (2.6–2.7) | 2.8 (2.6–3.3) |
 | Load (rollback) | 0.23 (0.22–0.24) | 2.9 (2.9–2.9) | 5.6 (5.4–6.0) |
@@ -154,7 +161,7 @@ Mario vs. Fox on Battlefield, 3-frame latency, 2-frame input delay (~1 rollback 
 
 ### Full game throughput (Linux x86-64 AVX2)
 
-Mario vs. Link on Battlefield (`SSBU_SPEED=0`, `SSBU_CORES=0`), mean (min–max) of 4 alternating runs, verified identical `SSBU_FIGHT_HASH` logs:
+Mario vs. Link on Battlefield (`SSBU_SPEED=0`, `SSBU_CORES=0`), mean (min–max) of 4 alternating runs, verified identical `SSBU_FIGHT_HASH` logs. Everything under Benchmarks was measured before 0.6.4, against the recompiled code of that time:
 
 | Metric | Dragoon | Static recomp | Dragoon / recomp |
 | :--- | ---: | ---: | ---: |

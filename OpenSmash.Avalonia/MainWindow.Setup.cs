@@ -1,6 +1,7 @@
 using Avalonia.Threading;
 using OpenSmash.Core;
-using OpenSmash.Core.GameFiles;
+using OpenSmash.Core.GameImport;
+using OpenSmash.Launcher;
 
 namespace OpenSmash;
 
@@ -18,43 +19,58 @@ public sealed partial class MainWindow
         int turn=++_scanTurn;
         var p=_project;
         string game=Surface.GameFolder,keys=Surface.KeysFolder;
-        if(!Surface.CheckFolders())return;
-        Surface.ShowScan("Looking at your game files…",null);
+        if(!Surface.CheckFolders()&&!Surface.FilesWrong)return;   // (looked at again: they may be right now)
+        Surface.CheckingFiles=true;
         GameScan? scan=null;string problem="";
-        try{scan=await Task.Run(()=>GameScan.Of(game,keys));problem=scan.Problem??"";}
+        try{scan=await Task.Run(()=>GameScan.Of(game,keys));}
         catch(Exception error) when(error is GameFilesException or IOException or UnauthorizedAccessException){problem=error.Message;}
-        if(_closed||turn!=_scanTurn||p!=_project||Surface.IsInstalling)return;
-        if(scan==null||problem!=""){Surface.ShowScan(problem,false);return;}
-        bool compressed=scan.Contents.Any(c=>c.Container?.EndsWith(".nsz",StringComparison.OrdinalIgnoreCase)==true);
-        int dlc=scan.Contents.Where(c=>c.App==scan.Program.App&&c.Kind=="dlc").Select(c=>c.TitleId).Distinct().Count();
-        Surface.ShowScan($"Super Smash Bros. Ultimate {GameVersion.Required}"+(dlc>0?$", {dlc} DLC items":", no DLC")
-            +(compressed?". It is compressed (.nsz): setup makes a plain copy first, which takes minutes and about 20 GB.":""),true);
-        if(p.IsBuilt||compressed||Surface.HasPrompt||Surface.CurrentView!="installer:setup"||_setUpBefore==game+"\n"+keys)return;
+        if(turn!=_scanTurn)return;   // (a later look says what is there)
+        Surface.CheckingFiles=false;
+        if(_closed||p!=_project||Surface.IsInstalling||Surface.GameFolder!=game||Surface.KeysFolder!=keys)return;
+        Surface.KnowScan(scan,problem);
+        bool compressed=scan?.Contents.Any(c=>c.Container?.EndsWith(".nsz",StringComparison.OrdinalIgnoreCase)==true)==true;
+        if(scan?.Program==null||p.IsBuilt||compressed||Surface.HasPrompt||Surface.CurrentView!="installer:setup"||_setUpBefore==game+"\n"+keys)return;
         _setUpBefore=game+"\n"+keys;
         await SetUp(p);
     }
 
     async Task SetUp(Project p)
     {
-        if(!Surface.CheckFolders()){Surface.Alert("CHOOSE YOUR FILES","The line under each folder says what is missing.");return;}
+        if(!Surface.CheckFolders()||Surface.FilesWrong){Surface.SayFilesWrong();return;}
+        Directory.CreateDirectory(p.PathIn("build","logs"));
+        using var alone=OneSetup.Begin(p);
+        if(alone==null){Surface.Alert("Setup is running already","Another launcher is setting up this folder. Close it first.");return;}
         var folders=new SetupFolders(Surface.GameFolder,Surface.KeysFolder,Surface.FirmwareFolder);
-        Surface.BeginInstall();_installerCancel=new CancellationTokenSource();int exit=1;bool report=false;
+        ChosenFolders.Keep(p,folders.Game,folders.Keys,folders.Firmware,Surface.Username);
+        FirstVolume.Write(p);
+        Surface.BeginInstall();_installerCancel=new CancellationTokenSource();int exit=1;string last="";var awake=new KeepAwake();
         try
         {
             var stop=_installerCancel.Token;
             await Task.Run(()=>GameSetup.RunLogged(p.Root,folders,line=>Dispatcher.UIThread.Post(()=>Surface.ReceiveInstallLine(line)),stop),stop);
             exit=0;
         }
-        catch(OperationCanceledException){exit=130;Surface.ReceiveInstallLine("Setup stopped.");}
-        catch(Exception error){report=error is not GameFilesException;Surface.ReceiveInstallLine("ERROR: "+error.Message);}
+        catch(OperationCanceledException){exit=130;last="Setup stopped.";}
+        catch(Exception error){last="ERROR: "+error.Message;}
         finally
         {
             await Dispatcher.UIThread.InvokeAsync(()=>{},DispatcherPriority.Background);   // (the lines still on their way come first)
-            _installerCancel.Dispose();_installerCancel=null;
-            Surface.EndInstall(exit);
-            if(report&&!_closeAfterInstall)ReportInstallStop(p,exit);
-            Surface.SetProject(p);
+            if(last!="")Surface.ReceiveInstallLine(last);
+            awake.Dispose();_installerCancel.Dispose();_installerCancel=null;
+            Surface.EndInstall(exit);Surface.SetProject(p);
             if(_closeAfterInstall)Close();
         }
+        if(_closed||_closeAfterInstall)return;
+        if(exit==0){_=GameSoundsStart();Surface.SayUnconfirmed();OfferSignIn();}
+    }
+
+    /// <summary>The game is read from the player's own file: when that is no longer where it was, Play and the shaders say so, and
+    /// lead back to the setup.</summary>
+    bool GameFilesMoved(Project p)
+    {
+        if(p.MovedGameFile is not { } file)return false;
+        Surface.Confirm("Your game files have moved",UiLocale.Format("{0} is no longer in {1}. Connect its drive or run setup again.",Path.GetFileName(file),Path.GetDirectoryName(file)??""),
+            ()=>Surface.Navigate("setup"),"Open setup",main:true);
+        return true;
     }
 }

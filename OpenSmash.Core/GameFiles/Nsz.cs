@@ -10,7 +10,7 @@ using System.Text;
 using System.Threading;
 using ZstdSharp;
 
-namespace OpenSmash.Core.GameFiles
+namespace OpenSmash.Core.GameImport
 {
     public static class Nsz
     {
@@ -27,7 +27,7 @@ namespace OpenSmash.Core.GameFiles
             log("  " + info.Name + ": compressed (.nsz): making a plain copy in dump/nsz (once, some minutes)");
             Directory.CreateDirectory(folder);
             if (new DriveInfo(Path.GetFullPath(folder)).AvailableFreeSpace < info.Length + info.Length / 10)
-                throw new GameFilesException($"There is no room for a plain copy of {info.Name}: it needs more than {info.Length / 1e9:N0} GB in {folder}. Free some space, or use an .nsp of the game.");
+                throw new GameFilesException($"A plain copy of {info.Name} needs more than {info.Length / 1e9:N0} GB of free space in {folder}. Free some space, or use an .nsp of the game.");
             Convert(path, made, stop);
             File.WriteAllText(stamp, wanted + "\n");
             return made;

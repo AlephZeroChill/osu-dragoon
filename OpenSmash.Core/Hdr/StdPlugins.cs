@@ -70,10 +70,40 @@ namespace OpenSmash.Core.Hdr
             catch (IOException) { return true; }
         }
 
-        public static bool HasArcropolisResources(string root)
+        // ARCropolis' in-game menu, in its release beside the plugin (tools/std_plugins.py MENU_FILES)
+        const string Menu = "ultimate/arcropolis/resources/";
+        static readonly string[] MenuFiles = new[] { "config.json", "ui/message/msg_menu.xmsbt" }
+            .Concat(new[] { "arcadia", "arcadia_top", "arcadia_config", "arcadia_loglevel", "arcadia_workspace", "arcadia_changelog" }
+                .Select(n => $"ui/layout/menu/arcadia/{n}/layout.arc")).Select(n => Menu + n).ToArray();
+
+        static string MenuPath(string root, string member) => Path.Combine(root, "dump", "skyline", "sd", member.Replace('/', Path.DirectorySeparatorChar));
+
+        /// <summary>ARCropolis' menu files that are gone although the plugin is there.</summary>
+        public static List<string> MenuFilesMissing(string root) => !File.Exists(Path.Combine(Folder(root), "libarcropolis.nro"))
+            ? new List<string>() : MenuFiles.Where(m => !File.Exists(MenuPath(root, m))).ToList();
+
+        /// <summary>The missing ones alone put back; the plugin (HDR's may be a newer one) stays as it is.</summary>
+        static async Task FetchMenuFilesAsync(string root, Action<string> log, CancellationToken ct, HttpClient http)
         {
-            string res = Path.Combine(root, "dump", "skyline", "sd", "ultimate", "arcropolis", "resources");
-            return Directory.Exists(res) && Directory.EnumerateFiles(res, "*", SearchOption.AllDirectories).Any();
+            var missing = MenuFilesMissing(root);
+            if (missing.Count == 0) return;
+            var spec = All["libarcropolis.nro"];
+            using var patience = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            patience.CancelAfter(TimeSpan.FromSeconds(60));
+            using var zip = new ZipArchive(new MemoryStream(await http.GetByteArrayAsync(spec.Url, patience.Token).ConfigureAwait(false)), ZipArchiveMode.Read);
+            using (var plugin = (zip.GetEntry(spec.ZipMember) ?? throw new InvalidDataException("the download has no ARCropolis")).Open())
+                if (!Convert.ToHexString(await SHA256.HashDataAsync(plugin, ct).ConfigureAwait(false)).Equals(spec.Sha256, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("the download isn't the release checked here");
+            foreach (string m in missing) if (zip.GetEntry(m) is { } entry) WriteMenuFile(root, m, entry);
+            log?.Invoke($"ARCropolis' menu files: {missing.Count} put back");
+        }
+
+        static void WriteMenuFile(string root, string member, ZipArchiveEntry entry)
+        {
+            string path = MenuPath(root, member);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            entry.ExtractToFile(path + ".tmp", overwrite: true);
+            File.Move(path + ".tmp", path, overwrite: true);
         }
 
         public static async Task EnsureAsync(string root, IEnumerable<string> names, Action<string> log, CancellationToken ct, HttpClient http = null)
@@ -84,11 +114,10 @@ namespace OpenSmash.Core.Hdr
             {
                 if (!All.TryGetValue(name, out var spec)) continue;
                 string dest = Path.Combine(dir, name);
-                bool need = !File.Exists(dest) || IsOutdated(root, name);
-                if (!need && name.Equals("libarcropolis.nro", StringComparison.OrdinalIgnoreCase) && !HasArcropolisResources(root))
-                    need = true;
-                if (!need) continue;
-                await FetchOneAsync(root, spec, log, ct, http ?? Http).ConfigureAwait(false);
+                if (!File.Exists(dest) || IsOutdated(root, name)) await FetchOneAsync(root, spec, log, ct, http ?? Http).ConfigureAwait(false);
+                else if (name.Equals("libarcropolis.nro", StringComparison.OrdinalIgnoreCase))
+                    try { await FetchMenuFilesAsync(root, log, ct, http ?? Http).ConfigureAwait(false); }
+                    catch (Exception e) when (!ct.IsCancellationRequested) { log?.Invoke("ARCropolis' menu files are missing and could not be fetched now: " + e.Message); }   // (HDR runs without them)
             }
         }
 
@@ -137,13 +166,8 @@ namespace OpenSmash.Core.Hdr
                 using var zip = new ZipArchive(new MemoryStream(raw), ZipArchiveMode.Read);
                 foreach (var entry in zip.Entries)
                 {
-                    if (!entry.FullName.StartsWith("ultimate/arcropolis/resources/", StringComparison.Ordinal) || entry.FullName.EndsWith('/'))
-                        continue;
-                    string outPath = Path.Combine(root, "dump", "skyline", "sd", entry.FullName.Replace('/', Path.DirectorySeparatorChar));
-                    Directory.CreateDirectory(Path.GetDirectoryName(outPath)!);
-                    using var es = entry.Open();
-                    using var fs = File.Create(outPath);
-                    es.CopyTo(fs);
+                    if (entry.FullName.StartsWith(Menu, StringComparison.Ordinal) && !entry.FullName.EndsWith('/') && !entry.FullName.Split('/').Contains(".."))
+                        WriteMenuFile(root, entry.FullName, entry);
                 }
             }
             log?.Invoke($"{spec.FileName} {spec.Version}: fetched{ported}");

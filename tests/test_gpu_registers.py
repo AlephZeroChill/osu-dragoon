@@ -44,6 +44,17 @@ u64 rt_now_ns(void) { return 0; }
 _Noreturn void rt_fatal(const char *fmt, ...) { puts(fmt); exit(1); }
 u64 rt_clock_ns(void) { return 0; }
 u32 gpu_syncpt_min[SYNCPT_MAX], gpu_syncpt_max[SYNCPT_MAX];
+#ifdef __linux__   /* (no rollback here: nothing runs apart from the game's memory) */
+#include "gpu_apart.h"
+volatile int gpu_apart_ask;
+int gpu_apart_on;
+const u32 *gpu_apart_stop(const u32 *w, u64 at, u64 n) { (void)at; (void)n; return w; }
+const u32 *gpu_apart_list(u32 entry) { (void)entry; return NULL; }
+void gpu_apart_entries(const u64 *entries, u32 count, u32 at) { (void)entries; (void)count; (void)at; }
+const void *gpu_apart_read(const void *host, u64 n) { (void)n; return host; }
+int gpu_apart_write(u64 guest, const void *src, u64 n) { (void)guest; (void)src; (void)n; return 0; }
+void gpu_apart_missed(u64 guest, u64 n) { (void)guest; (void)n; }
+#endif
 
 static void registers(const u32 *r) { for (u32 i = 0; i < 0x1000; i += 2) tell(*(const u64 *)(r + i)); }
 static void clear(const u32 *r, u32 a) { registers(r); tell(a); }

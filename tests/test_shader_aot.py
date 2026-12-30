@@ -2,6 +2,7 @@
 import os
 import importlib.util
 import runpy
+import struct
 from pathlib import Path
 import sys
 import types
@@ -11,6 +12,30 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'tools'))
 import shader_aot  # noqa: E402
+
+
+class ContainersTests(unittest.TestCase):
+    """The files of data.arc that hold programs, from a made-up file table."""
+    def arc(self, files, regions=14):
+        """files: [(extension, flags, [each data entry's offset, None for the empty one])]."""
+        paths, infos, datas = b'', [], []
+        for i, (ext, flags, offsets) in enumerate(files):
+            paths += struct.pack('<4Q', i << 40 | 0x1234, shader_aot.A.hash40(ext), 0, 0)
+            infos.append((0, 0, len(datas), flags))
+            datas += [(o or 0, 100 if o else 0, 200 if o else 0, 3) for o in offsets]
+        tables = {'info_indices': [(0, i) for i in range(len(files))], 'infos': infos}
+        return types.SimpleNamespace(t=paths, tab={'paths': (0, 32, len(files))}, regions=regions, _entry=lambda table, i, _f: tables[table][i],
+                                     _data=lambda i: datas[i] if i < len(datas) else None)
+
+    def test_a_file_stored_once_per_region_or_language(self):
+        """Its first entry is empty and the others follow (Shulk's effects: each region's programs were left out)."""
+        found = shader_aot.containers(self.arc([('eff', 0x1000, [10]), ('eff', 0x9000, [None, *range(20, 34)]), ('arc', 0x11000, [None, 40, 41, 42, 43, 44]),
+                                                ('nushdb', 0x10, [50]), ('bin', 0, [60]), ('eff', 0x1000, [10])]))
+        self.assertEqual([(e, w[0]) for e, w in found], [('eff', 10), *(('eff', o) for o in range(20, 34)), *(('arc', o) for o in range(40, 45)), ('nushdb', 50)])
+
+    def test_regions_that_share_their_data_and_an_entry_past_the_table(self):
+        found = shader_aot.containers(self.arc([('eff', 0x9000, [None, 20, 20, 21])]))
+        self.assertEqual([w[0] for _e, w in found], [20, 21])
 
 
 @unittest.skipUnless(importlib.util.find_spec('zstandard'), 'needs the zstandard fallback package')
@@ -101,11 +126,13 @@ PS_WORD = 2 | 3 << 5 | 5 << 10 | 3 << 17   # a pixel program's
 MRT, KILLS = 1 << 14, 1 << 15              # (flags most pixel programs have in that word)
 
 
-def blob_with(size, programs):
-    """size zero bytes with each (offset, first word) put in."""
+def blob_with(size, programs, code=b'\x01'):
+    """size zero bytes with each (offset, first word) put in, and something where its code begins."""
     data = bytearray(size)
     for at, word in programs:
         data[at:at + 4] = word.to_bytes(4, 'little')
+        if at + 0x50 < size:
+            data[at + 0x50:at + 0x50 + len(code)] = code
     return bytes(data)
 
 
@@ -123,6 +150,10 @@ class ScanTests(unittest.TestCase):
     def test_databases_on_8_byte_boundaries(self):
         data = blob_with(0x400, [(0x10, VS_WORD), (0x108, PS_WORD | MRT), (0x204, VS_WORD)])
         self.assertEqual(self.scan('nushdb', data), [(0, 0xF8), (1, 0x2F8)])   # (not the one 4 bytes off)
+
+    def test_a_picture_that_begins_like_a_program(self):
+        data = blob_with(0x800, [(0x130, VS_WORD)]) + blob_with(0x800, [(0x130, PS_WORD)], code=b'')
+        self.assertEqual(self.scan('arc', data), [(0, len(data) - 0x130)])
 
     def test_effects_on_256_byte_boundaries_and_0x30(self):
         data = blob_with(0x400, [(0x30, VS_WORD), (0x130, PS_WORD | KILLS), (0x140, PS_WORD)])
@@ -190,77 +221,70 @@ class ScanTests(unittest.TestCase):
             self.assertEqual(unread, 1)
             self.assertEqual(len(errors), 1)
 
-    def test_hdr_stamp_and_marker_update(self):
-        import json, tempfile
+    def test_hdr_is_part_of_what_the_shaders_are_made_for(self):
+        """Installed or updated: they are prepared again. complete.txt says which HDR they were made with, for tools/hdr.py."""
+        import json, shutil, tempfile
         with tempfile.TemporaryDirectory() as d:
+            def installed(record):
+                (Path(d) / 'dump' / 'hdr' / 'installed.json').write_text(json.dumps(record))
+            for path in ('runtime', 'media', 'dump/hdr', 'dump/shadercache', *('mods/' + m for m in shader_aot.HDR_MODS)):
+                (Path(d) / path).mkdir(parents=True, exist_ok=True)
+            for path in ('runtime/gpu_shader_cache.h', 'media/vulkan_pipelines.warm'):
+                shutil.copyfile(Path(shader_aot.ROOT) / path, Path(d) / path)
+            cache, cards = Path(d) / 'dump' / 'shadercache', [('10de:2684', '555.0')]
+            parts = lambda: shader_aot.state_parts(d, str(cache), cards)   # noqa: E731
+            without = parts()
+            self.assertNotIn('hdr', without)
             self.assertEqual(shader_aot.hdr_stamp(d), '')
-            for m in shader_aot.HDR_MODS:
-                (Path(d) / 'mods' / m).mkdir(parents=True)
-            (Path(d) / 'dump' / 'hdr').mkdir(parents=True)
-            (Path(d) / 'dump' / 'hdr' / 'installed.json').write_text(
-                json.dumps({'version': 'v0.50.12', 'sha256': 'cb344d669538d1766524e0a694ec3b9a'}))
+            installed({'version': 'v0.50.12', 'sha256': 'cb344d669538d1766524e0a694ec3b9a'})
             self.assertEqual(shader_aot.hdr_stamp(d), 'v0.50.12:cb344d669538')
-            cache = Path(d) / 'dump' / 'shadercache'
-            cache.mkdir(parents=True)
-            # Without complete.txt, update_marker_hdr is a no-op
-            self.assertFalse(shader_aot.update_marker_hdr(str(cache), 'v0.50.12:cb344d669538'))
-            (cache / 'complete.txt').write_text(shader_aot.marker_text(10, 'g1052.01100600', 1002))
-            self.assertTrue(shader_aot.update_marker_hdr(str(cache), 'v0.50.12:cb344d669538'))
+            first = parts()
+            shader_aot.R.Run(str(cache), first).end()
+            self.assertEqual(shader_aot.R.answer(str(cache), first)['state'], 'ready')
+            installed({'version': 'v0.50.13', 'sha256': 'd1766524e0a694ec3b9acb344d669538'})
+            said = shader_aot.R.answer(str(cache), parts())
+            self.assertEqual((said['state'], said['why']), ('needed', shader_aot.R.WHY['hdr']))
+            self.assertEqual({k: v for k, v in parts().items() if k != 'hdr'}, without)
+            installed({'version': 'incomplete'})
+            self.assertEqual(parts(), without)
+
+            (cache / 'complete.txt').write_text(shader_aot.marker_text(10, 'g1052.01100600', 1002, 'v0.50.12:cb344d669538'))
             self.assertIn('\nhdr v0.50.12:cb344d669538\n', (cache / 'complete.txt').read_text())
-            # hdr._invalidate_hdr_shaders strips the hdr line and removes vulkan_pipelines.done
             import hdr as hdr_mod
             (cache / 'vulkan_pipelines.done').write_text('x\n')
             hdr_mod._invalidate_hdr_shaders(types.SimpleNamespace(root=d))
-            self.assertNotIn('hdr ', (cache / 'complete.txt').read_text())
+            self.assertEqual((cache / 'complete.txt').read_text(), shader_aot.marker_text(10, 'g1052.01100600', 1002))
             self.assertFalse((cache / 'vulkan_pipelines.done').exists())
 
-    def test_warm_list_keys_recovers_alphatest_and_cross_file_ps(self):
-        import struct, tempfile
-        base_ps = 0x039bcf313656c472
+    def test_hdrs_list_names_alpha_tested_and_cross_file_programs(self):
+        import tempfile
+        base_ps = 0x1111111111111111   # (in no shipped list)
         alpha_ps = int(shader_aot.alpha_file_hash(f'{base_ps:016x}'), 16)
-        cross_ps = 0x596ce6db051a1464
+        cross_ps = 0x2222222222222222
+        keys = [shader_aot.Key('ps', f'{h:016x}', '00000001', 0x100) for h in (base_ps, cross_ps)]
         with tempfile.TemporaryDirectory() as d:
-            media = Path(d) / 'media'
-            cache = Path(d) / 'dump' / 'shadercache'
+            media, cache = Path(d) / 'media', Path(d) / 'dump' / 'shadercache'
             media.mkdir(parents=True)
             cache.mkdir(parents=True)
-            rec_sz = 440
-            hdr = b'OSVKWRM\x00' + struct.pack('<6I', rec_sz, 384, 1002, 0x01100600, 1, 0)
-            def make_rec(ps_h, vso):
-                buf = bytearray(rec_sz)
-                struct.pack_into('<2I', buf, 0, 1, 0)
-                struct.pack_into('<QQII', buf, 32, ps_h, 0, vso, 1)
-                struct.pack_into('<I', buf, 4, shader_aot._desc_hash32(buf[8:]))
-                return bytes(buf)
-            (media / 'vulkan_pipelines.warm').write_bytes(hdr + make_rec(alpha_ps, 0xff) + make_rec(cross_ps, 0x104))
-            got = shader_aot.warm_list_keys(d, str(cache), {f'{base_ps:016x}', f'{cross_ps:016x}'})
-            got_set = {k.key for k in got}
-            self.assertIn(('pa', f'{base_ps:016x}', '000000ff'), got_set)
-            self.assertIn(('ps', f'{cross_ps:016x}', '00000104'), got_set)
+            head = b'OSVKWRM\x00' + struct.pack('<6I', 440, 384, 1002, 0x01100600, 1, 0)
 
-    def test_sinfo_pack_merge_and_sort(self):
-        import struct, tempfile
-        with tempfile.TemporaryDirectory() as d:
-            info_sz = 16
-            rec_sz = 16 + info_sz
-            p1 = Path(d) / 'part1.bin'
-            p2 = Path(d) / 'part2.bin'
-            r_b = struct.pack('<QII', 0x20, 0x0f, 1) + b'B' * info_sz
-            r_a = struct.pack('<QII', 0x10, 0x00, 0) + b'A' * info_sz
-            p1.write_bytes(r_b)
-            p2.write_bytes(r_a + r_b)   # duplicate r_b deduplicated
-            n = shader_aot.merge_sinfo_pack(d, 'g1052.01100600', [str(p1), str(p2)], info_sz, rec_sz)
-            self.assertEqual(n, 2)
-            self.assertFalse(p1.exists())
-            self.assertFalse(p2.exists())
-            dest = Path(shader_aot.sinfo_path(d, 'g1052.01100600'))
-            raw = dest.read_bytes()
-            magic, ver, isz, count = struct.unpack_from('<4I', raw, 0)
-            self.assertEqual((magic, ver, isz, count), (shader_aot.SINFO_MAGIC, 1, info_sz, 2))
-            k0 = struct.unpack_from('<QII', raw, 16)
-            k1 = struct.unpack_from('<QII', raw, 16 + rec_sz)
-            self.assertEqual(k0, (0x10, 0x00, 0))
-            self.assertEqual(k1, (0x20, 0x0f, 1))
+            def record(ps_h, vso):
+                return struct.pack('<2I24xQQII', 1, 0, ps_h, 0, vso, 1).ljust(440, b'\0')
+            before = {k.key for k in shader_aot.listed_more(str(cache), keys)}
+            (media / 'vulkan_pipelines_hdr.warm').write_bytes(head + record(alpha_ps, 0xff) + record(cross_ps, 0x104))
+            more = {k.key for k in shader_aot.listed_more(str(cache), keys)}
+            self.assertEqual(more - before, {('pa', f'{base_ps:016x}', '000000ff'), ('ps', f'{cross_ps:016x}', '00000104')})
+
+    def test_a_finished_programs_tool_is_never_built(self):
+        import dragoon, tempfile
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(dragoon, 'shipped', lambda tree: True), \
+                mock.patch.object(shader_aot.subprocess, 'run', side_effect=AssertionError('something was started')):
+            exe = Path(d) / 'shaderaot'
+            with self.assertRaises(SystemExit) as said:
+                shader_aot.build_tool(str(exe))
+            self.assertIn('reinstall', str(said.exception))
+            exe.write_bytes(b'')
+            shader_aot.build_tool(str(exe))
 
     def test_export_hdr_warm_normalizes_amd_depth_and_dedups(self):
         import struct, tempfile
@@ -277,7 +301,7 @@ class ScanTests(unittest.TestCase):
                 struct.pack_into('<2I', buf, 0, 1, 0)
                 struct.pack_into('<QQII', buf, 8, vs_h, 0, 0, 0)
                 struct.pack_into('<I', buf, 56 + 30 * 4, depth)
-                struct.pack_into('<I', buf, 4, shader_aot._desc_hash32(buf[8:]))
+                struct.pack_into('<I', buf, 4, shader_aot.desc_hash(buf[8:]))
                 return bytes(buf)
             # Same pipeline: depth 129 in vanilla, depth 130 on AMD -> must dedup!
             (media / 'vulkan_pipelines.warm').write_bytes(hdr_nv + make_rec(0x111, 129))
@@ -285,8 +309,8 @@ class ScanTests(unittest.TestCase):
             out = Path(d) / 'dump' / 'hdr' / 'vulkan_pipelines.warm'
             n = shader_aot.export_hdr_warm(d, str(cache), str(out))
             self.assertEqual(n, 1)
-            raw = out.read_bytes()
-            self.assertEqual(struct.unpack_from('<I', raw, 16)[0], 1002)
+            raw, header = out.read_bytes(), (Path(shader_aot.ROOT) / 'runtime' / 'gpu_shader_cache.h').read_text(encoding='utf-8')
+            self.assertEqual(struct.unpack_from('<I', raw, 16)[0], int(shader_aot.SPV_VERSION.search(header).group(1)) + 100 * shader_aot.cache_version())
             self.assertEqual(struct.unpack_from('<I', raw, 32 + 56 + 30 * 4)[0], 129)
 
 
@@ -359,8 +383,8 @@ class WarmShadersTests(unittest.TestCase):
     def test_warm_only_compiles_nothing(self):
         import tempfile
         with tempfile.TemporaryDirectory() as d, mock.patch.object(shader_aot, 'ROOT', d), \
-             mock.patch.object(shader_aot, 'LINUX', True), mock.patch.object(shader_aot, 'MACOS', False), \
-             mock.patch.object(shader_aot, 'share_on', return_value=False), \
+             mock.patch.object(shader_aot, 'dxvk_draws', return_value=True), mock.patch.object(shader_aot, 'LINUX', False), \
+             mock.patch.object(shader_aot, 'MACOS', False), mock.patch.object(shader_aot, 'share_on', return_value=False), \
              mock.patch.object(shader_aot, 'apply_priority', return_value={}), \
              mock.patch.object(shader_aot, 'prepare', side_effect=AssertionError('compiled')), \
              mock.patch.object(shader_aot, 'warm_pass', return_value=True) as warm, \
@@ -396,7 +420,7 @@ class DriverWarmTests(unittest.TestCase):
     shader's first draw): with the cache, "auto" for the card, at idle priority, in the repository."""
 
     def test_starts_the_game_exe_with_auto(self):
-        with mock.patch.object(shader_aot, 'LINUX', False), mock.patch.object(shader_aot.os.path, 'exists', lambda p: True), \
+        with mock.patch.object(shader_aot, 'HOST_LINUX', False), mock.patch.object(shader_aot.os.path, 'exists', lambda p: True), \
                 mock.patch.dict(shader_aot.os.environ, {}, clear=False), mock.patch.object(shader_aot.subprocess, 'Popen') as popen:
             shader_aot.os.environ.pop('SSBU_SHADER_WARM', None)
             p = shader_aot.start_driver_warm('C:/tree/dump/shadercache', game='C:/repo/build/ssbu.exe')
@@ -407,11 +431,11 @@ class DriverWarmTests(unittest.TestCase):
 
     def test_nothing_without_the_exe_on_linux_or_when_turned_off(self):
         with mock.patch.object(shader_aot.subprocess, 'Popen') as popen:
-            with mock.patch.object(shader_aot, 'LINUX', True):
+            with mock.patch.object(shader_aot, 'HOST_LINUX', True):
                 self.assertIsNone(shader_aot.start_driver_warm('c'))
-            with mock.patch.object(shader_aot, 'LINUX', False), mock.patch.object(shader_aot.os.path, 'exists', lambda p: False):
+            with mock.patch.object(shader_aot, 'HOST_LINUX', False), mock.patch.object(shader_aot.os.path, 'exists', lambda p: False):
                 self.assertIsNone(shader_aot.start_driver_warm('c'))
-            with mock.patch.object(shader_aot, 'LINUX', False), mock.patch.dict(shader_aot.os.environ, {'SSBU_SHADER_WARM': '0'}):
+            with mock.patch.object(shader_aot, 'HOST_LINUX', False), mock.patch.dict(shader_aot.os.environ, {'SSBU_SHADER_WARM': '0'}):
                 self.assertIsNone(shader_aot.start_driver_warm('c', game='x'))
         popen.assert_not_called()
 

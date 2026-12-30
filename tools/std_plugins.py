@@ -86,6 +86,48 @@ def folder(tree):
     return os.path.join(tree, "skyline", "plugins")
 
 
+# ARCropolis' in-game menu, in its release beside the plugin: sd:/ultimate/arcropolis/resources, on the plugins' SD card here
+MENU = "ultimate/arcropolis/resources/"
+MENU_FILES = tuple(MENU + n for n in ("config.json", "ui/message/msg_menu.xmsbt") + tuple(
+    f"ui/layout/menu/arcadia/{n}/layout.arc" for n in ("arcadia", "arcadia_top", "arcadia_config", "arcadia_loglevel",
+                                                       "arcadia_workspace", "arcadia_changelog")))
+
+
+def menu_path(tree, member):
+    return os.path.join(tree, "dump", "skyline", "sd", *member.split("/"))
+
+
+def menu_files_missing(tree):
+    """ARCropolis' menu files that are gone (rc.5's reports, 26/12: a player's folder without them), while ARCropolis itself
+    is there: fetching looks at the plugin alone, so they stayed away."""
+    if not os.path.isfile(os.path.join(folder(tree), "libarcropolis.nro")):
+        return []
+    return [m for m in MENU_FILES if not os.path.isfile(menu_path(tree, m))]
+
+
+def fetch_menu_files(tree, log=print):
+    """The missing ones alone put back, from the release pinned here; the plugin (HDR's may be a newer one) and the files
+    that are there stay as they are."""
+    missing = menu_files_missing(tree)
+    if not missing:
+        return
+    _version, url, member, sha, _source, _status = PLUGINS["libarcropolis.nro"]
+    with zipfile.ZipFile(io.BytesIO(download(url, 20))) as z:
+        if hashlib.sha256(z.read(member)).hexdigest() != sha:
+            raise OSError("the download isn't the release checked here")
+        for m in missing:
+            write_menu_file(tree, m, z.read(m))
+    log(f"ARCropolis' menu files: {len(missing)} put back")
+
+
+def write_menu_file(tree, member, data):
+    out = menu_path(tree, member)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out + ".tmp", "wb") as f:
+        f.write(data)
+    os.replace(out + ".tmp", out)
+
+
 def _ssl_context():
     try:
         import certifi   # (embeddable / python.org Python on Windows or macOS may lack CA certs)
@@ -94,16 +136,13 @@ def _ssl_context():
         return ssl.create_default_context()
 
 
-def download(url):
+def download(url, timeout=120):
+    import certs
+    import https
+    certs.use_system()
     req = urllib.request.Request(url, headers={"User-Agent": "OpenSmash"})
-    try:
-        with urllib.request.urlopen(req, timeout=120, context=_ssl_context()) as r:
-            return r.read()
-    except OSError as e:
-        import msvc_deps
-        if not msvc_deps.cert_refused(e):
-            raise
-        return msvc_deps.curl_get(url)
+    with https.open_url(req, timeout, _ssl_context()) as r:   # (through curl where Python refuses the certificate)
+        return r.read()
 
 
 def fetch(tree, name, log=print):
@@ -129,11 +168,8 @@ def fetch(tree, name, log=print):
     if name == "libarcropolis.nro":   # (its in-game menu's files: sd:/ultimate/arcropolis/resources, without which it stops)
         with zipfile.ZipFile(io.BytesIO(raw)) as z:
             for m in z.namelist():
-                if m.startswith("ultimate/arcropolis/resources/") and not m.endswith("/"):
-                    out = os.path.join(tree, "dump", "skyline", "sd", *m.split("/"))
-                    os.makedirs(os.path.dirname(out), exist_ok=True)
-                    with open(out, "wb") as f:
-                        f.write(z.read(m))
+                if m.startswith(MENU) and not m.endswith("/"):
+                    write_menu_file(tree, m, z.read(m))
     log(f"{name} {version}: fetched{ported}")
 
 

@@ -10,7 +10,7 @@ using System.Linq;
 using System.Text;
 using System.Threading;
 
-namespace OpenSmash.Core.GameFiles
+namespace OpenSmash.Core.GameImport
 {
     /// <summary>one content found</summary>
     public sealed class GameContent
@@ -319,11 +319,8 @@ namespace OpenSmash.Core.GameFiles
         {
             string[] parts = folder.ToLowerInvariant().Split('\\', '/').Where(p => p != "").ToArray();
             if (parts.Length < 3 || parts[^1] != "registered" || parts[^2] != "contents") return null;
-            if (parts.Contains("ryujinx"))
-                return "Ryujinx does not keep games in this folder: choose the folder with the game's .nsp or .xci and its 13.0.5 update (Ryujinx lists it under " +
-                       "Options > Settings > General > Game Directories).";
-            if (parts[^3] is "user" or "nintendo")
-                return "The emulator keeps only what was installed into it here (an update, DLC); the game itself stays where its file is: choose the folder with the game's .nsp or .xci.";
+            if (parts.Contains("ryujinx") || parts[^3] is "user" or "nintendo")
+                return "The emulator keeps only updates and DLC here. Choose the folder with the game's .nsp or .xci and its 13.0.5 update.";
             return null;
         }
 
@@ -338,33 +335,34 @@ namespace OpenSmash.Core.GameFiles
             var others = Contents.Where(c => c.App != Smash).Select(c => c.App.ToString("X16")).Distinct().OrderBy(a => a).ToList();
             if (ours.Count == 0 && others.Count > 0)
                 return Say("There are " + (others.Count == 1 ? "another game's files" : "the files of " + others.Count + " other games") + " here (" + string.Join(", ", others.Take(3)) +
-                           "), but not Super Smash Bros. Ultimate's.", "Choose the folder with Super Smash Bros. Ultimate's .nsp or .xci and its 13.0.5 update.");
+                           "), but not Super Smash Bros. Ultimate's (" + Smash.ToString("X16") + ").", "Choose the folder with Super Smash Bros. Ultimate's .nsp or .xci and its 13.0.5 update.");
             if (Contents.Count == 0)
                 return Unread.All(u => u.Contains("key")) ? "The game files here cannot be read with these keys: they are too old, or another console's. (" + Unread[0] + ")"
                                                           : "The game files here cannot be read. (" + Unread[0] + ")";
             var cut = new[] { program, program?.Data == "patch" ? BaseOf(program) : null }.FirstOrDefault(c => c != null && c.Incomplete);
             if (cut != null)
-                return cut.Where + " is incomplete: the file ends before the game's data does (a download or an unpacking cut short, or one part of a split archive). Get the whole file again.";
+                return cut.Where + " is incomplete. Get the whole file again.";
             if (ours.Count > 0 && !ours.Any(c => c.Type == "program"))
-                return Say("There " + (ours.All(c => c.Kind == "dlc") ? "is the game's DLC" : "are files of the game") + " here, but not the game itself (its .nsp or .xci).",
+                return Say("This folder has the game's " + (ours.All(c => c.Kind == "dlc") ? "DLC" : "files") + ", but not the game itself (its .nsp or .xci).",
                            "Put the game's .nsp or .xci and its 13.0.5 update in this folder.");
             if (program?.Data == "patch" && BaseOf(program) == null)
-                return Say("There is the game's update here, but not the game itself (its .nsp or .xci).", "Copy the game's .nsp or .xci into this folder.");
+                return Say("This folder has the game's update, but not the game itself (its .nsp or .xci).", "Copy the game's .nsp or .xci into this folder.");
             return null;
         }
 
-        /// <summary>what was found, a line each, for the log</summary>
+        /// <summary>what was found, a line each, for the log and the setup page (Visuals/FileCheck.cs takes the lines apart: as tools/gamefiles.py writes them)</summary>
         public List<string> Summary()
         {
             var lines = new List<string>();
             var ours = Contents.Where(c => c.App == Smash).ToList();
             foreach (var c in ours.Where(c => c.Type == "program"))
-                lines.Add((c.Kind == "base" ? "the game" : "the game's update") + ": " + (GameVersion.Of(c) ?? (c.Version is uint v ? "v" + (v >> 16) : "version unknown")) + " - " + c.Where);
+                lines.Add((c.Kind == "base" ? "the game (base)" : "the game's update") + ": " + (GameVersion.Of(c) ?? (c.Version is uint v ? "v" + (v >> 16) : "version unknown")) + " - " + c.Where);
             int dlc = ours.Where(c => c.Kind == "dlc").Select(c => c.TitleId).Distinct().Count();
             if (dlc > 0) lines.Add("DLC: " + dlc + " add-on content" + (dlc == 1 ? "" : "s"));
             foreach (string folder in ExtraFolders) lines.Add("from an emulator: " + folder);
+            if (ours.Count == 0 && Contents.Count > 0) lines.Add("None of them is Super Smash Bros. Ultimate's.");
             int others = Contents.Where(c => c.App != Smash).Select(c => c.App).Distinct().Count();
-            if (others > 0) lines.Add("(" + others + " other game" + (others == 1 ? "" : "s") + " here, not looked at)");
+            if (others > 0) lines.Add("(" + others + " other game" + (others == 1 ? "" : "s") + " here, ignored)");
             if (Unread.Count > 0) lines.Add("(" + Unread.Count + " file" + (Unread.Count == 1 ? "" : "s") + " could not be read: " + Unread[0] + (Unread.Count > 1 ? ", ..." : "") + ")");
             return lines;
         }

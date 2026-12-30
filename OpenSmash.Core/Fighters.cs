@@ -200,7 +200,7 @@ namespace OpenSmash.Core
             try
             {
                 var info = new FileInfo(file);
-                if (!info.Exists || DateTime.UtcNow - info.LastWriteTimeUtc > CacheAge) return null;
+                if (!info.Exists || (DateTime.UtcNow - info.LastWriteTimeUtc).Duration() > CacheAge) return null;
                 if (info.Length <= MaxIcon && File.ReadAllBytes(file) is var b && IsPng(b)) return b;
                 File.Delete(file);
             }
@@ -271,6 +271,20 @@ namespace OpenSmash.Core
             return null;
         }
 
+        /// <summary>the icons were asked for and none came: no connection, or no release that has them</summary>
+        public static bool IconsFailed
+        {
+            get { lock (PackLock) return PackOn && packLoad is { IsCompleted: true } t && (t.Status != TaskStatus.RanToCompletion || t.Result.Count == 0); }
+        }
+
+        /// <summary>after a failure: the next icon that is painted asks for them once more</summary>
+        public static void AskAgain()
+        {
+            if (!IconsFailed) return;
+            lock (PackLock) packLoad = null;
+            foreach (string asked in Asked.Keys) if (asked.StartsWith("pack:", StringComparison.Ordinal)) Asked.TryRemove(asked, out _);
+        }
+
         static void CallWaiting()
         {
             while (PackWaiting.TryDequeue(out var a)) { try { a(); } catch { } }
@@ -283,7 +297,7 @@ namespace OpenSmash.Core
             string own = AppContext.BaseDirectory;
             if (string.IsNullOrEmpty(own)) yield break;
             yield return own;
-            if (OperatingSystem.IsMacOS()) yield return Path.Combine(own, "..", "Resources");
+            if (OperatingSystem.IsMacOS()) { yield return Path.Combine(own, ".."); yield return Path.Combine(own, "..", "Resources"); }   // (own: Contents/Resources/app, or Contents/MacOS as one file)
         }
 
         /// <summary>the copy downloaded and kept, &lt;icon folder&gt;/opensmash-fighter-icons.zip, or null (no icon folder)</summary>
@@ -324,7 +338,7 @@ namespace OpenSmash.Core
             if (!string.IsNullOrEmpty(b)) return await Releases.GetAsync(b.TrimEnd('/') + "/" + PackFile, cts.Token).ConfigureAwait(false);
             foreach (string channel in Releases.Channels)
             {
-                var r = await Releases.LatestAsync(channel, cts.Token).ConfigureAwait(false);
+                var r = await Releases.LatestAsync(channel, cts.Token, Environment.GetEnvironmentVariable("OPENSMASH_REPO")?.Trim() is { Length: > 0 } other ? other : Releases.IconsRepo).ConfigureAwait(false);
                 if (r?.Icons != null) return await Releases.DownloadCheckedAsync(r.Icons, cts.Token).ConfigureAwait(false);
             }
             return null;

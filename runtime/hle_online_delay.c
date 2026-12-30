@@ -129,6 +129,44 @@ static int sd_ended;   /* (this hold's end done: no second one) */
 static int late_moved;
 static long late_held;
 static u64 late_self;
+/* The end of a Battle Arena match that rollback played, asked as the game asks it. Without rollback the Online melee scene
+ * ends its step itself, main+0x16ce7c0 (step, 1): kind 2, code 1 (#686, gn_match_end below); the other game is sent
+ * message 7 and its session ends the same way, and both go back to the arena's room. After a rollback fight OpenSmash
+ * wrote "over" (kind 1) instead, before the scene could ask: message 6, and a session's end (main+0x16cced0) that always
+ * takes bit 22 out of the session's flags (+0x26a90), where kind 2 leaves it while the stations are still the match's.
+ * After the results the game then left the arena, every time. So in a Battle Arena (melee mode 20), when the fight decided
+ * the match (rb_online_arena_decided: nobody left or was lost), the scene's own end is asked here, at the moment "over" was
+ * and over it. Quickplay keeps "over": the scene's end there brings an error (-989) at the next search. A Local Wireless
+ * room's match and one that somebody left keep theirs too. SSBU_RB_ARENA_END=0: "over" in an arena too, as up to
+ * 0.6.4-rc.5. */
+#define SCENE_END 0x71016ce7c0ull   /* (step, code): nothing when an end is asked already (+0x63) */
+static void arena_scene_end(Cpu *c, u64 self) {
+    int rb_online_arena_decided(void);
+    int rb_online_match_reported(void);
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("SSBU_RB_ARENA_END"); on = !(e && *e == '0'); }
+    if (ld8(0x71052C51B0ull) != 20) return;
+    if (!on || !rb_online_arena_decided()) {
+        fprintf(stderr, "[net] online step: a Battle Arena's match: its end stays \"over\" (%s)\n", on ? "the fight did not decide it" : "SSBU_RB_ARENA_END=0");
+        return;
+    }
+    u8 state = ld8(self + 0x62);
+    st8(self + 0x63, 0); st16(self + 0x64, 0); st16(self + 0x66, 0);   /* ("over" taken back: the call does nothing over an end asked) */
+    static Cpu keep_c;
+    keep_c = *c;
+    c->x[0] = self; c->x[1] = 1;
+    rt_call(c, SCENE_END);
+    *c = keep_c;
+    if (ld8(self + 0x63) != 2 || ld16(self + 0x64) != 1) {
+        fprintf(stderr, "[net] online step: a Battle Arena's match: the scene's end was not taken (end %u/%u, state %u): \"over\" as before\n",
+                ld8(self + 0x63), ld16(self + 0x64), ld8(self + 0x62));
+        st16(self + 0x64, 0); st16(self + 0x66, 0x1E); st8(self + 0x63, 1);
+        return;
+    }
+    rb_online_match_reported();   /* (reported at the fight's end; "over" took this, online_match_over) */
+    fprintf(stderr, "[net] online step: a Battle Arena's match: ended as the game's scene ends it (kind 2, code 1; state %u, logic frame %u)\n",
+            state, ld32(0x71052c5184ull));
+}
 static int rb_sd_end_let(u64 self) {
     int rb_sd_hold_now(void);
     if (!rb_sd_hold_now()) { sd_ended = 0; return 0; }
@@ -142,6 +180,7 @@ static int rb_sd_end_let(u64 self) {
  * seed (hle_rb_core.c online_report_match), and is not reported again here. */
 int net_recent_peers(u32 *out, int max, u32 within_ms);   /* (net.h) */
 u32 net_local_ip(void);
+int net_path_since(void);
 static void online_match_over(void) {
     int rb_online_match_reported(void);
     if (rb_online_match_reported()) return;
@@ -154,6 +193,7 @@ static void online_match_over(void) {
     m.id = results_match_id_addresses(ips, n + 1, m.mode);
     m.players = n + 1;
     m.seconds = (int)(ld32(0x71052c5184ull) / 60);   /* (the logic frame) */
+    m.path = net_path_since();
     {   /* (OpenSmash mastery points: what this game saw of it - hle_rb_core.c's reading of the fight, this game's player
          * the human panel the game built as its own; nothing when that is not known) */
         int rb_mastery_take(MatchMastery *out, int me);
@@ -497,7 +537,9 @@ HLE_WRAP(71016d7730) {
     {   /* (#686: which netcode plays this match - gn_match_end, below) */
         int rb_online_match_now(void);
         if (state < 4) gn_rb_played = 0;
+        int was = gn_match;
         gn_match = state == 4 && !gn_rb_played && rb_online_match_now() <= 0;
+        if (gn_match && !was) net_path_since();   /* (counted from the match's start) */
     }
     {   /* (rollback's Online match: the step's own ends of the match. Its end asked is +0x63 - 1 over, main+0x16d5e50 when
          * main+0x16acd30 says so; 2 cut short, main+0x16ce7c0 - counted down at +0x66 to state 6, the step moving on to
@@ -621,10 +663,12 @@ HLE_WRAP(71016d7730) {
                 st8(self + 0x5F, ld8(self + 0x5F) & ~1); st16(self + 0x64, 0); st16(self + 0x66, 0x1E); st8(self + 0x63, 1);
                 asked = 1;
                 penalty_settle(c);
+                arena_scene_end(c, self);
             } else if (self == played_self && ld8(self + 0x62) == 4) {
                 if (asked != 1) { st8(self + 0x5F, ld8(self + 0x5F) & ~1); st16(self + 0x64, 0); st16(self + 0x66, 0x1E); st8(self + 0x63, 1); }
                 fprintf(stderr, "[net] online step: rollback's fight is over: the game's own \"over\" asked (was %u; logic frame %u)\n", asked, ld32(0x71052c5184ull));
                 penalty_settle(c);
+                arena_scene_end(c, self);
             }
             played = 0; late_moved = 0;
         }

@@ -10,11 +10,11 @@ typedef enum { PACING_CLOCK, PACING_VRR, PACING_DISPLAY } Pacing;
 enum { DISPLAY_WINDOWED, DISPLAY_BORDERLESS, DISPLAY_FULLSCREEN };
 
 void display_dpi_aware(void);           /* first thing in main: window sizes in real pixels */
-/* Shown on the first presented frame. Until then the window stays hidden, so startup is not a white box. */
-void display_show_window(void);
 #ifdef _WIN32
 /* The game's window, made by the renderer's window thread with its class and procedure. */
 HWND display_create_window(HINSTANCE inst, const wchar_t *cls, const wchar_t *title);
+/* Shown on the first presented frame. Until then the window stays hidden, so startup is not a white box. */
+void display_show_window(void);
 /* The window procedure offers every message here first: nonzero = handled, the answer in *result. */
 int display_message(HWND h, UINT msg, WPARAM w, LPARAM l, LRESULT *result);
 #else
@@ -53,6 +53,7 @@ void display_fit(unsigned w, unsigned h, unsigned *x, unsigned *y, unsigned *fw,
 int display_latency(void);              /* frames the GPU may queue ahead: 1-3 */
 int display_low_latency(void);          /* low_latency: the game released late in the frame (ipc_vi.c) */
 void display_before_present(void);       /* (the renderers, before each present: the loading animation stops at the first) */
+void display_frame_unshown(void);        /* (a renderer's frame with no window to show it in: SSBU_LOADING_ANIM_STOP) */
 void display_loading_note(const char *note);   /* (the text beside the loading animation, e.g. "Shaders 40%"; NULL: none) */
 int display_runahead(void);             /* runahead: frames run ahead in fights (hle_rb_core.c), 0 off */
 void display_set_runahead(int frames);  /* (the settings menu: from now on) */
@@ -120,7 +121,7 @@ void display_speed_tick(void);
 typedef struct DisplaySettings { int mode, width, height, latency, hide_cursor, overlay; Pacing pacing; char gpu[64]; float render_scale; int renderer; } DisplaySettings;
 void display_settings(DisplaySettings *out);
 const char *display_ini_path(void);
-int display_overlay(void);                /* overlay = 1: the frame-rate overlay shows from the start */
+int display_overlay(void);                /* overlay = 1: the frame-rate overlay shows from the start; 2: with its details (F2) */
 float display_overlay_scale(void);        /* overlay_scale = 0.25-2: the overlay's size */
 int display_net_ping(void);               /* net_ping = 1 (SSBU_NET_PING wins): the ping in online rollback fights (net_ping.h) */
 void display_set_mode(int mode);          /* DISPLAY_*: the window switches now (and F11 goes back to it) */

@@ -59,12 +59,28 @@ def version_string(version):
 
 
 # ---- the folder's files -------------------------------------------------------------------------
-def list_ncas(folder, depth=1, convert_nsz=True):
+def update_section(path, keys):
+    """(the update's .ncz in this .nsz, where its data section ends), for a split plain copy (tools/nsz.py), or None:
+    exactly one Program NCA with a patch over the game's data, the first section of its file."""
+    found = []
+    try:
+        ncas = nsz_ncas(path, keys)
+    except (SystemExit, OSError, ValueError, struct.error):
+        return None
+    for name, nca in ncas:
+        sec = nca.section(0)
+        if nca.ncz and nca.content_type == 0 and sec is not None and sec.enc_type == 4 and sec.start == 0x4000:
+            found.append((name[:-4] + ".ncz", sec.end))
+        nca.f.close()
+    return found[0] if len(found) == 1 else None
+
+
+def list_ncas(folder, depth=1, convert_nsz=True, keys=None):
     """[(path, name)] of the NCAs in a folder and `depth` levels of subfolders: <name>.nca as a
     file, or a folder <name>.nca holding the file as 00 (Ryujinx); .nsp and .xci packages
     likewise, as (path, name) in the second list. An .nsz is listed through its plain copy
     (tools/nsz.py: minutes, made once), or with convert_nsz False as itself, read in place by
-    scan (its NCZ entries' headers only)."""
+    scan (its NCZ entries' headers only). keys: the plain copy may be a split one (tools/nsz.py split_wanted)."""
     ncas, nsps = [], []
 
     def visit(d, level):
@@ -85,7 +101,8 @@ def list_ncas(folder, depth=1, convert_nsz=True):
             elif low.endswith(".nsz") and os.path.isfile(p):   # (read through its plain copy in dump/nsz: tools/nsz.py)
                 if convert_nsz:
                     import nsz
-                    nsps.append((nsz.plain_nsp(p), n))
+                    split = (lambda p=p: update_section(p, keys)) if keys and nsz.split_wanted() else None
+                    nsps.append((nsz.plain_nsp(p, split=split), n))
                 else:
                     nsps.append((p, n))
             elif os.path.isdir(p) and level < depth:
@@ -223,7 +240,7 @@ def scan(folder, keys, depth=2, convert_nsz=True):   # (two levels: Game\Updates
     convert_nsz False an .nsz is not made plain (a quick look: the installers' check), so its
     program's data.arc version and its control data's names are not read."""
     contents, unread = [], []
-    ncas, nsps = list_ncas(folder, depth, convert_nsz)
+    ncas, nsps = list_ncas(folder, depth, convert_nsz, keys)
     opened = []
     for path, name in ncas:
         try:
@@ -360,7 +377,7 @@ def augment_from_emulators(result, keys, extra_dirs=None, app=APP_ID):
     update and/or DLC, also check emulator NAND registered-content folders (where yuzu/eden/Ryujinx install
     updates and DLC separately from ROM folders) and merge any matching 13.0.5 update or DLC records."""
     contents = result["contents"]
-    has_base = any(c["type"] == "program" and int(c["app"], 16) == app and c["kind"] == "base" for c in contents)
+    has_base = any(c.get("type") == "program" and int(c["app"], 16) == app and c["kind"] == "base" for c in contents)
     if not has_base:
         return result
     need_update = not any(
@@ -505,6 +522,8 @@ def folder_problem(result, program, app=APP_ID):
     if not contents and not result.get("unread"):
         return " ".join(["there are no game files here (.nsp, .xci, .nsz or .nca).", hint or
                          "Choose the folder with the game's .nsp or .xci and its 13.0.5 update."])
+    if not contents:   # (else pick_program's "no Program NCA among them", which says nothing to a player)
+        return "none of the game files here could be opened: they are damaged, or the keys are too old."
     ours = [c for c in contents if int(c["app"], 16) == app]
     others = sorted({c["app"] for c in contents if int(c["app"], 16) != app})
     if not ours and others and os.environ.get("OPENSMASH_OTHER_GAME") != "1":
@@ -520,10 +539,10 @@ def folder_problem(result, program, app=APP_ID):
                 "unpacking cut short, or one part of a split archive). Get the whole file again.")
     if ours and not any(c["type"] == "program" for c in ours):
         what = "DLC" if all(c["kind"] == "dlc" for c in ours) else "files"
-        return " ".join([f"there are the game's {what} here, but not the game itself (its .nsp or .xci).",
+        return " ".join([f"this folder has the game's {what}, but not the game itself (its .nsp or .xci).",
                          hint or "Put the game's .nsp or .xci and its 13.0.5 update in this folder."])
     if program and program.get("romfs") == "patch" and not base_program(contents, program):
-        return " ".join(["there is the game's update here, but not the game itself (its .nsp or .xci, or its "
+        return " ".join(["this folder has the game's update, but not the game itself (its .nsp or .xci, or its "
                          "program .nca): OpenSmash needs both in one folder.",
                          hint or "Copy the game's .nsp or .xci into this folder."])
     return None

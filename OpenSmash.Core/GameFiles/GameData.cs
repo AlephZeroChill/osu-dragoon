@@ -12,7 +12,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 
-namespace OpenSmash.Core.GameFiles
+namespace OpenSmash.Core.GameImport
 {
     /// <summary>bytes [From, To) of a file: AES-128-CTR under Key, the counter High and then (offset - Nca) / 16</summary>
     public sealed record CryptRegion(long From, long To, long Nca, byte[] Key, byte[] High);
@@ -109,7 +109,7 @@ namespace OpenSmash.Core.GameFiles
     /// <summary>the files that describe the image: read and written</summary>
     public static class RomfsFiles
     {
-        const string CryptName = "romfs.crypt";
+        const string CryptName = "romfs.crypt", CryptHead = "#romfs.crypt";
 
         public static string Same(string path)
         {
@@ -140,21 +140,38 @@ namespace OpenSmash.Core.GameFiles
         }
 
         /// <summary>the regions of the NCA at `nca` in this file, in the place of the ones it had there (a package can hold both
-        /// the game and its update)</summary>
-        public static void AddCrypt(string cfg, string path, long nca, IEnumerable<CryptRegion> regions)
+        /// the game and its update), and samples of its data, in the place of all others. The first line says how many lines
+        /// follow and their sum without the files' names (tools/nca.py crypt_sum): the game does not read a file that it does not fit.</summary>
+        public static void AddCrypt(string cfg, string path, long nca, IReadOnlyCollection<CryptRegion> regions, IEnumerable<(long At, int Size)> samples = null)
         {
             string file = CryptFile(cfg), full = Path.GetFullPath(path), same = Same(path);
+            long from = regions.Count > 0 ? regions.Min(r => r.From) : 0, to = regions.Count > 0 ? regions.Max(r => r.To) : 0;
             var lines = new List<string>();
             if (File.Exists(file))
                 foreach (string line in File.ReadLines(file))
                 {
                     string[] p = line.Split('\t');
-                    if (line.Trim() == "" || p.Length >= 4 && Same(p[0]) == same && p[3] == nca.ToString()) continue;
+                    if (p.Length != 6 || Same(p[0]) == same && (p[3] == nca.ToString() || long.TryParse(p[1], out long lo) && long.TryParse(p[2], out long hi) && lo < to && hi > from)) continue;
                     lines.Add(line);
                 }
             foreach (var r in regions)
                 lines.Add(string.Join("\t", full, r.From, r.To, nca, Convert.ToHexString(r.Key).ToLowerInvariant(), Convert.ToHexString(r.High).ToLowerInvariant()));
-            Write(file, lines);
+            using (var image = new SourceImage(full, regions))
+                foreach (var (at, size) in samples ?? Array.Empty<(long, int)>())
+                    lines.Add(string.Join("\t", full, "=", at, size, Crc(Images.Read(image, at, size)).ToString("x8")));
+            Write(file, lines.Prepend(CryptHead + "\t" + lines.Count + "\t"
+                                      + Crc(Encoding.UTF8.GetBytes(string.Concat(lines.Select(l => l[(l.IndexOf('\t') + 1)..] + "\n")))).ToString("x8")).ToList());
+        }
+
+        static uint Crc(ReadOnlySpan<byte> data)
+        {
+            uint crc = 0xFFFFFFFF;
+            foreach (byte b in data)
+            {
+                crc ^= b;
+                for (int i = 0; i < 8; i++) crc = crc >> 1 ^ (0xEDB88320 & (0u - (crc & 1)));
+            }
+            return ~crc;
         }
 
         /// <summary>lines in a file, each with a line feed, never half of them</summary>

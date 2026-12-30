@@ -19,12 +19,26 @@ public sealed partial class MainWindow
 
     static void ReportLog(string? root,string s)=>Updater.Log(root,s);
 
+    /// <summary>the newest release of this copy's channel, its lobby noted for the game as the Windows launcher's check does; null: no answer, or one this launcher cannot read</summary>
+    static Task<Release?> LatestRelease(Project p)=>Task.Run(async()=>
+    {
+        try
+        {
+            using var cts=new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var release=await Releases.LatestAsync(Updater.Channel(p.Root),cts.Token);
+            if(!Updater.DevCopy(p.Root))Updater.WriteLobby(release,p.Root);
+            return (Release?)release;
+        }
+        catch(Exception e) when(e is HttpRequestException or OperationCanceledException or System.Text.Json.JsonException or IOException or InvalidDataException or InvalidOperationException or KeyNotFoundException or FormatException){return null;}
+    });
+
     /// <summary>f sent in the background; show gets the first line (its code) at once, and later (on the window's thread) the
     /// first line again with the result's</summary>
     string ReportSetup(SetupFailure f,Action<string?,string>? show=null)
     {
         if(!SetupReport.SwitchOn())return "";   // (off: nothing sent, nothing said, as before)
         f.Root??=_project?.Root;
+        if(SetupReport.Dragoon(f.Root)&&!SetupReport.Enabled(f.Root))return "";   // (nobody would get it, and its code says nothing)
         string code=SetupReport.Code(f.Kind,f.Error,f.Root);
         string first=SetupReport.Enabled(f.Root)?"Error code "+code+" — sending it to the developers…":new SetupReportResult{Code=code,Off=true}.Message;
         try{show?.Invoke(null,first);}catch(InvalidOperationException){}
@@ -68,7 +82,7 @@ public sealed partial class MainWindow
         var f=new SetupFailure
         {
             Kind=stage=="rebuild"?"build_error":SetupReport.KindFor("update",null,said),
-            Where="update: "+stage,Error=SetupReport.Describe(error)+(said.Length>0?" — "+said:""),Root=p.Root,
+            Where="update: "+stage,Error=error is UpdateStepStopped{Silent:true} step?step.Why:SetupReport.Describe(error)+(said.Length>0?" — "+said:""),Root=p.Root,
             Output=message,Detail=error.ToString(),
             Logs=[p.PathIn("build","logs","source_update.log"),p.PathIn("build","logs","update_game_build.log"),p.PathIn("build","logs","python_setup.log")],
         };
@@ -84,7 +98,7 @@ public sealed partial class MainWindow
         try
         {
             // (the window's background actions off - the tests - : no network, the build's record only)
-            if(_backgroundActions)_staleRelease??=Task.Run(async()=>{try{using var cts=new CancellationTokenSource(TimeSpan.FromSeconds(8));return await Releases.LatestAsync(Updater.Channel(p.Root),cts.Token);}catch(Exception e) when(e is HttpRequestException or TaskCanceledException or OperationCanceledException or System.Text.Json.JsonException or IOException){return null;}});
+            if(_backgroundActions)_staleRelease??=LatestRelease(p);
             // (no waiting at Play for a slow network: the release of a check started before, else none this time)
             if(_staleRelease!=null)release=await Task.WhenAny(_staleRelease,Task.Delay(1500))==_staleRelease?_staleRelease.Result:null;
         }
@@ -94,7 +108,10 @@ public sealed partial class MainWindow
         if(found==null)return false;
         _staleSaid=true;ReportLog(p.Root,"stale game: "+found.Detail);
         string line=ReportSetup(StaleGame.Failure(p.Root,found),(before,now)=>Surface.ShowReportLine(before,now));
-        Surface.Alert("UPDATE NOT FINISHED",found.Message+" Press Play again to start it as it is."+(line.Length>0?"\n\n"+line:""));
+        string said=found.Message;bool away=false;
+        if(found.Reason=="launcher_older"&&p.Platform!=DesktopPlatform.Windows&&release!=null){away=!OwnLauncher(p);said=LauncherHere(p)?LauncherWaits:away?LauncherElsewhere(release):said;}   // (UpdateLauncher.cs)
+        said=OpenSmash.Launcher.UiLocale.Text(said)+" "+OpenSmash.Launcher.UiLocale.Text("Press Play again to start it as it is.")+(line.Length>0?"\n\n"+line:"");
+        if(away)SayWithPage("Update not finished",said,LauncherPage(release!));else Surface.Alert("Update not finished",said);
         return true;
     }
 
@@ -114,14 +131,19 @@ public sealed partial class MainWindow
 static class LauncherCrash
 {
     public static volatile string? Root;
-    static int s_inside,s_fatal,s_uiErrors;
+    static int s_inside,s_fatal;
+    static readonly Queue<long> s_uiErrors=new();
 
-    static string LogPath=>Root!=null?Path.Combine(Root,"build","launcher_crash.log"):Path.Combine(AppContext.BaseDirectory,"launcher_crash.log");
+    static string LogPath=>Root!=null?Path.Combine(Root,"build","launcher_crash.log"):Path.Combine(BeforeAnInstall,"launcher_crash.log");
+    // (macOS: a file written into the app would break its signature)
+    static string BeforeAnInstall=>OperatingSystem.IsMacOS()?Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"OpenSmash"):AppContext.BaseDirectory;
 
     internal static bool Expected(Exception ex)
     {
         var b=ex is AggregateException a&&a.InnerExceptions.Count==1?a.InnerExceptions[0]:ex;
-        return b is OperationCanceledException or HttpRequestException or SocketException or ObjectDisposedException;
+        return b is OperationCanceledException or HttpRequestException or SocketException or ObjectDisposedException
+            // (E_ABORT: Browse mods' web view was still opening as a game started and closed it, Visuals/BehindGame.cs)
+            or System.Runtime.InteropServices.COMException{HResult:unchecked((int)0x80004004)};
     }
 
     public static void Install()
@@ -142,10 +164,20 @@ static class LauncherCrash
         };
         Dispatcher.UIThread.UnhandledException+=(_,e)=>
         {
-            if(Interlocked.Increment(ref s_uiErrors)>20){Write(e.Exception,"window thread, 20th error: the launcher closes");return;}
+            // (Browse mods says it on its page, or the launcher is closing: Visuals/Marketplace.cs)
+            if(Visuals.ClassicSurface.IsWebViewStart(e.Exception)){e.Handled=true;Write(e.Exception,"the web view of Browse mods, while it started: not reported");return;}
+            if(TooMany(Environment.TickCount64)){Write(e.Exception,"window thread, more than 20 errors in a minute: the launcher closes");return;}
             e.Handled=true;
             Handle(e.Exception,"window thread");
         };
+    }
+
+    /// <summary>More than 20 errors in the last minute: one that comes back with every picture or step. Single ones, over the
+    /// days that a launcher can be left open, never add up to that.</summary>
+    internal static bool TooMany(long now)
+    {
+        s_uiErrors.Enqueue(now);while(now-s_uiErrors.Peek()>60_000)s_uiErrors.Dequeue();
+        return s_uiErrors.Count>20;
     }
 
     static SetupFailure Failure(Exception ex,string thread)=>new()
@@ -172,7 +204,7 @@ static class LauncherCrash
         {
             string path=LogPath;
             var sb=new StringBuilder();
-            sb.Append("=== ").Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")).Append("  launcher ").Append(Updater.Current).Append("  ").Append(thread).Append('\n');
+            sb.Append("=== ").Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss",System.Globalization.CultureInfo.InvariantCulture)).Append("  launcher ").Append(Updater.Current).Append("  ").Append(thread).Append('\n');
             sb.Append(ex?.ToString()??"(no exception)").Append("\n\n");
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             if(File.Exists(path)&&new FileInfo(path).Length>512<<10){string old=File.ReadAllText(path);File.WriteAllText(path,old[(old.Length/2)..]);}

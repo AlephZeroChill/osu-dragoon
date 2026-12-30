@@ -126,6 +126,15 @@ class NetPingWiring(unittest.TestCase):
         self.assertEqual(ovl.count('if (fping) fight_ping((float)w, (float)h);'), 2)
         self.assertEqual(ovl.count('fping = !menu && fight_ping_wanted()'), 2)
 
+    def test_one_place_in_a_match(self):
+        """From a rollback match's set-up to some seconds after its end the room's list stays away; the icon has room for 3 digits."""
+        ovl, core = read('runtime/gpu_overlay.c'), read('runtime/hle_rb_core.c')
+        self.assertLess(ovl.index('if (ping_match(t) && ping_steady()) return 0;'), ovl.index('return badge_n > 0 && !game_fight_on();'))
+        self.assertIn('#define NET_PING_DIGITS 3 ', read('runtime/net_ping.h'))
+        self.assertIn('net_ping_width(h, ping_steady() ? NET_PING_DIGITS : fp.tlen[i], fp.dlen)', ovl)
+        self.assertIn('int rb_net_match_on(void) { return 0; }', core)   # (no rollback: none)
+        self.assertRegex(core, r'net_armed = c->x\[30\] == MATCH_SETUP_CALLER; net_armed_at = S\.fights;')
+
     def test_measured_and_shown_only(self):
         """The rollback side feeds the overlay and its view, and the HELLO says how the delay was chosen."""
         core = read('runtime/hle_rb_core.c')
@@ -139,17 +148,17 @@ class NetPingWiring(unittest.TestCase):
     def test_launchers(self):
         """The Online page of both launchers has the row; it writes display.ini's net_ping, default 1 as the game's."""
         self.assertIn('("display.ini", "", "net_ping", "1")', read('OpenSmash.Launcher/SettingDefaults.cs'))
+        catalog = read('OpenSmash.Launcher/SettingCatalog.cs')   # (both launchers' rows: tests/test_setting_catalog.py)
+        self.assertRegex(catalog, r'new\(\) \{ Key = "net_ping", Tab = "Online",')
+        self.assertNotRegex(catalog, r'Key = "net_ping",[^\n]*In = ')   # (in both launchers)
         for rel in ('OpenSmash.Launcher/LauncherForm.cs', 'OpenSmash.Avalonia/Visuals/SettingsDefinitions.cs'):
             text = read(rel)
-            online = re.search(r'Name = "Online", SettingKeys = new\[\] \{([^}]*)\}', text).group(1)
-            self.assertIn('"net_ping"', online, rel)
-            self.assertIn('new Setting { Key = "net_ping"', text, rel)
+            self.assertIn('Rows("Online")', text, rel)
             lists = re.findall(r'foreach \(string key in new\[\] \{([^}]*)\}\)', text)
             display_lists = [l for l in lists if '"overlay"' in l]
             self.assertEqual(len(display_lists), 2, rel)   # (read and written with display.ini's other keys)
             for l in display_lists:
                 self.assertIn('"net_ping"', l, rel)
-
 
 if __name__ == '__main__':
     unittest.main()

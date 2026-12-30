@@ -23,6 +23,9 @@ public static class ToolOutput
     /// <summary>Whether the output has more to say than its error, worth a file.</summary>
     public static bool HasSteps(string output) => output.Split('\n').Any(l => l.StartsWith("LOG ") && !l.StartsWith("LOG percent "));
 
+    /// <summary>Whether a build in it stopped: its reason alone seldom says enough.</summary>
+    public static bool BuildStopped(string output) => output.Split('\n').Any(l => l.StartsWith(Stopped));
+
     static string Plain(string line) => line.StartsWith("LOG ") ? line[4..].Trim() : line;
 
     static string? Said(string? json)

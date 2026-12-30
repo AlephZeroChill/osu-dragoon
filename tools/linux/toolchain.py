@@ -2,7 +2,8 @@
 
 On Windows it cross-compiles, with the Visual Studio clang and an Ubuntu 22.04 sysroot. On Linux
 it builds natively, with the system's clang and lld and its headers and libraries
-(install-opensmash.sh installs them).
+(install-opensmash.sh installs them), or with the build kit's where the system can't be given them
+(deps/linux-kit: kit.py).
 
 Everything third-party lives outside the repository: in this checkout's deps/linux-toolchain
 (where install-opensmash.sh puts it), else in linux-toolchain/ next to the checkout
@@ -25,7 +26,10 @@ from concurrent.futures import ThreadPoolExecutor
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(REPO, "tools"))   # (isa.py)
+sys.path.append(HERE)   # (kit.py, also when this file is loaded by its path, as the tests do)
 import isa  # noqa: E402
+import kit  # noqa: E402  (beside this file)
+import marks  # noqa: E402
 
 RUNTIME = os.path.join(REPO, "runtime")
 HOST_LINUX = sys.platform.startswith("linux")   # building on Linux itself, not cross-compiling on Windows
@@ -34,7 +38,8 @@ OWN_TOOLCHAIN = os.path.join(REPO, "deps", "linux-toolchain")
 TOOLCHAIN = os.environ.get("SSBU_LINUX_TOOLCHAIN") or (
     OWN_TOOLCHAIN if os.path.isdir(OWN_TOOLCHAIN) else os.path.join(os.path.dirname(REPO), "linux-toolchain"))
 FOR_OTHERS = not HOST_LINUX or os.environ.get("SSBU_LINUX_SYSROOT", "").strip() == "1"   # (with the sysroot)
-SYSROOT = os.path.join(TOOLCHAIN, "sysroot") if FOR_OTHERS else "/"
+KIT = kit.here() and not FOR_OTHERS   # (a program for others is never made with the kit)
+SYSROOT = kit.SYSROOT if KIT else os.path.join(TOOLCHAIN, "sysroot") if FOR_OTHERS else "/"
 DXVK_LIBS = os.path.join(TOOLCHAIN, "dxvk-native", "usr", "lib")
 DXVK_INCLUDE = os.path.join(TOOLCHAIN, "dxvk-headers", "include", "native")
 VKD3D_SRC = sorted(glob.glob(os.path.join(TOOLCHAIN, "src", "vkd3d-*")))[-1:] or [""]
@@ -68,6 +73,17 @@ def write_port_stamp(folder, port):
     os.makedirs(folder, exist_ok=True)
     with open(os.path.join(folder, "port.txt"), "w", newline="\n") as f:
         f.write(port + "\n")
+
+
+def moved_tree(built, port, out):
+    """Whether the game in `out`, stamped `built`, is this tree's own from before its folder was moved, renamed or copied: `out`
+    is this tree's build-linux, and the folder of the stamp is gone, was emptied (only what is in it was moved: neither the
+    game's code nor a compiled game there), or has a build-linux of its own (this is a copy)."""
+    if not built or not same_path(out, os.path.join(port, "build-linux")):
+        return False
+    if not any(os.path.isdir(os.path.join(built, name)) for name in ("build", "build-linux")):
+        return True
+    return same_path(read_port_stamp(os.path.join(built, "build-linux")) or os.sep, built)
 
 
 LLVM_TOOLS = ("clang", "ld.lld", "llvm-ar", "llvm-nm")
@@ -107,6 +123,8 @@ def clang_major(folder):
 def _find_llvm():
     if os.environ.get("SSBU_LLVM_BIN"):
         return os.environ["SSBU_LLVM_BIN"]
+    if KIT:
+        return kit.LLVM
     if HOST_LINUX:
         # the newest of the distribution's versioned LLVMs (Debian, Ubuntu: /usr/lib/llvm-<n>/bin;
         # Fedora, Arch: older ones in /usr/lib64/llvm<n>/bin, /usr/lib/llvm<n>/bin) and the folders on PATH
@@ -133,8 +151,8 @@ LLVM = _find_llvm()
 CLANG = os.path.join(LLVM, "clang" + EXE)
 LLVM_AR = os.path.join(LLVM, "llvm-ar" + EXE)
 LLVM_NM = os.path.join(LLVM, "llvm-nm" + EXE)
-# (on Linux, the system's own target and headers)
-TARGET = ["--target=x86_64-linux-gnu", "--sysroot=" + SYSROOT] if FOR_OTHERS else []
+# (on Linux, the system's own target and headers, but for the kit's and a program for others)
+TARGET = ["--target=x86_64-linux-gnu", "--sysroot=" + SYSROOT] if FOR_OTHERS or KIT else []
 if HOST_LINUX and FOR_OTHERS:   # (no folder of this PC in the program: assert and the like name their source file)
     # (deps/ or a part of it can be a link: vkd3d's generated parsers name the folder that it leads to)
     TARGET += [f"-ffile-prefix-map={REPO}=.", *(f"-ffile-prefix-map={t}/src/=" for t in sorted({TOOLCHAIN, os.path.realpath(TOOLCHAIN)}))]
@@ -155,6 +173,8 @@ CFLAGS = cflags(ISA)
 # runtime/cpu_check.c's (a job's "baseline"): for any x86-64 processor, as it checks the processor
 # before anything else runs
 CHECK_CFLAGS = cflags(isa.ANY)
+# (the game's stores mark what they write: runtime/recomp.h rt_mark; tools/marks.py decides. For the game's and the runtime's files; vkd3d and the codecs write their own memory)
+MARKS = ["-DSSBU_STORE_MARKS"] if marks.on() else []
 
 
 # (below normal priority: a build here should not get in the way of anything else on the machine)
@@ -181,6 +201,8 @@ def compile_command(src, obj, opt, flags=(), extra=(), header=None):
     header: the compile ladder's optnone header, given before the file (-include), when it has one."""
     lang = ["-x", "c++", "-std=gnu++20", "-fexceptions"] if src.endswith((".cpp", ".cc")) or "c++" in flags else []
     base = CHECK_CFLAGS if "baseline" in flags else CFLAGS
+    if "-Wno-everything" in flags:   # (build_linux.py's CONST_KEPT: with -w clang says nothing even of a warning made an error)
+        base = [f for f in base if f != "-w"]
     return [CLANG, "-c", opt, *base, *lang, *extra, *[f for f in flags if f not in ("c++", "baseline")],
             *(["-include", header] if header else []), src, "-o", obj]
 

@@ -177,20 +177,21 @@ class FolderProblemTests(unittest.TestCase):
         self.assertIn('Ryujinx does not keep games in this folder', got)
         got = gamefiles.folder_problem({'folder': 'D:\\Empty', 'contents': [], 'unread': []}, None)
         self.assertNotIn('Ryujinx', got)
-        # files there but unreadable (keys): pick_program's own message stays
-        self.assertIsNone(gamefiles.folder_problem({'folder': 'D:\\X', 'contents': [], 'unread': ['a.nca: key']}, None))
+        # files there but unreadable
+        got = gamefiles.folder_problem({'folder': 'D:\\X', 'contents': [], 'unread': ['a.nca: key']}, None)
+        self.assertEqual(got, 'none of the game files here could be opened: they are damaged, or the keys are too old.')
 
     def test_dlc_without_the_game(self):
         dlc = [record('dlc1.nca', 'dlc', type='data'), record('dlc2.nca', 'dlc', type='meta')]
         got = gamefiles.folder_problem({'folder': self.EDEN, 'contents': dlc, 'unread': []}, None)
-        self.assertIn("the game's DLC here, but not the game itself", got)
+        self.assertIn("this folder has the game's DLC, but not the game itself", got)
         self.assertIn('copied next to it', got)
 
     def test_update_without_the_game(self):
         update = dict(record('update.nca', 'update', version=2031616), romfs='patch')
         result = {'folder': self.EDEN, 'contents': [update], 'unread': []}
         got = gamefiles.folder_problem(result, gamefiles.pick_program(result['contents']))
-        self.assertIn("the game's update here, but not the game itself", got)
+        self.assertIn("this folder has the game's update, but not the game itself", got)
         base = record('base.nca', 'base', container='game.xci')
         result = {'folder': self.EDEN, 'contents': [update, base], 'unread': []}
         self.assertIsNone(gamefiles.folder_problem(result, gamefiles.pick_program(result['contents'])))

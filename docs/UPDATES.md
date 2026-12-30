@@ -38,16 +38,20 @@ The answer is the same each time: put the game's 13.0.5 update (an `.nsp` file) 
 
 ## How the installer applies it
 
-### In-place mode (default for Dragoon / AppImage)
+### Read where it is (default with Dragoon)
 
-With Dragoon, `tools/update.py --in-place` reads both the encrypted base game and the 13.0.5 BKTR update `.nca` directly from your existing game folder via `dump/modules/romfs.crypt` (~1 GB total disk, no 15 GB decrypted copy and no 3.6 GB `romfs_patch.bin`). The runtime decrypts blocks on demand in `runtime/hle_fs.c`. Leave your source game files in place; re-run setup if you move them.
+The game reads both the base game and the 13.0.5 update from your own files, encrypted as they are, so nothing is copied: no 15 GB decrypted copy and no 3.6 GB `romfs_patch.bin`. `dump/modules/romfs.crypt` says which parts of them are encrypted and how, and `runtime/hle_fs.c` decrypts what it reads. Leave your game files where they are; if you move them, set up again.
 
-### Legacy / static-recomp layer mode
+- **The AppImage's launcher** always does this.
+- **A build from source** with `--dragoon` does too (`SSBU_DATA_IN_PLACE=1`, `SSBU_UPDATE_IN_PLACE=new`), but it still copies the update's data (3.6 GB) when the update is in an emulator's own folder, on a drive that can go away, or in an `.nsz`. Without Dragoon, the launcher's *Save disk space* setting decides.
+- Over the game's original release, it checks samples of the result instead of all of it, as the update applies exactly there. `SSBU_VERIFY_UPDATE=1` checks every block, which takes a minute or more.
 
-When patching a merged base or building without `--in-place`:
+### With copies
+
+`SSBU_DATA_IN_PLACE=0` and `SSBU_UPDATE_IN_PLACE=0` make copies as before:
 
 1. It extracts the 13.0.5 program from the update and verifies its version.
-2. It reads the base data in place, or decrypts it into `dump/modules` (~15 GB) if needed.
+2. It reads the base data in place when it isn't encrypted, or decrypts it into `dump/modules` (~15 GB).
 3. `tools/update.py` writes the update's delta into `dump/modules/romfs_patch.bin` (~3.6 GB) and records block origins in `romfs.layers`.
 4. Every 16 KB block is verified against the update's SHA-256 hashes.
 
@@ -126,4 +130,4 @@ An install made before step 3 existed can be finished in place: `python tools/up
 
 ### Reading it
 
-The runtime reads the result in place (`runtime/hle_fs.c`). `romfs.cfg` starts with the word `layered`, then names the layer map and its sources: your base file and `romfs_patch.bin`. Nothing else is extracted, and the plain `romfs.cfg` format still works.
+The runtime reads the result in place (`runtime/hle_fs.c`). `romfs.cfg` starts with the word `layered`, then names the layer map and its sources: your base file and `romfs_patch.bin`, or the update's own file. For sources that are encrypted, `romfs.crypt` beside it has the keys and places. Nothing else is extracted, and the plain `romfs.cfg` format still works.

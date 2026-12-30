@@ -9,7 +9,7 @@ using System.Linq;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 
-namespace OpenSmash.Core.GameFiles
+namespace OpenSmash.Core.GameImport
 {
     /// <summary>a file somewhere in another one</summary>
     public readonly record struct Entry(string Name, long Offset, long Size);

@@ -10,7 +10,7 @@ using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 
-namespace OpenSmash.Core.GameFiles
+namespace OpenSmash.Core.GameImport
 {
     /// <summary>something about the game's files that stops the setup: the message is for the player</summary>
     public class GameFilesException : Exception

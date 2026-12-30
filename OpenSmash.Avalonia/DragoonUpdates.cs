@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using OpenSmash.Core;
+using OpenSmash.Launcher;
 
 namespace OpenSmash;
 
@@ -14,6 +15,7 @@ namespace OpenSmash;
 public sealed partial class MainWindow
 {
     const string DefaultDragoonReleaseRepo = "AlephZeroChill/osu-dragoon";
+    internal const string DragoonPage = "https://github.com/" + DefaultDragoonReleaseRepo;
     static readonly HttpClient DownloadHttp = new() { Timeout = Timeout.InfiniteTimeSpan };
 
     sealed record DragoonRelease(string Tag, string Commit, string AssetName, string DownloadUrl, string? Sha256, string? Sha256Url);
@@ -133,7 +135,8 @@ public sealed partial class MainWindow
             || releaseCommit.StartsWith(localCommit, StringComparison.OrdinalIgnoreCase);
     }
 
-    async Task CheckDragoonUpdate(bool atBoot = false)
+    /// <param name="quiet">asked again by itself (MainWindow.Connection.cs): only an answer is shown, and nothing is asked</param>
+    async Task CheckDragoonUpdate(bool atBoot = false, bool quiet = false)
     {
         if (_closed || _updateBusy || _project == null) return;
         string? apiOverride = Environment.GetEnvironmentVariable("OPENSMASH_DRAGOON_RELEASE_API")?.Trim();
@@ -141,17 +144,21 @@ public sealed partial class MainWindow
         {
             _dragoonRelease = null;
             _updateStatus = "uptodate";
-            Surface.SetUpdateResult("uptodate", "Binary release updates are disabled.");
+            Surface.SetUpdateResult("uptodate", "Updates are turned off.");
             return;
         }
         var p = _project;
         var meta = ReadShippedMeta(p);
         string apiBase = DragoonReleaseApiBase(meta);
-        _updateBusy = true;
-        _updateStatus = "checking";
-        _dragoonRelease = null;
+        bool failed = false;
         _dragoonLastError = "";
-        Surface.SetUpdateResult("checking", "");
+        if (!quiet)
+        {
+            _updateBusy = true;
+            _updateStatus = "checking";
+            _dragoonRelease = null;
+            Surface.SetUpdateResult("checking", "");
+        }
         string localShown = meta.Tag.Length > 0 ? meta.Tag : meta.Commit;
         string remoteShown = "", message = "";
         int behind = 0;
@@ -164,7 +171,7 @@ public sealed partial class MainWindow
             {
                 _updateStatus = "uptodate";
                 _dragoonCheckedAtUtc = DateTime.UtcNow;
-                message = "No binary release has been published on GitHub yet.";
+                message = "No release has been published yet.";
             }
             else
             {
@@ -178,15 +185,13 @@ public sealed partial class MainWindow
                 if (tag.Length == 0 || asset == null)
                 {
                     _updateStatus = "uptodate";
-                    message = tag.Length > 0
-                        ? $"Release {tag} has no binary package for {p.Platform}."
-                        : "No binary release is available yet.";
+                    message = tag.Length > 0 ? UiLocale.Format("Release {0} has no download for this system.", tag) : "No release has been published yet.";
                 }
                 else if ((meta.Tag.Length > 0 && meta.Tag.Equals(tag, StringComparison.OrdinalIgnoreCase))
                     || SameReleaseCommit(meta.Commit, commit))
                 {
                     _updateStatus = "uptodate";
-                    message = $"OpenSmash {tag} is up to date.";
+                    message = "OpenSmash is up to date.";
                 }
                 else if (meta.Tag.Length > 0
                     && SemVer.TryParse(meta.Tag.TrimStart('v', 'V'), out var localVer)
@@ -194,40 +199,33 @@ public sealed partial class MainWindow
                     && localVer.CompareTo(remoteVer) >= 0)
                 {
                     _updateStatus = "uptodate";
-                    message = $"You have a newer build ({meta.Tag}) than release {tag}.";
+                    message = "You have a newer build than the latest release.";
                 }
                 else
                 {
                     _dragoonRelease = new DragoonRelease(tag, commit, asset.Value.Name, asset.Value.Url, asset.Value.Sha256, asset.Value.Sha256Url);
                     _updateStatus = "available";
                     behind = 1;
-                    message = $"Release {tag} is available ({asset.Value.Name}). Your saves, mods, and settings are preserved.";
+                    message = UiLocale.Format("OpenSmash {0} is ready to install.", tag);
                 }
                 _dragoonCheckedAtUtc = DateTime.UtcNow;
             }
         }
         catch (Exception error)
         {
-            _dragoonLastError = error.Message;
-            // At boot, offline/rate-limited checks shouldn't alarm the user; show clearly on manual check.
-            if (atBoot)
-            {
-                _updateStatus = "uptodate";
-                message = "Could not reach GitHub for binary updates (" + error.Message + ").";
-            }
-            else
-            {
-                _updateStatus = "error";
-                message = error.Message;
-            }
+            failed = true;
+            _dragoonLastError = message = UpdateSays(error);
+            _updateUnknown = Internet.Passing(error);   // (asked again once there is a connection)
+            if (!quiet) { _updateStatus = "error"; Updater.Log(p.Root, "update check: " + error.Message); }
         }
         finally
         {
-            _updateBusy = false;
-            if (!_closed) Surface.SetUpdateResult(_updateStatus, message, localShown, remoteShown, behind);
+            if (!quiet) _updateBusy = false;
+            if (!failed) _updateUnknown = false;
+            if (!_closed && !(quiet && failed)) Surface.SetUpdateResult(_updateStatus, message, localShown, remoteShown, behind);
         }
-        if (atBoot && !_closed && _updateStatus == "available" && Surface.UpdatePromptEnabled
-            && !Surface.GameRunning && !Surface.OperationRunning && !Surface.HasPrompt)
+        if (atBoot && !_closed && _updateStatus == "available" && Surface.UpdatePromptEnabled && p == _project
+            && !Surface.GameRunning && !Surface.StartingGame && !Surface.OperationRunning && !Surface.HasPrompt && !Surface.IsInstaller)
         {
             string choice = await Surface.ShowUpdatePrompt();
             if (choice == "update" && !_closed) await ApplyDragoonUpdate(fromPrompt: true);
@@ -236,7 +234,8 @@ public sealed partial class MainWindow
 
     async Task ApplyDragoonUpdate(bool fromPrompt = false)
     {
-        if (_closed || _updateBusy || Surface.OperationRunning || Surface.GameRunning || _project == null) return;
+        bool Taken() => _closed || _updateBusy || Surface.OperationRunning || Surface.GameRunning || Surface.IsInstalling || _playPreflight || _project == null;
+        if (Taken() || ArenaHoldsUpdate() || await GameElsewhere() || Taken()) return;   // (Maintenance.cs)
         // Refresh from GitHub if no release is cached or the check is older than 5 minutes, avoiding redundant calls on immediate clicks.
         if (_dragoonRelease == null || DateTime.UtcNow - _dragoonCheckedAtUtc > TimeSpan.FromMinutes(5))
         {
@@ -244,25 +243,27 @@ public sealed partial class MainWindow
             if (_dragoonRelease == null)
             {
                 if (fromPrompt && !_closed && _dragoonLastError.Length > 0)
-                    Surface.Alert("UPDATE DID NOT FINISH", "Could not reach GitHub for the latest release:\n" + _dragoonLastError);
+                    Surface.Alert("Update did not finish", _dragoonLastError);
                 return;
             }
         }
-        var p = _project;
+        var p = RequireProject();
         var rel = _dragoonRelease;
-        _updateBusy = true;
-        Surface.SetOperationLabel($"DOWNLOADING {rel.Tag}");
+        string downloading = UiLocale.Format("Downloading OpenSmash {0}", rel.Tag);
+        BeginUpdateWork();
+        Surface.SetWorkStep(downloading);
         Surface.OperationRunning = true;
-        Surface.SetUpdateResult("updating", $"Downloading {rel.AssetName} ({rel.Tag})...");
+        Surface.SetUpdateResult("updating", downloading);
         string launcherBefore = LauncherStamp();
         string updatesDir = p.PathIn("build", "updates");
         string partial = Path.Combine(updatesDir, rel.AssetName + ".partial");
         string finalAsset = Path.Combine(updatesDir, rel.AssetName);
         string failure = "";
         bool launcherReplaced = false;
+        using (WorksAlone())   // (WindowsChrome.cs)
         try
         {
-            await StopShadersForUpdate();
+            await EndShaders();
             Directory.CreateDirectory(updatesDir);
             string? expectedSha = rel.Sha256;
             if (expectedSha == null && !string.IsNullOrEmpty(rel.Sha256Url))
@@ -304,9 +305,7 @@ public sealed partial class MainWindow
                         if (pct != lastPct)
                         {
                             lastPct = pct;
-                            Surface.SetOperationLabel($"DOWNLOADING {rel.Tag} ({pct}%)");
-                            Surface.SetOperationProgress(pct / 100f);
-                            Surface.SetUpdateResult("updating", $"Downloading {rel.AssetName} ({rel.Tag})... {pct}%");
+                            Surface.SetWorkStep(downloading, pct / 100f);
                         }
                     }
                 }
@@ -316,8 +315,9 @@ public sealed partial class MainWindow
             }
             File.Move(partial, finalAsset, overwrite: true);
 
-            Surface.SetOperationLabel($"INSTALLING {rel.Tag}");
-            Surface.SetUpdateResult("updating", $"Installing binary release {rel.Tag}...");
+            string installing = UiLocale.Format("Installing OpenSmash {0}", rel.Tag);
+            Surface.SetWorkStep(installing);
+            Surface.SetUpdateResult("updating", installing);
             if (p.Platform == DesktopPlatform.Linux && finalAsset.EndsWith(".AppImage", StringComparison.OrdinalIgnoreCase))
             {
                 if (!OperatingSystem.IsWindows())
@@ -363,7 +363,7 @@ public sealed partial class MainWindow
                     _ => { }, CancellationToken.None);
                 if (stale == 0)
                 {
-                    Surface.SetOperationLabel("UPDATING PLUGINS");
+                    Surface.SetWorkStep("Updating plugins");
                     await RunUpdateStep(new Command(p.Python, [p.PathIn("tools", "dragoon.py"), exefs,
                         "--out", p.PathIn("dump", "modules"), "--nro", p.PathIn("dump", "nro")], p.Root), "dragoon_update.log");
                 }
@@ -373,7 +373,8 @@ public sealed partial class MainWindow
         }
         catch (Exception error)
         {
-            failure = error.Message;
+            failure = error is HttpRequestException or OperationCanceledException ? UpdateSays(error) : error.Message;
+            Updater.Log(p.Root, "update: " + error.Message);
             try { if (File.Exists(partial)) File.Delete(partial); } catch (IOException) { }
         }
         finally
@@ -385,8 +386,10 @@ public sealed partial class MainWindow
         if (_closed) return;
         if (failure.Length > 0)
         {
+            failure = StepSays(failure);
+            _updateStatus = "error";
             Surface.SetUpdateResult("error", "Update did not finish: " + failure);
-            Surface.Alert("UPDATE DID NOT FINISH", failure + "\n\nYour existing install, save, mods and settings were left intact.");
+            Surface.Alert("Update did not finish", failure + "\n\n" + UiLocale.Text("Your save, mods and settings were kept."));
             return;
         }
         if (!_closed)
@@ -396,10 +399,11 @@ public sealed partial class MainWindow
             string shown = installed.Tag.Length > 0 ? installed.Tag : rel.Tag;
             _updateStatus = "uptodate";
             _dragoonCheckedAtUtc = DateTime.UtcNow;
-            Surface.SetUpdateResult("uptodate", $"OpenSmash {shown} is up to date.", shown, rel.Tag, 0);
-            Surface.Alert("OPENSMASH UPDATED", launcherReplaced
-                ? $"Updated to {rel.Tag}. Your save, mods and settings were kept. Close and reopen the launcher to use the updated launcher."
-                : $"Updated to {rel.Tag}. Your save, mods and settings were kept.");
+            Surface.SetUpdateResult("uptodate", "OpenSmash is up to date.", shown, rel.Tag, 0);
+            Surface.SetProject(p);
+            Surface.Alert("OpenSmash updated", launcherReplaced
+                ? "Your game files, settings and save were kept. Close the launcher and open it again to use the new one."
+                : "Your game files, settings and save were kept.");
         }
     }
 
@@ -412,7 +416,7 @@ public sealed partial class MainWindow
         if (!File.Exists(launcher)) return false;
         try
         {
-            var info = new Command(launcher, ["--project", p.Root], p.Root).StartInfo();
+            var info = new Command(launcher, ["--project", p.Root, "--handoff"], p.Root).StartInfo();   // (it waits for this one to close: WindowsStart.cs)
             info.UseShellExecute = false;
             using var started = Process.Start(info);
             if (started == null) return false;

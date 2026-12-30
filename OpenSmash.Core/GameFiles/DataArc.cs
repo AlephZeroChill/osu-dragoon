@@ -7,7 +7,7 @@ using System.IO;
 using System.Linq;
 using ZstdSharp;
 
-namespace OpenSmash.Core.GameFiles
+namespace OpenSmash.Core.GameImport
 {
     /// <summary>where a file's data is in data.arc, its size there and unpacked</summary>
     public readonly record struct Stored(long Offset, uint Size, uint Unpacked);

@@ -23,7 +23,7 @@ import time
 TOOLS = os.path.dirname(os.path.abspath(__file__))
 NRO_BASE, NRO_LIMIT, SLOT = 0x7200000000, 0x7400000000, 0x1000000
 # the sources whose output is the generated C (a change in any of them generates it again)
-GENERATOR = ("recomp.py", "lift.py", "lift_simd.py", "a64.py", "funcs.py", "eh.py", "nso.py", "regcache.py", "plugin_eh.py")
+GENERATOR = ("recomp.py", "lift.py", "lift_simd.py", "a64.py", "funcs.py", "eh.py", "nso.py", "regcache.py", "vcache.py", "plugin_eh.py")
 
 
 def replace_file(path, text):
@@ -83,7 +83,7 @@ def place(name, size, rows):
 DRIVER_ONLY = {"recomp.py": ("link", "link_compiled", "compile_dir", "compile_dirs", "plan", "stale_files", "game_key",
                              "c_needed", "main_kind_room", "one_queue", "scripts_level", "build_folder", "coverage",
                              "emit", "check", "library_objects", "_library_inputs", "_library_record", "library_stamp",
-                             "library_kept", "library_touch", "compile_and_link", "_without_date")}
+                             "library_kept", "library_touch", "early_shaders", "compile_and_link", "_without_date")}
 
 
 def by_meaning():
@@ -188,10 +188,12 @@ def write_stamp(d, build_id, base, name, fp):
 
 
 def clear_stamp(d):
-    try:
-        os.remove(os.path.join(d, "module.txt"))
-    except OSError:
-        pass
+    """The module's C is to be written: what said which build and which recompiler (skyline.py c_stale) made the one there."""
+    for n in ("module.txt", "generator.txt"):
+        try:
+            os.remove(os.path.join(d, n))
+        except OSError:
+            pass
 
 
 # ---- imports ---------------------------------------------------------------------------

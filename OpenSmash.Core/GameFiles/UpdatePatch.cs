@@ -11,7 +11,7 @@ using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 
-namespace OpenSmash.Core.GameFiles
+namespace OpenSmash.Core.GameImport
 {
     /// <summary>[At, At + Length) of the new section: the update's own bytes (Own) from Source on, or the original's</summary>
     public readonly record struct Piece(long At, long Length, bool Own, long Source);

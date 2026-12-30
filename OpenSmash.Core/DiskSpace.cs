@@ -1,10 +1,15 @@
-// "Save disk space" (the launcher's Settings > Storage): one setting, config\save_disk.txt ("on" / "off", off when the
-// file is missing), kept with the other settings so the installer and every update read the same copy.
+// "Save disk space" (the launcher's Settings > Storage): one setting, config\save_disk.txt ("on" / "off"), kept with the
+// other settings so the installer and every update read the same copy. No file is on, the default since 0.6.4 (tools/save_disk.py,
+// the same rule in every reader), after an update from an older version too: a decrypted copy of the game's data that is
+// there (dump\modules\romfs.cfg without romfs.crypt) stays there, and that install does not start to need the game's own
+// file. OPENSMASH_SAVE_DISK_DEFAULT=off: no file is off, as 0.6.3.
 //
-// On, the build is run as with SSBU_DATA_IN_PLACE=1 and SSBU_TRIM=c,nsp,map (tools/build_game.py save_disk_apply,
+// On, the build is run as with SSBU_DATA_IN_PLACE=1 and SSBU_TRIM=c,nsp,map,img (tools/build_game.py save_disk_apply,
 // tools/install_opensmash.ps1): the game's data is read from the game's own file instead of a decrypted copy
 // (about 14 GB less: the game files must stay where they are), and the disk a finished build no longer needs is given
-// back (the generated C, the plain copy of a compressed package, the map file). A variable set by hand wins over it.
+// back (the generated C, the plain copy of a compressed package, the map file, SSBU_LINK_MAP=0, the generator's images), and the objects, the
+// compiler and the prepared shaders are stored compressed by Windows (tools/compact.py: SSBU_COMPACT=obj,deps,shaders,nro,images,dll).
+// A variable set by hand wins over it.
 // The data part counts when the game's data is set up (a new install, or the set-up run again); the trim after the
 // next build.
 using System;
@@ -16,22 +21,66 @@ namespace OpenSmash.Core
     {
         public const string SettingFile = "save_disk.txt";
         /// <summary>what the build is run with when the setting is on (the installer's own names)</summary>
-        public const string DataInPlace = "SSBU_DATA_IN_PLACE", Trim = "SSBU_TRIM", TrimWhat = "c,nsp,map";
+        public const string DataInPlace = "SSBU_DATA_IN_PLACE", Trim = "SSBU_TRIM", TrimWhat = "c,nsp,map,img";
 
         public static bool Saving(string root)
         {
             try
             {
                 string f = Path.Combine(root, "config", SettingFile);
-                return File.Exists(f) && File.ReadAllText(f).Trim().StartsWith("on", StringComparison.OrdinalIgnoreCase);
+                if (File.Exists(f)) return File.ReadAllText(f).Trim().StartsWith("on", StringComparison.OrdinalIgnoreCase);
+                return !(Environment.GetEnvironmentVariable("OPENSMASH_SAVE_DISK_DEFAULT") ?? "").Trim().Equals("off", StringComparison.OrdinalIgnoreCase);
             }
             catch { return false; }
         }
+
+        /// <summary>the free space a new install asks for, in GB, with the setting off (tools\install_opensmash.ps1 $NeedDiskGb)</summary>
+        public const double CopyNeedGb = 45;
+
+        /// <summary>the same with it on (Get-SetupNeedGb there, the same four figures): 8 when Windows stores the build's files
+        /// compressed and OpenSmash's own compiler makes most of the game; more without either</summary>
+        public static double SetupNeedGb(bool compresses, bool slow) => compresses ? (slow ? 11 : 8) : (slow ? 18 : 11);
+
+        /// <summary>whether Windows can store files of this folder's drive compressed: NTFS alone (Test-DriveCompresses)</summary>
+        public static bool Compresses(string path)
+        {
+            try { return new DriveInfo(Path.GetPathRoot(Path.GetFullPath(path)) ?? "").DriveFormat == "NTFS"; }
+            catch { return false; }
+        }
+
+        /// <summary>whether OpenSmash's own compiler is known not to run here (Test-SlowCompiler)</summary>
+        public static bool SlowCompiler(string root) =>
+            SmartAppControl.On(SmartAppControl.State()) || File.Exists(Path.Combine(root, "build", "occ", "blocked.txt"));
 
         public static void SetSaving(string root, bool on)
         {
             Directory.CreateDirectory(Path.Combine(root, "config"));
             File.WriteAllText(Path.Combine(root, "config", SettingFile), on ? "on\n" : "off\n");
         }
+
+        /// <summary>the game data is read from the decrypted copy a set-up made (dump/modules/program-....nca, tools/build_game.py
+        /// decrypt_once) - not from the player's own file, encrypted (romfs.crypt) or plain (a romfs.bin, a decrypted game file)</summary>
+        static bool ReadsOwnCopy(string root)
+        {
+            try
+            {
+                if (GameSource.Sources(root).Count > 0) return false;
+                string modules = Path.Combine(root, "dump", "modules");
+                foreach (string raw in File.ReadAllLines(Path.Combine(modules, "romfs.cfg")))
+                {
+                    string name = raw.Trim().Split('/', '\\')[^1];
+                    if (name.EndsWith(".nca", StringComparison.OrdinalIgnoreCase) && File.Exists(Path.Combine(modules, name))) return true;
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            return false;
+        }
+
+        /// <summary>what the switch's row says (locales/*.json hold both): nothing removes a copy that is read, so that the data is
+        /// read from the game's file would not be true there</summary>
+        public static string About(string root) => ReadsOwnCopy(root)
+            ? "This install has its own copy of the game data (14 GB) in dump. Do not delete it. The other files are cleaned up and compressed at the next update."
+            : "About 30 GB less. The game reads your own game files: keep them where they are. Counts from the next set-up or update.";
     }
 }

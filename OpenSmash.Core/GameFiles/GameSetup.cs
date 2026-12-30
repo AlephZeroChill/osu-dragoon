@@ -16,7 +16,7 @@ using System.Runtime.Intrinsics.X86;
 using System.Text;
 using System.Threading;
 
-namespace OpenSmash.Core.GameFiles
+namespace OpenSmash.Core.GameImport
 {
     /// <summary>Firmware: a folder; "" for none; null for as it was</summary>
     public sealed record SetupFolders(string Game, string Keys, string Firmware = null);
@@ -44,13 +44,13 @@ namespace OpenSmash.Core.GameFiles
         static string PcProblem(string root)
         {
             if (!(Avx2.IsSupported && Bmi2.IsSupported && Fma.IsSupported && Lzcnt.IsSupported))
-                return "This PC's processor has no AVX2, which OpenSmash needs (Intel since 2013, AMD since 2015). In a virtual machine, the host has to pass it through.";
+                return "This PC's processor has no AVX2, which OpenSmash needs.";
             if (OperatingSystem.IsLinux() && !VulkanIsThere())
-                return "No Vulkan driver is installed. The game draws through Vulkan: install your graphics card's driver (Mesa's covers AMD and Intel; NVIDIA has its own), then set up again.";
+                return "No Vulkan driver is installed. Install your graphics card's driver, then set up again.";
             // (the game's program, and what the game writes as it runs: shaders, saves)
             long free = new DriveInfo(root).AvailableFreeSpace;
             return free >= 1L << 30 || File.Exists(Path.Combine(root, "dump", "exefs", "main")) ? null
-                : $"There are only {free / 1e9:N1} GB free in {root}, and OpenSmash needs 1 GB there: free some space, or move OpenSmash to a disk with room.";
+                : $"OpenSmash needs 1 GB of free space in {root}, {free / 1e9:N1} GB are free.";
         }
 
         static bool VulkanIsThere()

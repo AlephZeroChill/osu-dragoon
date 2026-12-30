@@ -17,7 +17,7 @@ typedef enum { RENDERER_DEFAULT = 0, RENDERER_VULKAN = 1, RENDERER_D3D11 = 2 } R
 
 #if defined(__APPLE__)
 #define RENDERER_DEFAULT_NAME "metal"
-#else
+#else   /* (Windows, and Linux since 0.6.4: "dxvk" there, which every display.ini written before says, counts as auto) */
 #define RENDERER_DEFAULT_NAME "auto"
 #endif
 
@@ -40,7 +40,7 @@ static inline int renderer_parse(const char *v) {
         if (renderer_lower_eq(v, DEFAULTS[i])) return RENDERER_DEFAULT;
     for (unsigned i = 0; i < sizeof D3D11 / sizeof *D3D11; i++)
 #ifndef __APPLE__
-        if (renderer_lower_eq(v, D3D11[i])) return RENDERER_D3D11;
+        if (renderer_lower_eq(v, D3D11[i])) return RENDERER_D3D11;   /* (Linux: DXVK's) */
 #else
         if (renderer_lower_eq(v, D3D11[i])) return RENDERER_DEFAULT;
 #endif

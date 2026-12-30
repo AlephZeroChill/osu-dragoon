@@ -24,41 +24,35 @@ import hashlib
 import os
 import subprocess
 import sys
+import tempfile
 import zipfile
 
 TOOLS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, TOOLS)
+import patient  # noqa: E402
 ROOT = os.path.dirname(TOOLS)
-LINUX = sys.platform.startswith("linux")
 DIR = os.environ.get("SSBU_GLSLANG_DIR") or os.path.join(ROOT, "deps", "glslang")
 VERSION = "16.6.0"
-ASSET_WIN = f"glslang-{VERSION}-windows-x86_64-release.zip"
-ASSET_LINUX = f"glslang-{VERSION}-linux-x86_64-release.zip"
-ASSET = ASSET_LINUX if LINUX else ASSET_WIN
+ASSET = f"glslang-{VERSION}-windows-x86_64-release.zip"
 URL = f"https://github.com/KhronosGroup/glslang/releases/download/{VERSION}/{ASSET}"
-SHA256_WIN = "82bf434e69b9bb4829de7e2b4bc2c5e7a7861e53d66cf75e5cc70f5f694a8d9b"
-SHA256_LINUX = "a3fc4f083b1793eb53e55fa3577ac9649ffbe0340715e30d116290fb5382393f"
-SHA256 = SHA256_LINUX if LINUX else SHA256_WIN
+SHA256 = "82bf434e69b9bb4829de7e2b4bc2c5e7a7861e53d66cf75e5cc70f5f694a8d9b"
 INCLUDE = os.path.join(DIR, "include")
 LIBDIR = os.path.join(DIR, "lib")
-LIBS_WIN = ("glslang.lib", "glslang-default-resource-limits.lib", "SPIRV-Tools-opt.lib", "SPIRV-Tools.lib")
-LIBS_LINUX = ("libglslang.a", "libglslang-default-resource-limits.a", "libSPIRV-Tools-opt.a", "libSPIRV-Tools.a")
-LIBS = LIBS_LINUX if LINUX else LIBS_WIN
+LIBS = ("glslang.lib", "glslang-default-resource-limits.lib", "SPIRV-Tools-opt.lib", "SPIRV-Tools.lib")
 SHIM = os.path.join(TOOLS, "glslang_shim.c")
 STL_FALLBACK = os.path.join(TOOLS, "glslang_stl_fallback.c")
 STL_MISSING = "__std_find_first_of_trivial_pos_"
-HEADERS = [os.path.join(ROOT, "runtime", "gpu_spirv.h")]
+HEADERS = [os.path.join(ROOT, "runtime", "gpu_spirv.h"), os.path.join(TOOLS, "spirv_simplify.h"),
+           os.path.join(TOOLS, "hlsl_spirv.h")]
 DLL_NAME = "ssbu_glslang.dll"
-SO_NAME = "libssbu_glslang.so"
-LIB_NAME = SO_NAME if LINUX else DLL_NAME
 # what the DLL links of the C runtime besides the static libraries the program uses (deps\msvc keeps
 # them since tools/msvc_deps.py's VC_LIBS names them; Visual Studio always has them)
 DLL_CRT = ("msvcrt.lib", "msvcprt.lib", "vcruntime.lib", "ucrt.lib")
 
 
 def have():
-    """glslang's release is unpacked (what the shared library is built from)."""
-    return os.path.isfile(os.path.join(LIBDIR, LIBS[0])) and \
+    """glslang's release is unpacked (what the DLL is built from)."""
+    return os.path.isfile(os.path.join(LIBDIR, "glslang.lib")) and \
         os.path.isfile(os.path.join(INCLUDE, "glslang", "Include", "glslang_c_interface.h"))
 
 
@@ -70,12 +64,23 @@ def sha256(path):
     return h.hexdigest()
 
 
+def drop(kept):
+    """The archive this tool downloaded, unpacked and never read again (30 MB)."""
+    try:
+        os.remove(kept)
+        os.rmdir(os.path.dirname(kept))
+    except OSError:
+        pass
+
+
 def fetch(zip_path=None, log=print):
     """deps/glslang from the release archive: zip_path (or SSBU_GLSLANG_ZIP) if given, else downloaded
     from GitHub; either checked against SHA256. Nothing is done when it is there already."""
+    kept = os.path.join(DIR, "downloads", ASSET)
     if have():
+        drop(kept)   # (left by an install before 0.6.4)
         return True
-    archive = zip_path or os.environ.get("SSBU_GLSLANG_ZIP") or os.path.join(DIR, "downloads", ASSET)
+    archive = zip_path or os.environ.get("SSBU_GLSLANG_ZIP") or kept
     if not os.path.isfile(archive):
         if zip_path:
             raise SystemExit(f"{archive}: no such file")
@@ -100,11 +105,10 @@ def fetch(zip_path=None, log=print):
                 out.write(src.read())
     os.makedirs(DIR, exist_ok=True)
     for sub in ("include", "lib"):
-        if os.path.isdir(os.path.join(DIR, sub)):
-            import shutil
-            shutil.rmtree(os.path.join(DIR, sub))
-        os.replace(os.path.join(tmp, sub), os.path.join(DIR, sub))
+        patient.rmtree(os.path.join(DIR, sub), log)
+        patient.replace(os.path.join(tmp, sub), os.path.join(DIR, sub), "putting glslang's " + sub + " in place", log)
     os.rmdir(tmp)
+    drop(kept)
     log(f"  glslang {VERSION}: {os.path.relpath(DIR, ROOT)}")
     return True
 
@@ -113,50 +117,19 @@ def dll_current(dll):
     if not os.path.isfile(dll):
         return False
     t = os.path.getmtime(dll)
-    inputs = [SHIM, *HEADERS, *(os.path.join(LIBDIR, n) for n in LIBS)]
-    if not LINUX:
-        inputs.append(STL_FALLBACK)
-    return all(os.path.getmtime(p) < t for p in inputs)
-
-
-def _build_linux(so, log=print):
-    """libssbu_glslang.so at `so`, exporting only the three shim functions (all glslang/SPIRV-Tools symbols hidden)."""
-    linux_dir = os.path.join(TOOLS, "linux")
-    if linux_dir not in sys.path:
-        sys.path.insert(0, linux_dir)
-    import toolchain as T
-    os.makedirs(os.path.dirname(os.path.abspath(so)), exist_ok=True)
-    new = so + ".new"
-    cmd = [T.CLANG, *T.TARGET, "-O2", "-fPIC", "-shared", "-fvisibility=hidden", "-w",
-           "-I", INCLUDE, SHIM,
-           *(os.path.join(LIBDIR, n) for n in LIBS_LINUX),
-           "-fuse-ld=lld", "-Wl,--exclude-libs,ALL", "-Wl,-z,noexecstack",
-           "-lstdc++", "-lm", "-lpthread", "-o", new]
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    if not r.returncode and os.path.isfile(new):
-        os.replace(new, so)
-        log(f"  {SO_NAME}: {os.path.relpath(so, ROOT) if so.startswith(ROOT) else so}")
-        return True
-    try:
-        if os.path.isfile(new):
-            os.remove(new)
-    except OSError:
-        pass
-    log(f"  {SO_NAME} could not be built:\n{(r.stdout + r.stderr)[-2000:]}")
-    return False
+    return all(os.path.getmtime(p) < t for p in [SHIM, STL_FALLBACK, *HEADERS, *(os.path.join(LIBDIR, n) for n in LIBS)])
 
 
 def build(dll, log=print):
-    """ssbu_glslang.dll (Windows) or libssbu_glslang.so (Linux) at `dll`."""
+    """ssbu_glslang.dll at `dll` (made again when the shim, the binding map or glslang changed)."""
     if dll_current(dll):
         return True
-    if LINUX and dll.endswith(".so"):
-        return _build_linux(dll, log=log)
     import cc
     os.makedirs(os.path.dirname(os.path.abspath(dll)), exist_ok=True)
     obj_dir = os.path.join(os.path.dirname(os.path.abspath(dll)), "glslang_obj")
     os.makedirs(obj_dir, exist_ok=True)
     flags = ["/nologo", "/MD", "/O2", "/LD", "-w", *cc.LINK_FLAGS,   # (LINK_FLAGS: lld, and deps\msvc's root)
+             *(["-Xclang", "-ivfsoverlay", "-Xclang", cc.ANY_CASE] if cc.ANY_CASE else []),   # (made on Linux: cc.py)
              "/I", INCLUDE, "/Fo" + obj_dir + os.sep]
     new = dll[:-4] + ".new.dll"   # (made beside it, then put in its place: a failed link leaves the old one)
     cmd = [cc.CLANG, *flags, SHIM, "/Fe" + new, "/link", *cc.LINK_OPTIONS, "/LIBPATH:" + LIBDIR, *LIBS]
@@ -180,8 +153,9 @@ def build(dll, log=print):
             try:
                 if os.path.isfile(old):
                     os.remove(old)
-                os.replace(dll, old)
-                os.replace(new, dll)
+                if os.path.isfile(dll):
+                    os.replace(dll, old)
+                patient.replace(new, dll, log=log)   # (the new one can be held too)
             except OSError as e:
                 log(f"  {DLL_NAME} could not be replaced ({e}): the old one stays")
                 return False
@@ -204,7 +178,7 @@ def build(dll, log=print):
 
 
 def prebuilt_key():
-    """What a prebuilt DLL must have been made from: glslang's version, the shim and the binding map."""
+    """What a prebuilt DLL must have been made from: glslang's version, the shim, the binding map, spirv_simplify.h and hlsl_spirv.h."""
     h = hashlib.sha256(VERSION.encode())
     for p in (SHIM, *HEADERS):
         with open(p, "rb") as f:
@@ -247,8 +221,9 @@ def fetch_prebuilt(dll, get=None, log=print):
         old = dll + ".old"
         if os.path.isfile(old):
             os.remove(old)
-        os.replace(dll, old)
-        os.replace(new, dll)
+        if os.path.isfile(dll):
+            os.replace(dll, old)
+        patient.replace(new, dll, log=log)
     with open(stamp, "w", encoding="ascii") as f:
         f.write(key)
     log(f"  {DLL_NAME}: the prebuilt one of {tag}")
@@ -256,33 +231,50 @@ def fetch_prebuilt(dll, get=None, log=print):
 
 
 def ensure(dll, zip_path=None, log=print, get=None):
-    """For tools/build_game.py and Linux builds: the prebuilt DLL on Windows, else fetch() and build();
+    """For tools/build_game.py: the prebuilt DLL of this source (no compiler needed), else fetch() and build();
     False (said) when both fail."""
-    if not (LINUX and dll.endswith(".so")):
-        try:
-            if fetch_prebuilt(dll, get=get, log=log):
-                return True
-        except Exception as e:   # (offline, or no release for this source yet: built here instead)
-            log(f"  (no prebuilt {DLL_NAME}: {e}; building it here)")
+    try:
+        if fetch_prebuilt(dll, get=get, log=log):
+            return True
+    except Exception as e:   # (offline, or no release for this source yet: built here instead)
+        log(f"  (no prebuilt {DLL_NAME}: {e}; building it here)")
     try:
         fetch(zip_path, log)
         return build(dll, log)
-    except (SystemExit, Exception) as e:   # (never fatal to the game's build: fallback draws without it)
-        log(f"  glslang could not be set up ({e}): Vulkan will use vkd3d-shader or fall back to Direct3D 11.")
+    except (SystemExit, Exception) as e:   # (never fatal to the game's build: Direct3D 11 draws without it)
+        log(f"  glslang could not be set up ({e}): Vulkan will have no shader translator, so Direct3D 11 draws. "
+            "Run python tools\\glslang_lib.py to see why.")
         return False
+
+
+def published(get=None, log=print):
+    """For a release (.github/workflows/release.yml; by hand before the tag): whether players can download the library of
+    this source. 0.6.4-rc.5 went out without it, and every setup built it on the player's own PC."""
+    tag = prebuilt_tag()
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            fetch_prebuilt(os.path.join(d, DLL_NAME), get=get, log=lambda *_: None)
+    except Exception as e:
+        log(f"{tag}: {DLL_NAME} cannot be downloaded ({e}). Start the workflow \"glslang release\" on this commit's branch "
+            "or tag, and go on when it is done.")
+        return False
+    log(f"{tag}: {DLL_NAME} is out, and its SHA-256 is right")
+    return True
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     ap.add_argument("--zip", help="a copy of " + ASSET + " already on this PC")
-    default_out = os.path.join(ROOT, "build-linux" if LINUX else "build", LIB_NAME)
-    ap.add_argument("--out", default=default_out, help="the shared library to make")
+    ap.add_argument("--out", default=os.path.join(ROOT, "build", DLL_NAME), help="the DLL to make")
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--key", action="store_true", help="the prebuilt release's tag for this source")
+    ap.add_argument("--published", action="store_true", help="fails when the prebuilt release for this source is not out")
     a = ap.parse_args()
     if a.key:
         print(prebuilt_tag())
         return 0
+    if a.published:
+        return 0 if published() else 1
     if a.status:
         print(f"glslang {VERSION} in {DIR}: {'there' if have() else 'missing'}")
         print(f"{a.out}: {'current' if have() and dll_current(a.out) else 'missing or stale'}")

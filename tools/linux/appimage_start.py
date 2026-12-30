@@ -18,7 +18,8 @@ sys.path.insert(0, HERE)
 from install_linux import merge_online_server, read_text, removed_paths, write_atomic  # noqa: E402
 
 FILES = "deps/package/files.txt"   # ("<sha256 or link target> <mode> <path>", a line for each file of the package)
-OF_ANY_LAUNCHER = {"fighter-icons", "licenses", "setup_reports_sent.txt"}   # (what the launcher of any OpenSmash keeps in ~/.local/share/OpenSmash)
+# What the launcher of any OpenSmash keeps in ~/.local/share/OpenSmash
+OF_ANY_LAUNCHER = {"fighter-icons", "licenses", "menu-sounds", "beta", "project_folder.txt", "setup_reports_sent.txt"}
 LOBBY = "online_server.txt"
 LOBBY_AS_IT_CAME = "deps/package/online_server.txt"
 

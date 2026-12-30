@@ -4,7 +4,7 @@ using System;
 using System.IO;
 using System.Linq;
 
-namespace OpenSmash.Core.GameFiles
+namespace OpenSmash.Core.GameImport
 {
     public static class GameVersion
     {

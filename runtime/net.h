@@ -18,6 +18,8 @@
  *   SSBU_NET_NAME           player name
  *   SSBU_NET_DIRECT=0       no direct connections: all of a room's traffic through the lobby, and the
  *                           lobby gives this player's internet address to nobody
+ *   SSBU_NET_ROOMS_RELAY=1  with the official lobby: Local Wireless rooms and Battle Arenas through its relay alone, nobody
+ *                           is given this player's internet address (so does online_rooms_relay.txt, unless it says "off"; 0: straight)
  *   SSBU_NET_LOG=1          log every socket/network call (debugging)
  *   SSBU_NET_PROTOCOL=3     (being tried out) join the lobby in protocol version 3, which has a room browser
  *                           and matchmaking; a lobby or a private room's relay of version 2 says no, and the
@@ -39,8 +41,10 @@
 #define NET_PROTOCOL_DEFAULT NET_PROTOCOL   /* what a game asks for without SSBU_NET_PROTOCOL (3 once played with) */
 /* (v0.5.0) the game's online level, "CV" after its JOIN's mod set: the official lobby tells games below its
  * minimum (tools/ssbu_relay.py --min-client-level) to update. Raise it when online play changes for every game.
- * 2 = 0.6.0 (the forced update): the official lobby turns away the builds before it with "update OpenSmash". */
-#define NET_CLIENT_LEVEL 2
+ * 2 = 0.6.0 (the forced update): the official lobby turns away the builds before it with "update OpenSmash".
+ * 3 = 0.6.4 (SIM_VERSION 2): the same again, once the lobbies run with --min-client-level 3; until then a player of 0.6.3
+ * only meets others of 0.6.3 there, and nothing says why. */
+#define NET_CLIENT_LEVEL 3
 #define NET_LDN_PORT    65511         /* local wireless's own messages (hle_net.c): always through the relay */
 
 int net_configured(void);            /* netplay asked for (host or join) */
@@ -113,6 +117,8 @@ int net_private_play(void);          /* 0 none, 1 Host, 2 Join (SSBU_PRIVATE_PLA
 int net_share_code(char out[12]);    /* a hosted room's code: 0 none yet, 1 for the internet, 2 for this network only */
 enum { NET_JOIN_TRYING, NET_JOIN_JOINED, NET_JOIN_UNREACHABLE, NET_JOIN_REFUSED };
 int net_join_state(char *why, size_t n);
+int net_too_old(char *why, size_t n);   /* not in, for this game is older than the lobby or the host takes: their words in why */
+int net_sign_in_first(char *why, size_t n);   /* the lobby refused this game: its player is not signed in */
 /* Rollback netplay on by default (kernel.c's kernel_rb_switch when SSBU_RB is not set): started with
  * --online, with a lobby or a private room to play in (SSBU_NET_HOST, SSBU_NET_RELAY, else
  * online_server.txt not "off"), and online_rollback.txt (the settings menu's Online > Rollback
@@ -153,6 +159,7 @@ double net_link_heard_ms(void);
 /* (hle_net.c) Whether this player is in a local wireless network now, the player at ip one of its
  * nodes: only then do that player's direct packets reach the game. */
 int ldn_in_network(u32 ip);
+int ldn_active(void);   /* (hle_net.c) this game is in Local Wireless: its room list, or a room */
 
 /* ---- rollback netplay's messages (SSBU_RB_NET=relay, runtime/hle_rb_relay.c) -----------------
  * The rollback link's messages travel as datagrams between the virtual port NET_RB_PORT of two
@@ -173,11 +180,14 @@ int net_room_members(u32 *out, int max);
  * straight). Most recent first, those of the last `within_ms` only. */
 void net_note_peer(u32 ip);
 int net_recent_peers(u32 *out, int max, u32 within_ms);
-/* ... and of those, the ones it still sent to `apart_ms` or less before the newest one: Pia sends to all players of a match all
- * the time, so the last match's opponent, long quiet, is not one of this match's players. */
-int net_match_peers(u32 *out, int max, u32 within_ms, u32 apart_ms);
 typedef struct NetRbCounts { long long out_data, out_lobby, in_direct, in_relayed, in_lobby; } NetRbCounts;
 void net_rb_counts(NetRbCounts *out);
+/* (0.6.4, rooms and Battle Arenas on the official lobby) how the game's datagrams to other players went since the last call:
+ * 0 not known (hardly any), 1 straight, 2 through the relay, 3 some each way. */
+int net_path_since(void);
+/* How many times a direct path in use was lost: from then on rollback's messages take the relay's longer way. */
+long net_rb_path_losses(void);
+int net_rb_straight_now(void);   /* 1: some player's rollback messages go straight now */
 
 /* ---- P2P side channel (OpenSmash-Dragoon, config/online_p2p.txt / SSBU_NET_P2P) -------------
  * Vanilla-compatible direct P2P upgrade during match negotiation (Quickplay, Battle Arenas, and
@@ -187,6 +197,7 @@ void net_rb_counts(NetRbCounts *out);
  * decline immediately; unreachable peers or silent paths fall back transparently to the relay. */
 enum { NET_P2P_OFF, NET_P2P_OFFERING, NET_P2P_DECLINED, NET_P2P_PUNCHING, NET_P2P_DIRECT, NET_P2P_RELAYED };
 int net_p2p_enabled(void);            /* 1: P2P side channel enabled, 0: Relay only */
+int net_p2p_allowed(void);            /* 0: never on, the official lobby and "Always use the relay" (online_rooms_relay.txt) not off */
 void net_p2p_set(int on);             /* live toggle (takes effect immediately, no restart needed) */
 void net_p2p_peer(u32 ip);            /* begin / refresh side-channel negotiation for a match peer */
 void net_p2p_forget(u32 ip);          /* end side-channel peer (0: all); sends BYE and falls back to relay */

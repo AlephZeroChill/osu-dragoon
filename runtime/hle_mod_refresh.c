@@ -239,8 +239,8 @@ static u32 splice_memory(const u8 *oldb, u32 old_size, const u8 *neu, u32 new_si
     u32 hits = 0;
     for (u32 r = 0; r < n && hits < 8; r++) {
         if (ranges[r].hi <= ranges[r].lo) continue;
-        u8 *p = (u8 *)G2H(ranges[r].lo);
-        u8 *end = (u8 *)G2H(ranges[r].hi);
+        u8 *p = G2V(ranges[r].lo);
+        u8 *end = G2V(ranges[r].hi);
         while (p < end && hits < 8) {
             MEMORY_BASIC_INFORMATION mbi;
             if (!VirtualQuery(p, &mbi, sizeof mbi)) break;

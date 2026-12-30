@@ -3,9 +3,13 @@ Linux host (tools/linux/toolchain.py, build_game.py's step 9, recomp.py all --ge
 launchers of a folder built on Linux. What runs only on Linux is stood in for; no game files."""
 from pathlib import Path
 import contextlib
+import errno
 import io
+import json
 import os
+import re
 import runpy
+import shlex
 import shutil
 import subprocess
 import sys
@@ -14,10 +18,13 @@ import tempfile
 import types
 import unittest
 import unittest.mock
+import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'tools' / 'linux'))
 import install_linux as il  # noqa: E402
+sys.path.insert(0, str(ROOT / 'tests'))
+from own_toolchain import toolchain_of  # noqa: E402
 
 
 class UpdateTests(unittest.TestCase):
@@ -36,7 +43,7 @@ class UpdateTests(unittest.TestCase):
         answers = {}
         api = lambda url: answers[url.rsplit('/repos/', 1)[1]]
         with tempfile.TemporaryDirectory() as root, unittest.mock.patch.object(il, 'api', api):
-            answers['OpenSmash-Ultimate/OpenSmash-Ultimate/releases/latest'] = ({'tag_name': 'v0.5.5'}, None)
+            answers[f'{il.REPO_OWNER}/{il.REPO_NAME}/releases/latest'] = ({'tag_name': 'v0.5.5'}, None)
             self.assertEqual(il.update_ref({}, root), ('v0.5.5', None))
             self.assertEqual(il.update_ref({'OPENSMASH_UPDATE_COMMIT': 'C1' * 20}, root), ('c1' * 20, None))
             self.assertEqual(il.update_ref({'OPENSMASH_UPDATE_CHANNEL': 'main'}, root), ('main', None))
@@ -45,9 +52,9 @@ class UpdateTests(unittest.TestCase):
             Path(root, 'tools', 'update_channel.txt').write_text('main\n')
             self.assertEqual(il.update_ref({}, root), ('main', None))
             Path(root, 'tools', 'update_channel.txt').unlink()
-            answers['OpenSmash-Ultimate/OpenSmash-Ultimate/releases/latest'] = (None, (True, 'HTTP 404'))
+            answers[f'{il.REPO_OWNER}/{il.REPO_NAME}/releases/latest'] = (None, (True, 'HTTP 404'))
             self.assertEqual(il.update_ref({}, root), ('main', None))   # (no release yet)
-            answers['OpenSmash-Ultimate/OpenSmash-Ultimate/releases/latest'] = (None, (False, 'rate limit'))
+            answers[f'{il.REPO_OWNER}/{il.REPO_NAME}/releases/latest'] = (None, (False, 'rate limit'))
             self.assertEqual(il.update_ref({}, root), (None, 'rate limit'))   # (never main when GitHub does not say)
 
     def test_copy_on_main_goes_to_the_release(self):
@@ -55,12 +62,14 @@ class UpdateTests(unittest.TestCase):
         answers = {'releases/latest': ({'tag_name': 'v0.5.5'}, None),
                    'commits/v0.5.5': ({'sha': release, 'commit': {'committer': {'date': '2026-12-01T11:00:00Z'}}}, None),
                    f'compare/{local}...{release}': ({'status': 'behind', 'ahead_by': 0, 'commits': []}, None)}
-        api = lambda url: answers[url.split('OpenSmash-Ultimate/OpenSmash-Ultimate/', 1)[1]]
+        api = lambda url: answers[url.split(f'{il.REPO_OWNER}/{il.REPO_NAME}/', 1)[1]]
         got = []
         a = types.SimpleNamespace(no_update=False, dry_run=False)
+        import launcher_fetch as lf
         with unittest.mock.patch.object(il, 'api', api), unittest.mock.patch.object(il, 'local_commit', lambda: local), \
                 unittest.mock.patch.object(il, 'update_from_zip', lambda *x: got.append(x) or True), \
                 unittest.mock.patch.object(il.os.path, 'isdir', lambda p: False), \
+                unittest.mock.patch.object(lf, 'download', lambda url: b'003d' + release.encode() + b' refs/tags/v0.5.5\n'), \
                 unittest.mock.patch.dict(il.os.environ, {}, clear=False), contextlib.redirect_stdout(io.StringIO()):
             il.os.environ.pop('OPENSMASH_UPDATE_COMMIT', None)
             il.os.environ.pop('OPENSMASH_UPDATE_CHANNEL', None)
@@ -68,13 +77,60 @@ class UpdateTests(unittest.TestCase):
             self.assertTrue(il.step_update(a))
         self.assertEqual(got, [(local, release, '2026-12-01')])
 
+    def test_a_pre_release_never_goes_back(self):
+        # (0.6.4-rc.1: the setup of a pre-release's folder put v0.6.3's files over it, "not the release's")
+        import launcher_fetch as lf
+        lf.AGAIN = (0, 0)   # (asked again at once here)
+        old, rc2, rc3, final = 'a3' * 20, 'b2' * 20, 'b3' * 20, 'c4' * 20
+        day = {'commit': {'committer': {'date': '2026-12-23T11:00:00Z'}}}
+
+        def run(local, latest, tags, out, up=True):
+            name = {c: t for t, c in tags.items()}
+            answers = {'releases/latest': ({'tag_name': name[latest]}, None)}
+            answers |= {f'commits/{x}': ({'sha': c, **day}, None) for t, c in tags.items() for x in (t, c)}
+            order = [old, rc2, rc3, final]
+            answers |= {f'compare/{x}...{y}': ({'status': 'ahead' if order.index(y) > order.index(x) else 'behind', 'ahead_by': 1, 'commits': []}, None)
+                        for x in order for y in order if x != y}
+
+            def get(url):
+                if not up:
+                    raise lf.Error('no network')
+                if url == lf.REFS:
+                    return b''.join(b'003d%s refs/tags/%s\n' % (c.encode(), t.encode()) for t, c in tags.items())
+                tag = url.split('/download/')[1].split('/')[0]
+                if tag not in out:
+                    raise lf.Error(url + ': HTTP Error 404: Not Found')
+                return json.dumps({'schema': 1, 'commit': tags[tag]}).encode()
+            got, said = [], io.StringIO()
+            a = types.SimpleNamespace(no_update=False, dry_run=False)
+            with tempfile.TemporaryDirectory() as root, unittest.mock.patch.object(il, 'ROOT', root), \
+                    unittest.mock.patch.object(il, 'api', lambda url: answers[url.split(f'{il.REPO_OWNER}/{il.REPO_NAME}/', 1)[1]]), \
+                    unittest.mock.patch.object(il, 'local_commit', lambda: local), unittest.mock.patch.object(lf, 'download', get), \
+                    unittest.mock.patch.object(il, 'update_from_zip', lambda *x: got.append(x[1]) or True), \
+                    unittest.mock.patch.dict(il.os.environ, {}, clear=False), contextlib.redirect_stdout(said):
+                for v in ('OPENSMASH_UPDATE_COMMIT', 'OPENSMASH_UPDATE_CHANNEL', 'SSBU_LINUX_UPDATE_RELEASE'):
+                    il.os.environ.pop(v, None)
+                il.step_update(a)
+            return got, said.getvalue()
+        tags = {'v0.6.3': old, 'v0.6.4-rc.2': rc2, 'test-os-opt.2': 'dd' * 20, 'launcher-main': 'ee' * 20, 'glslang-16.6.0': 'ff' * 20}
+        got, said = run(rc2, old, tags, {'v0.6.3', 'v0.6.4-rc.2'})
+        self.assertEqual(got, [])
+        self.assertIn('test version v0.6.4-rc.2', said)
+        self.assertEqual(run(rc2, old, tags, {'v0.6.3'})[0], [])              # (taken back)
+        self.assertEqual(run(rc2, old, tags, set(), up=False)[0], [])         # (GitHub not answering)
+        self.assertEqual(run(old, old, tags, {'v0.6.3', 'v0.6.4-rc.2'})[0], [])   # (stable: offered nothing)
+        more = {**tags, 'v0.6.4-rc.3': rc3}
+        self.assertEqual(run(rc2, old, more, {'v0.6.3', 'v0.6.4-rc.2', 'v0.6.4-rc.3'})[0], [rc3])
+        self.assertEqual(run(rc2, old, more, {'v0.6.3', 'v0.6.4-rc.2'})[0], [])   # (rc.3 still a draft)
+        self.assertEqual(run(rc2, final, {**more, 'v0.6.4': final}, {'v0.6.4', 'v0.6.4-rc.3'})[0], [final])
+
     def test_launcher_names_the_release_commit(self):
         # (v0.5.7) the Linux/macOS launcher hands the release's commit over (OPENSMASH_UPDATE_COMMIT, as the Windows launcher
         # does): a copy on main after the release (bf59179 after 0.5.6's 7930bdc) goes back to it
         local, release = 'bf' * 20, '79' * 20
         answers = {f'commits/{release}': ({'sha': release, 'commit': {'committer': {'date': '2026-12-01T11:00:00Z'}}}, None),
                    f'compare/{local}...{release}': ({'status': 'behind', 'ahead_by': 0, 'commits': []}, None)}
-        api = lambda url: answers[url.split('OpenSmash-Ultimate/OpenSmash-Ultimate/', 1)[1]]
+        api = lambda url: answers[url.split(f'{il.REPO_OWNER}/{il.REPO_NAME}/', 1)[1]]
         got, out = [], io.StringIO()
         a = types.SimpleNamespace(no_update=False, dry_run=False)
         with unittest.mock.patch.object(il, 'api', api), unittest.mock.patch.object(il, 'local_commit', lambda: local), \
@@ -111,7 +167,42 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(il.merge_online_server(local, was, now).replace('\r\n', '\n'), want, k)
 
 
+class NeverOlderFilesTests(unittest.TestCase):
+    def test_update_never_puts_an_older_version_back(self):
+        # (0.6.3's launcher in a folder of 0.6.4 not released yet asked for 0.6.3: 274 files replaced, 245 removed)
+        for theirs, want in ((None, False), ("0.6.3\n", False), ("0.6.4\n", True), ("0.6.5\n", True)):
+            with self.subTest(theirs=theirs), tempfile.TemporaryDirectory() as root:
+                os.makedirs(os.path.join(root, "tools"))
+                for name, text in (("recomp.py", "mine"), ("release_version.txt", "0.6.4\n"), ("source_version.txt", "a" * 40 + "\n")):
+                    with open(os.path.join(root, "tools", name), "w", newline="\n") as f:
+                        f.write(text)
+
+                def download(_url, to, _what):
+                    os.makedirs(os.path.dirname(to))
+                    with zipfile.ZipFile(to, "w") as z:
+                        z.writestr("OpenSmash-x/", "")
+                        z.writestr("OpenSmash-x/tools/recomp.py", "theirs")
+                        if theirs:
+                            z.writestr("OpenSmash-x/tools/release_version.txt", theirs)
+                said = []
+                with unittest.mock.patch.object(il, 'ROOT', root), unittest.mock.patch.object(il, 'DEPS', os.path.join(root, "deps")), \
+                        unittest.mock.patch.object(il, 'download', download), unittest.mock.patch.object(il, 'info', said.append), \
+                        unittest.mock.patch.object(il, 'api', lambda _u: (None, (0, "no"))), \
+                        unittest.mock.patch.object(il, 'http', lambda _u: (404, None, "no")):
+                    self.assertEqual(il.update_from_zip("a" * 40, "b" * 40, "2026-12-26"), want)
+                with open(os.path.join(root, "tools", "recomp.py")) as f:
+                    self.assertEqual(f.read(), "theirs" if want else "mine")
+                with open(os.path.join(root, "tools", "source_version.txt")) as f:
+                    self.assertTrue(f.read().startswith(("b" if want else "a") * 40))
+                self.assertEqual(any("older than the version in this folder" in s for s in said), not want)
+
+
 class SystemTests(unittest.TestCase):
+    @staticmethod
+    def no_kit():
+        """As if OpenSmash's own build kit were nowhere: the folder these tests run in may have it (deps/linux-kit)."""
+        return unittest.mock.patch.multiple(il.kit, here=lambda: False, offered=lambda: False)
+
     def test_package_manager(self):
         def pm(text, have=lambda tool: True):
             return il.package_manager(il.os_release(text), have)
@@ -189,16 +280,19 @@ class SystemTests(unittest.TestCase):
                                           vulkan_ready=lambda: True, info=lambda text: None, step=lambda text: None,
                                           read_only=lambda path='/usr': False, missing_headers=lambda m, exists: [],
                                           build_tools=lambda: set(have), gpu_vendors=lambda: list(vendors)), \
+                self.no_kit(), \
                 unittest.mock.patch('shutil.which', return_value='/usr/bin/x'), \
                 unittest.mock.patch('os.path.exists', side_effect=lambda p: there.get(p, False)):
             il.step_packages(a)
         return calls
 
-    ALL = ('llvm', 'c++', 'bison', 'flex', 'sdl2', 'opus', 'vpx', 'python', 'vulkan', 'vulkaninfo', 'zenity', 'fontconfig', 'font')
+    ALL = ('llvm', 'c++', 'bison', 'flex', 'sdl2', 'opus', 'vpx', 'python', 'python.h', 'vulkan', 'vulkaninfo', 'zenity', 'fontconfig', 'font')
 
     def test_what_is_there_under_another_name_is_not_installed(self):
         self.assertEqual(self.packages(have=self.ALL), [])
         self.assertEqual(self.packages(have=set(self.ALL) - {'opus'}), [['dnf', 'install', '-y', 'opus-devel']])
+        self.assertEqual(self.packages(have=set(self.ALL) - {'python.h'}), [['dnf', 'install', '-y', 'python3-devel']])   # (py7zr's parts)
+        self.assertEqual(self.packages(have=set(self.ALL) - {'python.h'}, os_release='ID=debian\n'), [])
         self.assertEqual(self.packages(have=self.ALL, os_release='ID=nixos\n'), [])   # (a distribution it does not know)
         with self.assertRaises(il.Stop):
             self.packages(have=set(self.ALL) - {'flex'}, os_release='ID=nixos\n')
@@ -268,6 +362,7 @@ class SystemTests(unittest.TestCase):
                                           build_tools=set,
                                           missing_headers=lambda m, exists: [(h, by[m]) for h, by in il.HEADERS.items()
                                                                              if h in gone]), \
+                self.no_kit(), \
                 unittest.mock.patch('shutil.which', return_value='/usr/bin/pacman'), \
                 unittest.mock.patch('os.path.exists', return_value=False):
             il.step_packages(types.SimpleNamespace(no_packages=no_packages, dry_run=False, host_packages=False))
@@ -288,6 +383,45 @@ class SystemTests(unittest.TestCase):
             self.step_3({'opus/opus.h'}, no_packages=True)
         self.assertIn('opus/opus.h', str(stop.exception))
         self.assertIn(': opus,', str(stop.exception))
+
+    def test_read_only_btrfs(self):
+        # (its ro property: not mounted read-only, statvfs says writable, and only a write is refused)
+        m, flags = unittest.mock, types.SimpleNamespace(f_flag=0)
+
+        def ask(answer, mounted=flags):
+            with m.patch.object(il.os, 'statvfs', lambda p: mounted, create=True), m.patch.object(il.os, 'close', lambda fd: None), \
+                    m.patch.object(il.os, 'O_TMPFILE', 0x410000, create=True), m.patch.object(il.os, 'ST_RDONLY', 1, create=True), \
+                    m.patch.object(il.os, 'open', side_effect=answer):
+                return il.read_only()
+        self.assertTrue(ask(OSError(errno.EROFS, 'Read-only file system')))
+        self.assertFalse(ask(OSError(errno.EACCES, 'Permission denied')))        # (an ordinary system, as a player)
+        self.assertFalse(ask(OSError(errno.EOPNOTSUPP, 'Operation not supported')))
+        self.assertFalse(ask([3]))                                               # (as root)
+        self.assertTrue(ask(OSError(errno.EACCES, ''), types.SimpleNamespace(f_flag=1)))
+        with tempfile.TemporaryDirectory() as d:                                 # (for real: writable, and nothing is left there)
+            self.assertFalse(il.read_only(d))
+            self.assertEqual(os.listdir(d), [])
+
+    def test_read_only_system_of_any_name(self):
+        m = unittest.mock
+        for name, ro, image in (('ID=holoiso\nID_LIKE=arch\n', True, True), ('ID=arch\n', False, False), ('ID=steamos\n', False, True)):
+            with m.patch.multiple(il, read_text=lambda path, text=name: text, read_only=lambda path='/usr', ro=ro: ro), \
+                    m.patch('os.path.exists', return_value=False):
+                self.assertEqual(il.image_system(), image, name)
+
+    def test_read_only_system_is_told_before_the_password(self):
+        said, calls = [], []
+        m = unittest.mock
+        with m.patch.multiple(il, read_text=lambda path: 'ID=holoiso\nID_LIKE=arch\n', installed=lambda manager, p: False,
+                              sudo_run=lambda cmd, dry: calls.append(cmd), info=said.append, step=said.append,
+                              read_only=lambda path='/usr': True, build_tools=lambda: {'python'}, gpu_vendors=list), self.no_kit(), \
+                m.patch('shutil.which', return_value='/usr/bin/pacman'), m.patch('os.path.exists', return_value=False):
+            with self.assertRaises(il.Stop) as stop:
+                il.step_packages(types.SimpleNamespace(no_packages=False, dry_run=False, host_packages=False))
+        self.assertEqual(calls, [])
+        self.assertFalse([t for t in said if 'password' in t], said)
+        self.assertTrue(str(stop.exception).startswith('This system is read-only'), stop.exception)
+        self.assertIn('clang', str(stop.exception))
 
     def test_packages_cover_the_build(self):
         for manager, pkgs in il.PACKAGES.items():
@@ -478,7 +612,11 @@ class PartsTests(unittest.TestCase):
 
 class ToolchainTests(unittest.TestCase):
     def test_pick_llvm_bin(self):
-        import toolchain
+        # (loading it looks for a compiler, and stops without one: this test only asks how it chooses)
+        # (toolchain_of: another test may have left tools/mac first on sys.path, whose toolchain.py knows nothing of this)
+        with unittest.mock.patch.dict(os.environ, {'SSBU_LLVM_BIN': os.environ.get('SSBU_LLVM_BIN') or '/nowhere'}), \
+                toolchain_of('linux'):
+            import toolchain
         have = {('/usr/lib/llvm-18/bin', t) for t in toolchain.LLVM_TOOLS} | \
                {('/usr/lib/llvm-21/bin', 'clang'), ('/usr/bin', 'clang'), ('/usr/bin', 'ld.lld'), ('/usr/bin', 'llvm-ar'), ('/usr/bin', 'llvm-nm')}
         dirs = sorted(['/usr/lib/llvm-18/bin', '/usr/lib/llvm-21/bin', '/usr/lib/llvm-9/bin'], key=toolchain.llvm_version, reverse=True)
@@ -520,11 +658,11 @@ class BuildOnLinuxTests(unittest.TestCase):
         self.ns.update(
             LINUX=True, ROOT=str(top / 'port'), DUMP=str(dump), EXEFS=str(dump / 'exefs'), FONTS=str(dump / 'fonts'),
             MODULES=str(dump / 'modules'), SAVED=str(dump / 'build_folders.txt'), SOURCE=str(dump / 'game_source.txt'),
-            EXE=str(top / 'port' / 'build-linux' / 'ssbu'), log=lambda msg='': None, check_tools=lambda: None,
+            EXE=str(top / 'port' / 'build-linux' / 'ssbu'), log=lambda msg='': None, check_tools=lambda **_kw: None,
             install_packages=lambda: None, ask_folder=lambda key, given, saved: str(top),
             romfs_cfg_ok=lambda cfg: True, check_game_data=lambda cfg, game: None, missing_fonts=lambda folder: [],
             check_same_game=lambda rec: None,
-            find_program=lambda game, keys: ('p', 0x01006A800016E000, {}, {'contents': []}),
+            find_program=lambda game, keys, quick=False: ('p', 0x01006A800016E000, {}, {'contents': []}),
             installed_ram_gb=lambda: 8.0, linux_toolchain=lambda: fake_tc,
             run=lambda args, failure: self.calls.append([str(a) for a in args]))
         (dump / 'modules' / 'aoc.cfg').write_text('')
@@ -587,7 +725,8 @@ class BuildOnLinuxTests(unittest.TestCase):
 
     def test_check_ready(self):
         modules = Path(self.ns['MODULES'])
-        with unittest.mock.patch.object(sys, 'argv', ['build_game.py', '--check-ready']):
+        # (patch.dict: main() applies "Save disk space", on by default since 0.6.4, to os.environ - not left for the next tests)
+        with unittest.mock.patch.object(sys, 'argv', ['build_game.py', '--check-ready']), unittest.mock.patch.dict(os.environ):
             self.assertEqual(self.ns['main'](), 0)
             (modules / 'aoc.cfg').unlink()
             self.assertEqual(self.ns['main'](), 1)
@@ -673,6 +812,32 @@ class TtyInput(io.StringIO):
         return True
 
 
+class DraggedFolderTests(unittest.TestCase):
+    """A folder dragged into the terminal at a question comes as the shell would quote it."""
+
+    def answer(self, text):
+        with unittest.mock.patch("builtins.input", return_value=text):
+            return il.ask("Keys folder", "/before", True)
+
+    @unittest.skipIf(os.name == "nt", "a Linux terminal's paths")
+    def test_as_konsole_and_others_write_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("keys", "La mia cartella", "L'altra", "Nonni'", 'the "best" one'):
+                path = os.path.join(tmp, name)
+                os.mkdir(path)
+                for text in ("'" + path.replace("'", "'\\''") + "' ", shlex.quote(path), path, path + " ",
+                             re.sub(r"([ '\"])", r"\\\1", path)):
+                    self.assertEqual(self.answer(text), path, text)
+
+    def test_the_rest_as_before(self):
+        self.assertEqual(self.answer(""), "/before")
+        self.assertEqual(self.answer('"/not there/L\'altra"'), "/not there/L'altra")
+        self.assertEqual(self.answer("/not there/L'altra"), "/not there/L'altra")
+        self.assertEqual(self.answer("'~/My Keys'"), os.path.expanduser("~/My Keys"))
+        for name in ("O'Brien", "Mario 64", "A\\B"):   # (an online name)
+            self.assertEqual(self.answer(name), name)
+
+
 class NoFirmwareTests(unittest.TestCase):
     """Step 6 with the firmware optional (only for the console's own fonts): none found, --no-firmware, none typed."""
 
@@ -716,9 +881,17 @@ class NoFirmwareTests(unittest.TestCase):
     def test_found_and_given_as_before(self):
         files, _out = self.files(self.args(), found_firmware=str(self.dirs['firmware']))
         self.assertEqual(files['firmware'], str(self.dirs['firmware']))
-        with self.assertRaises(il.Stop) as stop:   # (one named that is no firmware: a mistake, it stops)
-            self.files(self.args(firmware=str(self.dirs['emulator firmware'])))
-        self.assertIn('Name it with --firmware (or --no-firmware: the open fonts)', str(stop.exception))
+
+    def test_a_wrong_one_does_not_stop_the_setup(self):
+        # (0.6.3 on CachyOS: the launcher filled in an emulator's empty folder, and eight setups in a row stopped here)
+        for wrong in (self.dirs['emulator firmware'], self.top / 'gone'):
+            files, out = self.files(self.args(firmware=str(wrong)))
+            self.assertIsNone(files['firmware'])
+            self.assertEqual(files['game'], str(self.dirs['game']))
+            self.assertIn('going on without it, with the open fonts', out)
+        with self.assertRaises(il.Stop) as stop:   # (the keys and the game are needed)
+            self.files(self.args(keys=str(self.top / 'gone')))
+        self.assertIn('Name it with --keys (see', str(stop.exception))
 
     def test_asked(self):
         # the question says it is optional and what for; Enter on nothing, or none over the one found, is none
@@ -748,8 +921,9 @@ class CheckToolsTests(unittest.TestCase):
     def test_missing_header_named(self):
         # SDL2's headers gone (SteamOS): the check says which file, before trying the compiler
         ns = runpy.run_path(str(ROOT / 'tools/build_game.py'), run_name='build_game_check')['build'].__globals__
-        tc = types.SimpleNamespace(DXVK_LIBS='dxvk', DXVK_INCLUDE='include', VKD3D_SRC='vkd3d', TOOLCHAIN='deps',
-                                   CLANG='/usr/bin/clang', TARGET=[])
+        import cc
+        tc = types.SimpleNamespace(DXVK_LIBS='dxvk', DXVK_INCLUDE='include', VKD3D_SRC='vkd3d', TOOLCHAIN='deps', LLVM='/usr/bin',
+                                   CLANG='/usr/bin/clang', TARGET=[], KIT=False, clang_major=lambda folder: cc.MIN_CLANG)
         ns.update(linux_toolchain=lambda: tc, log=lambda msg='': None)
         with unittest.mock.patch('shutil.which', return_value='/usr/bin/bison'), \
                 unittest.mock.patch('os.path.exists', side_effect=lambda p: not p.endswith('SDL.h')), \
@@ -758,11 +932,17 @@ class CheckToolsTests(unittest.TestCase):
                 ns['check_linux_tools']()
         self.assertIn('SDL2/SDL.h missing from /usr/include', str(failed.exception))
         run.assert_not_called()
+        tc.clang_major = lambda folder: cc.MIN_CLANG - 1   # (a distribution's older clang: said first)
+        with self.assertRaisesRegex(ns['Failed'], 'is clang 16: OpenSmash needs clang 17 or newer'):
+            ns['check_linux_tools']()
 
 
 class GenerateOnlyTests(unittest.TestCase):
     def test_no_compile_no_link(self):
         """recomp.py all --generate-only: every module's C, stamped; nothing compiled or linked."""
+        own = unittest.mock.patch.dict(os.environ)   # (build_all sets SSBU_OCC=0 for its own run; left behind, it changed test_mac_build)
+        own.start()
+        self.addCleanup(own.stop)
         g = runpy.run_path(str(ROOT / 'tools/recomp.py'), run_name='recomp_generate')['build_all'].__globals__
         done = []
         with tempfile.TemporaryDirectory() as tmp:
@@ -772,23 +952,24 @@ class GenerateOnlyTests(unittest.TestCase):
                 open(os.path.join(exefs, n), 'wb').close()
             stamps = []
 
-            def compile_dirs(targets, jobs, shown=None, steps=None, fatal=None, done=None, longest=False):   # (one pool: every module)
+            def compile_dirs(targets, jobs, shown=None, steps=None, fatal=None, done=None, longest=False, made=None):   # (one pool: every module)
                 for t in targets:
                     done(t)   # (build_all's stamp writer, not the list above)
                 compiled.append([os.path.basename(t) for t in targets])
                 return []
             compiled = []
             g.update(
-                TREE=tmp, NRO_DIR=os.path.join(tmp, 'nro'),
+                ROOT=tmp, TREE=tmp, NRO_DIR=os.path.join(tmp, 'nro'),
                 module_paths=lambda e: {'main': os.path.join(e, 'main'), 'sdk': os.path.join(e, 'sdk')},
-                check=lambda e, mods=None: 0, tools_fingerprint=lambda: 'fp', image=lambda nso, img: done.append(('image', nso)),
-                Module=lambda nso: types.SimpleNamespace(build_id='b' * 64, text=types.SimpleNamespace(mem=0, end=4000)),
+                check=lambda e, mods=None: 0, tools_fingerprint=lambda: 'fp', image=lambda nso, img, mod=None: done.append(('image', nso)),
+                Module=lambda nso, unpacked=None: types.SimpleNamespace(build_id='b' * 64, text=types.SimpleNamespace(mem=0, end=4000)),
                 MODULES={'main': 1, 'sdk': 2}, stale_files=lambda target: [],
                 hook_imports=lambda mods, graphs=None: {},   # (tools/hooks.txt's exact callees: not this test's, and it lists one now)
-                build=lambda nso, target, jobs, per_file, imports=None: done.append(('build', os.path.basename(target))),
+                build=lambda nso, target, jobs, per_file, imports=None, mod=None: done.append(('build', os.path.basename(target))),
                 compile_dirs=compile_dirs,
                 link=lambda dirs, exe, steps=None: done.append(('link', exe)) or True,
                 modcache=types.SimpleNamespace(build_info=lambda t: None, find_built=lambda *x: None, by_meaning=lambda: False,
+                                               fingerprint=lambda text, legacy=None: text,   # (with our own compiler on, Linux's default)
                                                write_stamp=lambda t, *x: stamps.append(os.path.basename(t))))
             no_title = unittest.mock.patch.object(g['progress'], 'save_title', return_value=None)   # (the bar's)
             with contextlib.redirect_stdout(io.StringIO()), no_title:
@@ -826,6 +1007,17 @@ def find_bash():
 
 
 BASH = find_bash()
+
+
+def bash_major():
+    try:
+        return int(subprocess.run([BASH, '-c', 'echo $BASH_VERSINFO'], capture_output=True, text=True, timeout=30).stdout)
+    except (OSError, TypeError, ValueError, subprocess.TimeoutExpired):
+        return 0
+
+
+# (scripts/common.sh's go_online compares with ${x,,}. Every Linux the game runs on has bash 4 or newer; macOS has 3.2, and launchers of its own)
+needs_bash_4 = unittest.skipUnless(bash_major() >= 4, "the Linux launcher's online part needs bash 4 or newer")
 
 
 @unittest.skipUnless(BASH, 'needs bash')
@@ -873,11 +1065,13 @@ class LauncherTests(unittest.TestCase):
         self.assertIn('Win Smash |', game[0])   # (started from the folder above launchers/)
         self.assertTrue((self.top / 'build' / 'play.log').exists())
 
+    @needs_bash_4
     def test_online_off_plays_offline(self):
         r = self.run_launcher('play-ssbu.sh')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn('Playing offline (no lobby in online_server.txt).', r.stdout)
 
+    @needs_bash_4
     def test_online_files_in_config_folder(self):
         """Once the game has made config/ (runtime/config_folder.h: its version.ini), online_name.txt is read
         there; online_server.txt stays the port's own until there is one there."""
@@ -908,6 +1102,35 @@ class LauncherTests(unittest.TestCase):
 
 
 @unittest.skipUnless(BASH, 'needs bash')
+class AnswerTests(unittest.TestCase):
+    def ask(self, head, body):
+        """http()'s answer from a server on this PC that sends these bytes and hangs up"""
+        import socket
+        import threading
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            def serve():
+                with server.accept()[0] as c:
+                    c.recv(4096)
+                    c.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n" + head + b"\r\n" + body)
+            t = threading.Thread(target=serve)
+            t.start()
+            try:
+                with unittest.mock.patch.dict(os.environ, {"no_proxy": "*"}):
+                    return il.http(f"http://127.0.0.1:{server.getsockname()[1]}/")
+            finally:
+                t.join()
+
+    def test_whole(self):
+        self.assertEqual(self.ask(b"Content-Length: 5\r\n", b"12345"), (200, b"12345", None))
+        self.assertEqual(self.ask(b"", b"123"), (200, b"123", None))   # (no length said)
+
+    def test_cut_short(self):
+        self.assertEqual(self.ask(b"Content-Length: 50\r\n", b"12345"), (0, None, "the answer was cut short (5 of 50 bytes)"))
+        code, body, error = self.ask(b"Transfer-Encoding: chunked\r\n", b"32\r\n12345")
+        self.assertEqual((code, body), (0, None))
+        self.assertTrue(error)
+
+
 class ScriptSyntaxTests(unittest.TestCase):
     def test_bash_syntax(self):
         scripts = [ROOT / n for n in il.LAUNCHERS] + sorted((ROOT / 'tools' / 'linux' / 'bundle').rglob('*.sh'))

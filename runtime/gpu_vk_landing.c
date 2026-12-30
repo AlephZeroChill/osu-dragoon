@@ -245,13 +245,10 @@ int vk_landing_status(char *text, size_t n) {
     return 1;
 }
 #else
-#include <stddef.h>
+/* (elsewhere: a plain thread. The read past a stack's top was seen in Windows' driver only) */
 #include <windows.h>
-
-int vk_landing_mode(void) { return 0; }
-HANDLE vk_landing_thread(SIZE_T stack, DWORD flags, LPTHREAD_START_ROUTINE fn, void *arg) {
-    return CreateThread(NULL, stack, fn, arg, flags, NULL);
-}
+#include <stddef.h>
+HANDLE vk_landing_thread(SIZE_T stack, DWORD flags, LPTHREAD_START_ROUTINE fn, void *arg) { return CreateThread(NULL, stack, fn, arg, flags, NULL); }
 void vk_landing_report(void (*line)(const char *text)) { (void)line; }
 int vk_landing_status(char *text, size_t n) { (void)text; (void)n; return 0; }
 #endif

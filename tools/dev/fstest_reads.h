@@ -171,7 +171,7 @@ static void reads_setup(void) {
     memset(second, 0, size); memcpy(second + 777, image + l1, l2 - l1);
     RomCrypt k = {0};
     static const u8 key[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, ctr[8] = {8, 7, 6, 5, 4, 3, 2, 1};
-    rom_aes_key(key, k.rk); memcpy(k.ctr, ctr, 8);
+    memcpy(k.rk[0], key, 16); rom_aes_key(k.rk); memcpy(k.ctr, ctr, 8);
     const u64 from = 1000003, to = 4000001;
     rom_aes_ctr(&k, from, second + from, to - from);
     put_file(a, image, size); put_file(b, second, 777 + (l2 - l1));

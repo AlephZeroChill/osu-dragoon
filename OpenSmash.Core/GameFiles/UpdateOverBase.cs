@@ -19,7 +19,7 @@ using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 
-namespace OpenSmash.Core.GameFiles
+namespace OpenSmash.Core.GameImport
 {
     public sealed class UpdateOverBase : IDisposable
     {
@@ -503,6 +503,16 @@ namespace OpenSmash.Core.GameFiles
             return layers;
         }
 
+        /// <summary>pieces of the update's data for romfs.crypt, spread over it, with its first and last region: the game looks at
+        /// them at each start, and says so when the file is another one (as tools/update.py patch_samples)</summary>
+        static List<(long, int)> Samples(long start, long end, List<CryptRegion> regions)
+        {
+            const int Count = 64, Size = 4096;
+            var at = new SortedSet<long>(Enumerable.Range(0, Count).Select(i => end * i / Count)) { Math.Max(0, end - Size) };
+            if (regions.Count > 0) at.UnionWith(new[] { regions[0].From - start, regions[^1].From - start, Math.Max(0, regions[0].To - start - Size) });
+            return at.Where(a => a < end).Select(a => (start + a, (int)Math.Min(Size, end - a))).ToList();
+        }
+
         /// <summary>The game's data with its update: romfs.cfg, romfs.layers and romfs.crypt in `modules`, over the base that `baseCfg`
         /// names (`nca`: where its NCA starts in its file). Nothing is copied: both files are read where they are. The number of
         /// blocks that could not be confirmed (romfs.unverified.txt lists them).</summary>
@@ -530,10 +540,11 @@ namespace OpenSmash.Core.GameFiles
                     long to = Math.Min(end, patch.RegionTo(k));
                     if (to > patch.RegionAt[k]) regions.Add(new CryptRegion(own + patch.RegionAt[k], own + to, patch.Nca.Base, patch.Nca.BodyKey, patch.CounterOf(k)));
                 }
-            RomfsFiles.AddCrypt(cfg, update, patch.Nca.Base, regions);
+            RomfsFiles.AddCrypt(cfg, update, patch.Nca.Base, regions, Samples(own, end, regions));
             RomfsFiles.WriteLayers(map, patch.ImageSize, over.Layers(own));
             RomfsFiles.Write(cfg, new[] { "layered", map, over._base.Paths[0], update });
             File.Delete(Path.Combine(modules, "romfs_patch.bin"));   // (an older version's copy of the update)
+            File.Delete(Path.Combine(modules, "romfs.verify_pending"));   // (tools/update.py's: its check is done here)
             if (original && !checkAll) { File.Delete(report); return 0; }
             var bad = UpdateCheck.Recover(patch, cfg, UpdateCheck.Verify(patch, cfg, log, stop), log, stop);
             int loaded = UpdateCheck.Report(cfg, bad, patch.BlockSize, report);

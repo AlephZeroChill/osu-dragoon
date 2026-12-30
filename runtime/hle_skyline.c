@@ -111,6 +111,7 @@ u64 rt_moved_in_13_0_5(u64 at) {
 
 /* ---- (0.5.5) plugins built for game 13.0.4: said, and named so in crash reports (plugin_version.h) ---- */
 #include "crash_blame.h"
+#include "arc_settings.h"
 #include "plugin_version.h"
 static PluginVersions plugin_versions;
 static SRWLOCK plugin_versions_lock = SRWLOCK_INIT;
@@ -190,11 +191,66 @@ static void add_inline_hook(u64 at, u64 callback, InlineNative *native, u64 arg)
 void rt_inline_native(u64 at, void (*fn)(Cpu *c, u64 arg), u64 arg) { add_inline_hook(at, 0, fn, arg); }
 #endif
 
+/* Whether this build of the game runs an inline hook at `at`: the module's list of the points its C was written
+ * with (build/<module>/inline_hooks.txt, tools/recomp.py). 1 also when there is no list to say (another way of
+ * building it, a build from before the list). */
+static int inline_point_built(u64 at) {
+    static struct { char module[64]; u64 *at; u32 n; int known; } lists[16];
+    static u32 lists_n;
+    static SRWLOCK lock = SRWLOCK_INIT;
+    char where[96];
+    rt_describe(at, where, sizeof where);
+    char *plus = strchr(where, '+');
+    if (!plus || strncmp(plus, "+0x", 3) || plus - where >= (ptrdiff_t)sizeof lists[0].module) return 1;
+    *plus = 0;
+    u64 offset = strtoull(plus + 3, NULL, 16);
+    int built = 1;
+    AcquireSRWLockExclusive(&lock);
+    u32 i = 0;
+    while (i < lists_n && strcmp(lists[i].module, where)) i++;
+    if (i == lists_n && lists_n < sizeof lists / sizeof *lists) {
+        char path[1200], line[64];
+        snprintf(lists[i].module, sizeof lists[i].module, "%s", where);
+        snprintf(path, sizeof path, "%s/../../build/%s/inline_hooks.txt", rt_data_dir, where);
+        FILE *f = fopen(path, "r");
+        if (!f) {
+            snprintf(path, sizeof path, "%s/../../build/nro/%s/inline_hooks.txt", rt_data_dir, where);
+            f = fopen(path, "r");
+        }
+        lists[i].known = f != NULL;
+        while (f && fgets(line, sizeof line, f)) {
+            if (!(lists[i].n & 255)) {
+                u64 *more = realloc(lists[i].at, (lists[i].n + 256) * sizeof *more);
+                if (!more) { lists[i].known = 0; break; }
+                lists[i].at = more;
+            }
+            lists[i].at[lists[i].n++] = strtoull(line, NULL, 16);
+        }
+        if (f) fclose(f);
+        lists_n++;
+    }
+    if (i < lists_n && lists[i].known) {
+        built = 0;
+        for (u32 k = 0; k < lists[i].n && !built; k++) built = lists[i].at[k] == offset;
+    }
+    ReleaseSRWLockExclusive(&lock);
+    return built;
+}
+
 HLE(A64InlineHook) {
     char a[96], b[96], s[96];
     u64 at = c->x[0], site = NO_BUILD ? 0 : cave_site(at);   /* (without a build, the call really goes to the cave) */
     LOG("A64InlineHook at %s -> %s%s%s", rt_describe(at, a, sizeof a), rt_describe(c->x[1], b, sizeof b),
         site ? ": a code cave, so at the call that branches to it, " : "", site ? rt_describe(site, s, sizeof s) : "");
+    if (!NO_BUILD && !inline_point_built(site ? site : at)) {
+        /* (0.6.4-rc.3: the Training Modpack added to an installed game, started without the update: its hook never
+         * ran, what it makes was missing, and the log did not say why) */
+        char who[96];
+        size_t n = plugin_of(c->x[1], who, sizeof who);
+        LOG("plugin %.*s: its hook at %s is NOT in this build of the game and never runs: update the plugins once "
+            "(Mods > REBUILD PLUGINS, or UPDATE PLUGINS at Play)", n ? (int)n : 1, n ? who : "?",
+            rt_describe(site ? site : at, a, sizeof a));
+    }
     add_inline_hook(site ? site : at, c->x[1], NULL, 0);
 }
 
@@ -286,7 +342,43 @@ void skyline_mods_mounted(void) {
 static void csk_adding(void) {   /* (csk_add_traced: a character, on the callbacks' thread) */
     if (__atomic_load_n(&mods_gate, __ATOMIC_ACQUIRE) == 1 && !csk_thread) csk_thread = GetCurrentThreadId();
 }
-void skyline_note_sleep(void) {   /* (kernel.c: SleepThread) - the callbacks' round over */
+/* SSBU_MODS_GATE_FAST=1 (default 0 = as before): the wait ends when the callbacks' round is over even if no plugin added a
+ * character. ARCropolis' event thread goes round every 20 ms (a round of callbacks, then SleepThread(20 ms)); the thread
+ * that mounts mods: queues ModFilesystemMounted and later runs the CSK Collection's hook (one thread: the game's loading
+ * thread), so at the hook the event is queued. Two sleeps of each 20 ms sleeper begun after the hook's wait began = a
+ * whole round run after the event was queued: its callbacks are done (a character added meanwhile makes that thread
+ * csk_thread, and its own sleep ends the wait, as before). No 20 ms sleeper seen: the 3 s rule, as before.
+ * Measured (round 2, 21/12/2026): the wait went from 1,045 ms (the 3 s rule) to ~20-40 ms with no character mods.
+ * SSBU_MODS_GATE_TRACE=1: every SleepThread from 0.5 s before the mount to 4 s after, for checking the 20 ms rhythm. */
+#define EV_MAX 8
+static struct { unsigned long tid; u64 last_ns; int run, after; } ev[EV_MAX];   /* (20 ms sleepers; after: sleeps begun since the gate's wait began) */
+static SRWLOCK ev_lock = SRWLOCK_INIT;
+static volatile u64 gate_wait_ns;   /* (when a hook began waiting: 0 none yet) */
+static int gate_fast(void) { static int v = -1; if (v < 0) { const char *e = getenv("SSBU_MODS_GATE_FAST"); v = !(e && *e == '0'); }   /* (test/os-opt: on by default; =0 off) */ return v; }
+void skyline_note_sleep(unsigned long long ns) {   /* (kernel.c: SleepThread) - the callbacks' round over */
+    static int trace = -1, traced;
+    if (trace < 0) { const char *e = getenv("SSBU_MODS_GATE_TRACE"); trace = e && *e == '1'; }
+    if (trace && traced < 400) {
+        u64 now = rt_now_ns();
+        if (!mount_ns || (now > mount_ns ? now - mount_ns < 4000000000ull : 1)) {
+            traced++;
+            fprintf(stderr, "[skyline] t=%.3f thread %lu: SleepThread %.3f ms (gate %d)\n", now / 1e9, (unsigned long)GetCurrentThreadId(), ns / 1e6, mods_gate);
+        }
+    }
+    if (gate_fast() && ns == 20000000ull) {
+        unsigned long me = GetCurrentThreadId();
+        u64 now = rt_now_ns();
+        AcquireSRWLockExclusive(&ev_lock);
+        int i, free_i = -1;
+        for (i = 0; i < EV_MAX && ev[i].tid != me; i++) if (!ev[i].tid && free_i < 0) free_i = i;
+        if (i == EV_MAX && free_i >= 0) { i = free_i; ev[i].tid = me; ev[i].run = ev[i].after = 0; }
+        if (i < EV_MAX) {
+            ev[i].run = now - ev[i].last_ns < 100000000ull ? ev[i].run + 1 : 1;   /* (going round: each sleep within 100 ms of the last) */
+            ev[i].last_ns = now;
+            if (gate_wait_ns && now > gate_wait_ns) ev[i].after++;
+        }
+        ReleaseSRWLockExclusive(&ev_lock);
+    }
     if (csk_thread && csk_thread == GetCurrentThreadId() && __atomic_load_n(&mods_gate, __ATOMIC_ACQUIRE) == 1) {
         fprintf(stderr, "[skyline] t=%.3f: the plugins' mods-mounted callbacks are done\n", rt_now_ns() / 1e9);
         __atomic_store_n(&mods_gate, 2, __ATOMIC_RELEASE);
@@ -300,16 +392,34 @@ void skyline_mods_gate(const char *what) {
     if (on < 0) on = env_int("SSBU_MODS_GATE", 1);
     if (!on || __atomic_load_n(&mods_gate, __ATOMIC_ACQUIRE) != 1 || GetCurrentThreadId() == csk_thread) return;
     u64 start = rt_now_ns();
+    int fast_done = 0;
+    if (gate_fast()) {   /* (SSBU_MODS_GATE_FAST: the 20 ms sleepers going round now are counted from here) */
+        AcquireSRWLockExclusive(&ev_lock);
+        for (int i = 0; i < EV_MAX; i++) ev[i].after = 0;
+        gate_wait_ns = start;
+        ReleaseSRWLockExclusive(&ev_lock);
+    }
     while (__atomic_load_n(&mods_gate, __ATOMIC_ACQUIRE) == 1) {
         u64 now = rt_now_ns();
         if (!csk_thread && now - mount_ns > 3000000000ull) break;   /* (no plugin adds characters) */
+        if (gate_fast() && !csk_thread) {   /* (every 20 ms sleeper going round at the wait's start has begun two sleeps since) */
+            int going = 0, behind = 0;
+            AcquireSRWLockExclusive(&ev_lock);
+            for (int i = 0; i < EV_MAX; i++) {
+                if (!ev[i].tid || ev[i].run < 3 || (ev[i].last_ns < start && start - ev[i].last_ns > 100000000ull)) continue;
+                going++;
+                if (ev[i].after < 2) behind++;
+            }
+            ReleaseSRWLockExclusive(&ev_lock);
+            if (going && !behind && !csk_thread) { fast_done = going; break; }
+        }
         if (now - start > 20000000000ull) break;
         Sleep(2);
     }
     int done = __atomic_load_n(&mods_gate, __ATOMIC_ACQUIRE) == 2;
     if (__atomic_exchange_n(&mods_gate, 2, __ATOMIC_ACQ_REL) == 1 || done)
         LOG("%s waited %.0f ms for the plugins' mods-mounted callbacks%s", what, (rt_now_ns() - start) / 1e6,
-            done ? "" : csk_thread ? " (gave up after 20 s)" : " (none added characters)");
+            done ? "" : csk_thread ? " (gave up after 20 s)" : fast_done ? " (none added characters; ARCropolis' event thread went round twice: SSBU_MODS_GATE_FAST)" : " (none added characters)");
 }
 
 /* (generated code, at an inline point) skyline-rs' InlineCtx: x0-x30, sp, then q0-q31. */
@@ -399,7 +509,22 @@ HLE(sky_memcpy) {
 }
 
 HLE(skyline_tcp_send_raw) {   /* (data, size): the plugin's println! */
-    fwrite(G2H(c->x[0]), 1, c->x[1], stderr);
+    const char *s = G2H(c->x[0]);
+    size_t n = (size_t)c->x[1];
+    /* (a pre-release sends its log, OpenSmash.Core BetaClean.cs: a plugin's line without a tag of its own is marked as the guest's,
+     * whose text is hidden there - it may say a player's name. Any other start: written as it comes) */
+    static int mark = -1;
+    static volatile char last = '\n';
+    if (mark < 0) { const char *e = getenv("SSBU_PERF_FIGHTS"); mark = e && !strcmp(e, "1"); }
+    if (mark && n) {
+        for (size_t i = 0, end; i < n; i = end) {
+            for (end = i; end < n && s[end] != '\n'; end++) {}
+            if (end < n) end++;
+            if (last == '\n' && s[i] != '[' && s[i] != '\n' && s[i] != '\r') fputs("[guest] ", stderr);
+            fwrite(s + i, 1, end - i, stderr);
+            last = s[end - 1];
+        }
+    } else fwrite(s, 1, n, stderr);
     fflush(stderr);
     c->x[0] = 0;
 }
@@ -493,6 +618,15 @@ static void plugin_shims(void) {
     void fs_plugin_shims(void), rtld_plugin_shims(void);   /* (hle_fs.c, hle_rtld.c) */
     fs_plugin_shims();
     rtld_plugin_shims();
+}
+
+/* pthread_cond_init for the plugins. Rust's pthread_cond_t is 8 bytes on this system, the last ones of the 96-byte
+ * block each thread's handle is; the SDK's own function clears 32, so the first 24 bytes of the next block became
+ * zeros (a menu's list of animations, once: a crash at main+0x3f070). The SDK uses only these 8, in every call:
+ * a state byte (1: made) and the key at +4. Modules loaded from here on get this one; the game and the SDK do not. */
+static void plugin_cond_init(Cpu *c) {
+    *PW(u64, c->x[0]) = 1;
+    c->x[0] = 0;
 }
 
 /* get_plugin_addresses(addr, *start, *end): the plugin's module around an address */
@@ -1420,9 +1554,26 @@ static void csk_publish(void) {
 }
 static DWORD WINAPI probe_timer(void *unused) {   /* (SSBU_SKYLINE_PROBE with the real ARCropolis: its chainload is done by then) */
     (void)unused;
-    Sleep(60000);
+    /* SSBU_SKYLINE_PROBE_WAIT_MS: the wait, 60 s by default. SSBU_SKYLINE_PROBE_EARLY=1 (tools/skyline.py, when no
+     * turned-on mod brings a plugin of its own): the wait ends 1 s after the plugins' mods-mounted callbacks are done
+     * (mods_gate 2: ARCropolis mounted the mods, chainloaded what it found and wrote its caches; the CSK Collection's
+     * hook read the characters), ~8 s into the boot instead of 60 s - the 60 s were two thirds of a first install's
+     * plugin check. The wait never goes past SSBU_SKYLINE_PROBE_WAIT_MS either way. */
+    const char *w = getenv("SSBU_SKYLINE_PROBE_WAIT_MS"), *e = getenv("SSBU_SKYLINE_PROBE_EARLY");
+    long wait = 60000;
+    if (w && *w) { char *end; long v = strtol(w, &end, 10); if (end != w && v >= 0 && v <= 600000) wait = v; }
+    u64 t0 = rt_now_ns(), limit = (u64)wait * 1000000ull;
+    if (e && *e == '1') {
+        while (__atomic_load_n(&mods_gate, __ATOMIC_ACQUIRE) != 2 && rt_now_ns() - t0 < limit) Sleep(20);
+        if (__atomic_load_n(&mods_gate, __ATOMIC_ACQUIRE) == 2) {
+            u64 grace = rt_now_ns() - t0 + 1000000000ull;
+            if (grace < limit) limit = grace;
+        }
+    }
+    while (rt_now_ns() - t0 < limit) Sleep(20);
     csk_publish();
-    fprintf(stderr, "[skyline] probe done (60 s after the plugins loaded)\n");
+    fprintf(stderr, "[skyline] probe done (%.1f s after the plugins loaded%s)\n", (rt_now_ns() - t0) / 1e9,
+            e && *e == '1' ? "; early: SSBU_SKYLINE_PROBE_EARLY" : "");
     fflush(stderr);
     ExitProcess(0);
 }
@@ -1677,6 +1828,8 @@ static u64 ui_path_original;
 static void ui_path(Cpu *c) {
     u64 h = c->x[0] & 0xFFFFFFFFFFull;
     int color = (int)c->x[1];
+    void shaders_picture(unsigned long long chara, unsigned colour, unsigned kind);   /* hle_fight_test.c */
+    shaders_picture(h, (unsigned)color, (unsigned)c->x[2]);
     bench_note("portrait path asked");
     for (u32 i = 0; i < redirect_n; i++) {
         Redirect *r = &redirects[i];
@@ -1846,14 +1999,23 @@ void skyline_load_plugins(Cpu *c) {
         ui_path_original = rt_hook_function(MAIN_BASE + UI_PATH, rt_native(ui_path, "csk portrait paths"));
         return;
     }
-    if (!f) return;
+    if (!f) {   /* (no plugins: only for the select screens' choices, shaders_picture) */
+        ui_path_original = rt_hook_function(MAIN_BASE + UI_PATH, rt_native(ui_path, "csk portrait paths"));
+        return;
+    }
     const char *q = getenv("SSBU_SKYLINE_LOG");
     quiet = q && *q == '0';
     u64 saved[31];
     memcpy(saved, c->x, sizeof saved);
     /* (plugins find Smashline with nn::ro::LookupSymbol: the native one, from now on) */
     rt_wrap_symbol("_ZN2nn2ro12LookupSymbolEPmPKc", lookup_symbol);
+    rt_wrap_symbol("pthread_cond_init", plugin_cond_init);
     fs_mount_sd();
+    {   /* (a damaged setting would stop ARCropolis, and so the game, at every start: arc_settings.h) */
+        char config[1200];
+        snprintf(config, sizeof config, "%s/../skyline/sd/ultimate/arcropolis/config", rt_data_dir);
+        arc_settings_check(config);
+    }
     void rtld_init(void);   /* (hle_rtld.c: nn::ro's module lists, LoadModuleInternal) */
     rtld_init();
     plugin_shims();
@@ -1863,11 +2025,9 @@ void skyline_load_plugins(Cpu *c) {
     /* The real Smashline among the plugins (a standard plugin, tools/skyline.py): it hooks what the
      * native one would, so the native one stays out */
     int real_smashline = 0;
-    while (fgets(line, sizeof line, f)) {
-        line[strcspn(line, "\r\n#")] = 0;
-        char *tab = strchr(line, '\t');
-        if (tab) *tab = 0;
-        if (!strcmp(line, "smashline")) real_smashline = 1;
+    while (fgets(line, sizeof line, f)) {   /* ("smashline_": the same one, placed a second time - tools/skyline.py shipped_name) */
+        line[strcspn(line, "\r\n#\t")] = 0;   /* (what comes after a tab: the plugin's file) */
+        if (!strncmp(line, "smashline", 9) && !line[9 + strspn(line + 9, "_")]) real_smashline = 1;
     }
     rewind(f);
     if (real_smashline) LOG("the real Smashline is listed: the native one is left out");
@@ -1916,9 +2076,16 @@ void skyline_load_plugins(Cpu *c) {
         if (!*line) continue;
         char *tab = strchr(line, '\t');
         u64 base = 0;
+        if (tab) *tab++ = 0;
+        if (!*line) continue;
+        /* (HDR's console launcher and updater (hdr_launcher_react), there when HDR's package was put into mods by hand; known by the
+         * name inside the plugin, not its file's or folder's: any hdr_launcher..., another version or a second copy too. It asks for a web page that only a console shows, and from the second
+         * start on ended the game while it cleared that page's folder on the SD card. tools/hdr.py's own install leaves it out too) */
+        if (!strncmp(line, "hdr_launcher", 12)) {
+            fprintf(stderr, "[skyline] plugin %s: HDR's updater for the console, not started (HDR itself is not affected; OpenSmash can install and update HDR)\n", line);
+            continue;
+        }
         if (tab) {
-            *tab++ = 0;
-            if (!*line) continue;
             char full[1400];
             int abs = tab[0] == '/' || tab[0] == '\\' || (tab[0] && tab[1] == ':');
             if (abs) snprintf(full, sizeof full, "%s", tab);

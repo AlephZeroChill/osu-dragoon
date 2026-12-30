@@ -202,7 +202,7 @@ typedef struct Obj {
     pthread_mutex_t m;
     pthread_cond_t cv;
     int signaled, manual;          /* events; threads: signaled once finished */
-    volatile int grouped;          /* how many WaitForMultipleObjects wait for it now */
+    int multi;                     /* waits on several objects that look at this one (Linux) */
     pthread_t thread;
     volatile RtTid tid;
     LPTHREAD_START_ROUTINE fn;
@@ -255,16 +255,27 @@ static void obj_release(Obj *o) {
     free(o);
 }
 
-/* What the threads in WaitForMultipleObjects sleep on: moves on when an object that one of them waits for is signaled. */
-static CONDITION_VARIABLE group_cv;
-
+#ifdef __linux__
+/* The waits on several objects sleep on one number, which every change of an object waited on so moves: they looked every
+ * millisecond before, and a rollback's load waited 1.1 ms for the guest's threads to come (Windows: 0.1). */
+static volatile int multi_seq;
+static void multi_wake(int waited) {   /* (waited: o->multi, read with the change under o's lock) */
+    if (!waited) return;
+    __atomic_add_fetch(&multi_seq, 1, __ATOMIC_SEQ_CST);
+    futex(&multi_seq, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
+}
+#endif
 static void obj_signal(Obj *o) {
     pthread_mutex_lock(&o->m);
     o->signaled = 1;
     pthread_cond_broadcast(&o->cv);
-    int grouped = o->grouped;   /* (counted under the lock: a waiter not counted yet looks at `signaled` after this) */
+#ifdef __linux__
+    int waited = o->multi;
+#endif
     pthread_mutex_unlock(&o->m);
-    if (grouped) WakeAllConditionVariable(&group_cv);
+#ifdef __linux__
+    multi_wake(waited);
+#endif
 }
 
 BOOL CloseHandle(HANDLE h) {
@@ -352,43 +363,52 @@ DWORD WaitForSingleObject(HANDLE h, DWORD ms) {
     return got ? WAIT_OBJECT_0 : WAIT_TIMEOUT;
 }
 
-/* The handles at once (gpu_vk_landing.c's start wait, the threads held for a savestate): returns the first ready one's
- * index - or n-1 when all are ready and `all` says so - or WAIT_TIMEOUT when the deadline passes. Threads are signaled
- * once finished and are not reset (join semantics); events auto-reset on consume (manual ones stay signaled); timers are
- * ready when due and one-shot. Windows' MAXIMUM_WAIT_OBJECTS is 64. */
-static void group_count(Obj **objs, DWORD n, int by) {
-    for (DWORD i = 0; i < n; i++) {
-        pthread_mutex_lock(&objs[i]->m);
-        objs[i]->grouped += by;
-        pthread_mutex_unlock(&objs[i]->m);
-    }
+/* The handles at once, as the kernel's waits and gpu_vk_landing.c's start wait do: look at each
+ * object (none of them blocks on a signal), return the first ready one's index - or n-1 when all
+ * are ready and `all` says so - or WAIT_TIMEOUT when the deadline passes. Threads are signaled
+ * once finished and are not reset (join semantics); events auto-reset on consume (manual ones
+ * stay signaled); timers are ready when due and one-shot. Windows' MAXIMUM_WAIT_OBJECTS is 64. */
+#ifdef __linux__
+static void multi_leave(Obj **objs, DWORD n) {
+    for (DWORD i = 0; i < n; i++) { pthread_mutex_lock(&objs[i]->m); objs[i]->multi--; pthread_mutex_unlock(&objs[i]->m); }
 }
+#endif
 DWORD WaitForMultipleObjects(DWORD n, const HANDLE *hs, BOOL all, DWORD ms) {
     enum { MAX_OBJECTS = 64 };
     if (!n || n > MAX_OBJECTS) { last_error = ERROR_INVALID_PARAMETER; return WAIT_FAILED; }
     Obj *objs[MAX_OBJECTS];
     u64 until = ms == INFINITE ? ~0ull : monotonic_ns() + (u64)ms * 1000000ull;
-    int timers = 0;
     for (DWORD i = 0; i < n; i++) {
         Obj *o = obj_of(hs[i], 0);
         if (!o) { last_error = ERROR_INVALID_HANDLE; return WAIT_FAILED; }
         objs[i] = o;
-        timers |= o->type == H_TIMER;
     }
-    group_count(objs, n, 1);
+#ifdef __linux__
+    int registered = 0;
+#endif
     for (;;) {
-        int seq = __atomic_load_n(&group_cv.seq, __ATOMIC_SEQ_CST);   /* (before the objects: a signal after a look at one moves it on) */
         int first = -1, all_ready = 1;
         u64 now = monotonic_ns();
+#ifdef __linux__
+        int seq = __atomic_load_n(&multi_seq, __ATOMIC_SEQ_CST);   /* (before the look: a change after it ends the sleep below) */
+        u64 wake = until;
+#endif
         for (DWORD i = 0; i < n; i++) {
             Obj *o = objs[i];
             int got = 0;
             pthread_mutex_lock(&o->m);
             if (o->type == H_THREAD || o->type == H_EVENT) got = o->signaled;
             else if (o->type == H_TIMER) got = o->armed && o->due_ns <= now;
+#ifdef __linux__
+            if (!registered) o->multi++;
+            if (o->type == H_TIMER && o->armed && o->due_ns > now && o->due_ns < wake) wake = o->due_ns;
+#endif
             pthread_mutex_unlock(&o->m);
             if (got) { if (first < 0) first = (int)i; } else all_ready = 0;
         }
+#ifdef __linux__
+        registered = 1;
+#endif
         if (all_ready || (!all && first >= 0)) {
             DWORD pick = all ? n - 1 : (DWORD)first;   /* wait-all answers at n-1, as Windows */
             for (DWORD i = 0; i < n; i++) {
@@ -399,14 +419,23 @@ DWORD WaitForMultipleObjects(DWORD n, const HANDLE *hs, BOOL all, DWORD ms) {
                 else if (o->type == H_TIMER) o->armed = 0;
                 pthread_mutex_unlock(&o->m);
             }
-            group_count(objs, n, -1);
+#ifdef __linux__
+            multi_leave(objs, n);
+#endif
             return WAIT_OBJECT_0 + pick;
         }
+#ifdef __linux__
         now = monotonic_ns();
-        if (now >= until) { group_count(objs, n, -1); return WAIT_TIMEOUT; }
-        /* (a timer signals nothing when it is due: looked at each millisecond) */
-        DWORD left = timers ? 1 : ms == INFINITE ? INFINITE : (DWORD)((until - now + 999999) / 1000000);
-        cv_wait(&group_cv, seq, left);
+        if (ms != INFINITE && now >= until) { multi_leave(objs, n); return WAIT_TIMEOUT; }
+        if (wake == ~0ull) futex(&multi_seq, FUTEX_WAIT_PRIVATE, seq, NULL);
+        else if (wake > now) {
+            struct timespec left = {(time_t)((wake - now) / 1000000000ull), (long)((wake - now) % 1000000000ull)};
+            futex(&multi_seq, FUTEX_WAIT_PRIVATE, seq, &left);
+        }
+#else
+        if (ms != INFINITE && monotonic_ns() >= until) return WAIT_TIMEOUT;
+        Sleep(1);
+#endif
     }
 }
 
@@ -448,7 +477,13 @@ BOOL SetWaitableTimer(HANDLE timer, const LARGE_INTEGER *due, LONG period, PTIME
     pthread_mutex_lock(&o->m);
     o->due_ns = at;
     o->armed = 1;
+#ifdef __linux__
+    int waited = o->multi;
+#endif
     pthread_mutex_unlock(&o->m);
+#ifdef __linux__
+    multi_wake(waited);
+#endif
     return TRUE;
 }
 
@@ -514,12 +549,14 @@ void rt_thread_signal_stack(void) {
     if (ss.ss_sp != MAP_FAILED) sigaltstack(&ss, NULL);
 }
 
-/* Where the frames of a thread that CreateThread made begin (NtCurrentTeb) */
-static __thread void *thread_first;
+/* Where this thread's part of its stack starts: thread_start's frame, for NtCurrentTeb (below). What lies above it
+ * is the system's (glibc: the thread's own structure and thread-local variables), never the rollback's to put back:
+ * the kernel ends the program when it finds its part of them, rseq, changed. */
+static __thread void *entry_frame;
 
 static void *thread_start(void *arg) {
-    thread_first = __builtin_frame_address(0);
     Obj *o = arg;
+    entry_frame = __builtin_frame_address(0);
     o->tid = self_tid();
 #ifndef __APPLE__
     if (rt_cores_other) rt_cores_other();   /* (also if one of the game's threads made it; those of the game change it) */
@@ -982,82 +1019,81 @@ BOOL VirtualProtect(LPVOID address, SIZE_T size, DWORD protect, PDWORD old) {
     return mprotect((void *)(uintptr_t)lo, hi - lo, prot_of(protect)) ? fail_errno() : TRUE;
 }
 
-/* (linux/fs.h of 6.11; the sysroot's headers predate it) One mapping, without the text of all of them: a microsecond, not half
- * a millisecond. Rollback asks for each range that the game gives back or takes, with every thread held. */
-struct rt_map_query {
-    u64 size, flags, address, start, end, vma_flags, page_size, offset, inode;
-    u32 major, minor, name_size, build_id_size;
-    u64 name, build_id;
+/* The mapping holding the address (committed, if readable or writable), or the free gap before the
+ * next one. Asked with PROCMAP_QUERY (Linux 6.11: one mapping, found by its address); a kernel
+ * without it answers with /proc/self/maps read from its start, a line at a time. Neither allocates:
+ * the rollback's fault handler asks too (rt_veh_fault). */
+struct rt_procmap_query {   /* (linux/fs.h of 6.11; the sysroot's headers predate it) */
+    u64 size, query_flags, query_addr, vma_start, vma_end, vma_flags, vma_page_size, vma_offset, inode;
+    u32 dev_major, dev_minor, vma_name_size, build_id_size;
+    u64 vma_name_addr, build_id_addr;
 };
-#define RT_PROCMAP_QUERY _IOWR('f', 17, struct rt_map_query)
-/* 1: q holds the mapping at a, or the first one after it; 0: there is none; -1: this kernel can't say. */
-static int map_at(u64 a, struct rt_map_query *q) {
-    static volatile int maps = -1;
-    int fd = maps;
-    if (fd == -2) return -1;
-    if (fd < 0) {
-        fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-        if (fd < 0) return -1;
-        if (InterlockedCompareExchange((volatile LONG *)&maps, fd, -1) != -1) { close(fd); fd = maps; if (fd < 0) return -1; }
-    }
-    memset(q, 0, sizeof *q);
-    q->size = sizeof *q; q->flags = 0x10; q->address = a;   /* (0x10: covering, or next) */
-    if (!ioctl(fd, RT_PROCMAP_QUERY, q)) return 1;
-    if (errno == ENOENT) return 0;
-    maps = -2;
-    return -1;
-}
+#define RT_PROCMAP_QUERY _IOWR('f', 17, struct rt_procmap_query)
+#define RT_PROCMAP_READABLE 1
+#define RT_PROCMAP_WRITABLE 2
+#define RT_PROCMAP_COVERING_OR_NEXT 0x10
 
-/* From /proc/self/maps: the mapping holding the address (committed, if readable or writable),
- * or the free gap before the next one. */
+/* The mapping holding a, or the next one: 1, with where it is and whether it is readable or
+ * writable; 0: none from there on; -1: not known. */
+static int maps_read(u64 a, u64 *lo, u64 *hi, int *r, int *w) {
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC), found = 0;
+    if (fd < 0) return -1;
+    char buf[4096];
+    u64 v[2] = {0, 0};
+    int part = 0, perm = 0;   /* (of a line: 0 the start, 1 the end, 2 the permissions, 3 the rest) */
+    for (ssize_t n; !found && ((n = read(fd, buf, sizeof buf)) > 0 || (n < 0 && errno == EINTR));)
+        for (ssize_t i = 0; i < n && !found; i++) {
+            char c = buf[i];
+            if (c == '\n') { part = perm = 0; v[0] = v[1] = 0; }
+            else if (part < 2) {
+                if (c == '-' || c == ' ') part++;
+                else v[part] = v[part] << 4 | (u64)(c <= '9' ? c - '0' : c - 'a' + 10);
+            } else if (part == 2) {
+                if (perm == 0) *r = c == 'r';
+                else { *w = c == 'w'; part = 3; if (v[1] > a) { *lo = v[0]; *hi = v[1]; found = 1; } }
+                perm++;
+            }
+        }
+    close(fd);
+    return found;
+}
+static int map_at_or_after(u64 a, u64 *lo, u64 *hi, int *r, int *w) {
+    static int maps = -1;   /* (kept open: -2, the kernel has no such question) */
+    int fd = __atomic_load_n(&maps, __ATOMIC_ACQUIRE);
+    if (fd == -1) {
+        int mine = open("/proc/self/maps", O_RDONLY | O_CLOEXEC), none = -1;
+        if (mine < 0) return -1;
+        if (__atomic_compare_exchange_n(&maps, &none, mine, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) fd = mine;
+        else { close(mine); fd = none; }
+    }
+    if (fd >= 0) {
+        struct rt_procmap_query q = {.size = sizeof q, .query_flags = RT_PROCMAP_COVERING_OR_NEXT, .query_addr = a};
+        if (!ioctl(fd, RT_PROCMAP_QUERY, &q)) {
+            *lo = q.vma_start; *hi = q.vma_end;
+            *r = (q.vma_flags & RT_PROCMAP_READABLE) != 0; *w = (q.vma_flags & RT_PROCMAP_WRITABLE) != 0;
+            return 1;
+        }
+        if (errno == ENOENT) return 0;
+        __atomic_store_n(&maps, -2, __ATOMIC_RELEASE);   /* (left open: another thread may be asking) */
+    }
+    return maps_read(a, lo, hi, r, w);
+}
 SIZE_T VirtualQuery(LPCVOID address, MEMORY_BASIC_INFORMATION *info, SIZE_T length) {
     if (length < sizeof *info) return 0;
-    u64 a = (u64)(uintptr_t)address & ~(PAGE - 1);
-    struct rt_map_query q;
-    const int found = map_at(a, &q);
-    if (found >= 0) {
-        memset(info, 0, sizeof *info);
-        if (!found) return 0;
-        if (a < q.start) {
-            info->BaseAddress = (void *)(uintptr_t)a;
-            info->RegionSize = q.start - a;
-            info->State = MEM_FREE;
-            info->Protect = PAGE_NOACCESS;
-            return sizeof *info;
-        }
-        const int r = q.vma_flags & 1, w = q.vma_flags & 2;
-        info->BaseAddress = info->AllocationBase = (void *)(uintptr_t)q.start;
-        info->RegionSize = q.end - q.start;
+    u64 a = (u64)(uintptr_t)address & ~(PAGE - 1), lo = 0, hi = 0;
+    int r = 0, w = 0;
+    memset(info, 0, sizeof *info);
+    if (map_at_or_after(a, &lo, &hi, &r, &w) <= 0) return 0;
+    if (a >= lo) {
+        info->BaseAddress = info->AllocationBase = (void *)(uintptr_t)lo;
+        info->RegionSize = hi - lo;
         info->State = r || w ? MEM_COMMIT : MEM_RESERVE;
         info->Protect = w ? PAGE_READWRITE : r ? PAGE_READONLY : PAGE_NOACCESS;
         info->Type = MEM_PRIVATE;
         return sizeof *info;
     }
-    FILE *f = fopen("/proc/self/maps", "r");
-    if (!f) return 0;
-    char line[512];
-    u64 next = ~0ull;
-    memset(info, 0, sizeof *info);
-    while (fgets(line, sizeof line, f)) {
-        unsigned long long lo, hi;
-        char perms[8] = "";
-        if (sscanf(line, "%llx-%llx %7s", &lo, &hi, perms) != 3) continue;
-        if (a >= lo && a < hi) {
-            info->BaseAddress = info->AllocationBase = (void *)(uintptr_t)lo;
-            info->RegionSize = hi - lo;
-            int r = perms[0] == 'r', w = perms[1] == 'w';
-            info->State = r || w ? MEM_COMMIT : MEM_RESERVE;
-            info->Protect = w ? PAGE_READWRITE : r ? PAGE_READONLY : PAGE_NOACCESS;
-            info->Type = MEM_PRIVATE;
-            fclose(f);
-            return sizeof *info;
-        }
-        if (lo > a && lo < next) next = lo;
-    }
-    fclose(f);
-    if (next == ~0ull) return 0;
     info->BaseAddress = (void *)(uintptr_t)a;
-    info->RegionSize = next - a;
+    info->RegionSize = lo - a;
     info->State = MEM_FREE;
     info->Protect = PAGE_NOACCESS;
     return sizeof *info;
@@ -1093,6 +1129,7 @@ struct rt_pm_scan_arg {
 #define RT_PAGEMAP_SCAN _IOWR('f', 16, struct rt_pm_scan_arg)
 #define RT_PM_SCAN_WP_MATCHING (1 << 0)
 #define RT_PAGE_IS_WRITTEN (1 << 1)
+#define RT_PAGE_IS_THERE (1 << 3 | 1 << 4)   /* (present, or swapped out) */
 
 enum { WW_NONE, WW_SCAN, WW_PROTECT };
 static int ww_mode = -1;
@@ -1186,6 +1223,11 @@ const char *rt_ww_mode(void) {
     return ww_mode == WW_SCAN ? "kernel (userfaultfd + PAGEMAP_SCAN)" : "page protection (fallback)";
 }
 
+/* 0: a part of what is to be watched is not. The kernel was to list the written pages of all of it; now nothing watches some, and
+ * a savestate would miss what is written there (hle_rb_core.c: no rollback online then). */
+static int ww_lost;
+int rt_ww_whole(void) { return !ww_lost; }
+
 /* The game keeps everything in the watched area, but the renderer only asks about its textures and buffers. Watching takes
  * pages of 4 KB, and with those the processor spends a tenth of the game's time looking up where they are. So each block of
  * 2 MB has one large page until somebody asks for news of it. What was written there until then is news. (Not for rollback,
@@ -1201,6 +1243,21 @@ static int ww_watch(u64 lo, u64 hi) {
     return ioctl(uffd, UFFDIO_REGISTER, &reg) == 0;
 }
 
+/* The pages of a block watched from now on that are not there were never written: no news, as on Windows. Looked at and
+ * protected in one call, so what another thread writes meanwhile is not lost. (Where it fails, they are news: no harm.
+ * The list is of no use here, but without one the kernel protects every page, whatever it was asked for.) */
+static u64 next_committed(const struct WatchArea *a, u64 i, u64 last);
+static void ww_unwritten(const struct WatchArea *a, u64 i, u64 last) {
+    struct rt_page_region vec[64];
+    for (u64 j; (i = next_committed(a, i, last)) < last; i = j) {
+        for (j = i; j < last && bit(a->committed, j); j++) {}
+        struct rt_pm_scan_arg q = {.size = sizeof q, .flags = RT_PM_SCAN_WP_MATCHING, .start = a->base + i * PAGE, .end = a->base + j * PAGE,
+                                   .vec = (u64)(uintptr_t)vec, .vec_len = 64,
+                                   .category_inverted = RT_PAGE_IS_THERE, .category_mask = RT_PAGE_IS_THERE, .return_mask = RT_PAGE_IS_THERE};
+        while (q.start < q.end && ioctl(pagemap, RT_PAGEMAP_SCAN, &q) > 0 && q.walk_end > q.start) q.start = q.walk_end;   /* (the list was full) */
+    }
+}
+
 /* Before anybody is told anything about [lo, hi): of a block that is not watched the kernel says that nothing was written. */
 static void ww_begin(struct WatchArea *a, u64 lo, u64 hi) {
     if (!a->watched) return;
@@ -1212,8 +1269,10 @@ static void ww_begin(struct WatchArea *a, u64 lo, u64 hi) {
         for (j = i; j < end && bit(a->watched, j) == bit(a->watched, i); j++) {}
         if (bit(a->watched, i)) continue;
         u64 to = a->base + j * BLOCK;
-        if (!ww_watch(a->base + i * BLOCK, to < a->base + a->size ? to : a->base + a->size))
+        if (!ww_watch(a->base + i * BLOCK, to < a->base + a->size ? to : a->base + a->size)) {
             fprintf(stderr, "[mem] %llu MB could not be watched (errno %d)\n", (unsigned long long)(j - i) * 2, errno);
+            ww_lost = 1;
+        } else ww_unwritten(a, i * (BLOCK / PAGE), (to < a->base + a->size ? to - a->base : a->size) / PAGE);
         for (u64 k = i; k < j; k++) set_bit(a->watched, k);
     }
     pthread_mutex_unlock(&ww_lock);
@@ -1221,7 +1280,7 @@ static void ww_begin(struct WatchArea *a, u64 lo, u64 hi) {
 
 static void ww_register(u64 base, u64 size) {
     ww_init();
-    if (nareas == RT_WW_AREAS) { fprintf(stderr, "[mem] too many write-watched areas\n"); return; }
+    if (nareas == RT_WW_AREAS) { fprintf(stderr, "[mem] too many write-watched areas\n"); ww_lost = 1; return; }
     struct WatchArea *a = &areas[nareas];
     u64 pages = size / PAGE;
     a->committed = calloc(1, pages / 8 + 1);
@@ -1236,6 +1295,7 @@ static void ww_register(u64 base, u64 size) {
     else if (!ww_watch(base, base + size)) {
         fprintf(stderr, "[mem] userfaultfd registration failed (errno %d): using page protection\n", errno);
         ww_mode = WW_PROTECT;
+        ww_lost = 1;
     }
     nareas++;
 }
@@ -1289,6 +1349,21 @@ void rt_ww_prepare_write(void *p, size_t n) {
         }
 }
 
+/* The first committed page of the area in [i, last), or last. */
+static u64 next_committed(const struct WatchArea *a, u64 i, u64 last) {
+    while (i < last) {
+        if (!(i & 7) && !a->committed[i >> 3]) {
+            u64 w;
+            if (!(i & 63) && i + 64 <= last && (memcpy(&w, a->committed + (i >> 3), 8), !w)) i += 64;
+            else i += 8;
+            continue;
+        }
+        if (bit(a->committed, i)) return i;
+        i++;
+    }
+    return last;
+}
+
 UINT GetWriteWatch(DWORD flags, PVOID base, SIZE_T size, PVOID *addresses, ULONG_PTR *count, ULONG *granularity) {
     u64 lo = (u64)(uintptr_t)base & ~(PAGE - 1), hi = ((u64)(uintptr_t)base + size + PAGE - 1) & ~(PAGE - 1);
     struct WatchArea *a = area_of(lo, hi);
@@ -1296,17 +1371,27 @@ UINT GetWriteWatch(DWORD flags, PVOID base, SIZE_T size, PVOID *addresses, ULONG
     if (!a || !count) { last_error = ERROR_INVALID_PARAMETER; return 1; }
     ULONG_PTR cap = *count, n = 0;
     if (ww_mode == WW_SCAN) {
+        /* (committed pages only, as on Windows: the kernel's answer counts a page never committed as
+         * written. The game's 64 GB heap asked whole gave 16 million of those, 0.9 s as a fight with
+         * rollback began. A run of committed pages is asked at once, gaps under 4 MB with it) */
         struct rt_page_region vec[1024];
-        u64 at = lo;
+        u64 last = (hi - a->base) / PAGE;
         ww_begin(a, lo, hi);
-        while (at < hi && n < cap) {
-            u64 end;
-            long got = scan(at, hi, flags & WRITE_WATCH_FLAG_RESET, vec, 1024, cap - n, &end);
+        for (u64 at = lo; n < cap;) {
+            u64 i = next_committed(a, (at - a->base) / PAGE, last), to = i, j;
+            if (i >= last) break;
+            do {
+                while (to < last && bit(a->committed, to)) to++;
+                j = next_committed(a, to, last);
+            } while (j < last && j - to < 1024 && (to = j, 1));
+            u64 stop = a->base + to * PAGE, end;
+            at = a->base + i * PAGE;
+            long got = scan(at, stop, flags & WRITE_WATCH_FLAG_RESET, vec, 1024, cap - n, &end);
             if (got < 0) { last_error = rt_win32_error(errno); return 1; }
             for (long k = 0; k < got; k++)
-                for (u64 pg = vec[k].start; pg < vec[k].end && n < cap; pg += PAGE) addresses[n++] = (void *)(uintptr_t)pg;
-            if (end >= hi || end <= at) break;   /* (else the vector filled up: go on from where it stopped) */
-            at = end;
+                for (u64 pg = vec[k].start; pg < vec[k].end && n < cap; pg += PAGE)
+                    if (bit(a->committed, (pg - a->base) / PAGE)) addresses[n++] = (void *)(uintptr_t)pg;
+            at = end > at && end < stop ? end : stop;   /* (short of it, the vector filled up: go on from there) */
         }
     } else {
         for (u64 i = (lo - a->base) / PAGE; i < (hi - a->base) / PAGE && n < cap; i++)
@@ -1866,11 +1951,21 @@ BOOL IsDebuggerPresent(void) {
 
 /* ---- context, the TEB, vectored handlers, message boxes ------------------------------------------
  * What the rollback (hle_rb_state.c, hle_rb_core.c) needs beyond the waits, threads and fibers
- * above. macOS builds this file too: the captured contexts are x86-64's, the rest is portable. */
+ * above. macOS builds this file too, with its own captured contexts (macos/fiber_arm64.S). */
+
+#ifdef __APPLE__
+/* (macos/fiber.c's, where it is linked: the tests that build this file alone have no fibers) */
+__attribute__((weak)) int rt_fiber_stack(void **base, void **limit) { (void)base; (void)limit; return 0; }
+#endif
 
 /* This thread's stack bounds, as the TEB's (StackBase the top, StackLimit the bottom). Filled
  * once per thread, on first use: Linux from pthread_getattr_np, macOS from the thread's stack
- * address and size. gpu_vk_landing.c and hle_rb_state.c's stack_base() read them. */
+ * address and size. gpu_vk_landing.c and hle_rb_state.c's stack_base() read them.
+ * The top of a thread CreateThread made is its entry function's frame, not the end of the block: glibc keeps the
+ * thread's own structure (struct pthread) and its thread-local variables at the end of the same block, and
+ * pthread_getattr_np counts them in. The rollback saves the stack up to StackBase and puts it back at a load: with
+ * them inside, a load puts an old copy of glibc's own data back (probably 0.6.0's crash in the next wait on Linux).
+ * tests/test_thread_stack.py checks it. */
 void *NtCurrentTeb(void) {
     static __thread NT_TIB tib;
     static __thread int filled;
@@ -1893,23 +1988,23 @@ void *NtCurrentTeb(void) {
             pthread_attr_destroy(&attr);
         }
         if (base) {
-            /* (glibc keeps the thread's control block and its __thread variables at the top of the stack. A rollback's load
-             * must not put those back: the kernel ends the program when it finds its part of them, rseq, changed) */
-            thread_base = thread_first ? thread_first : (void *)((uintptr_t)base + size);
+            thread_base = (void *)((uintptr_t)base + size);
             thread_limit = base;
         }
 #endif
     }
     /* (on a fiber, the TEB's stack is the fiber's, as Windows' switches it with the fiber: the
      * rollback copies the stack from Rsp up to StackBase, and on a fiber that is its own stack) */
-#ifndef __APPLE__
+#ifdef __APPLE__
+    if (rt_fiber_stack(&tib.StackBase, &tib.StackLimit)) return &tib;
+#else
     if (current_fiber && *(u64 *)(current_fiber->blk + 0x10)) {
         tib.StackBase = (void *)(uintptr_t)*(u64 *)(current_fiber->blk + 0x10);
         tib.StackLimit = (void *)(uintptr_t)*(u64 *)(current_fiber->blk + 0x18);
         return &tib;
     }
 #endif
-    tib.StackBase = thread_base;
+    tib.StackBase = entry_frame ? entry_frame : thread_base;
     tib.StackLimit = thread_limit;
     return &tib;
 }
@@ -1920,10 +2015,14 @@ void *NtCurrentTeb(void) {
  * return address), the caller's stack pointer, the flags, the control words and the segments;
  * restore rebuilds a frame at the saved stack pointer and jumps to the saved instruction
  * pointer - it never returns. Every caller passes no record. Clang's naked functions take
- * single-% AT&T registers (no %%), and there is no prologue to undo. */
+ * single-% AT&T registers (no %%), and there is no prologue to undo.
+ * The .cfi lines say where the return address is while the stack pointer is moved: the hitch log, F6 and
+ * the freeze reports read a thread's stack wherever it stands, and took the flags pushed here for the
+ * caller's address (a crash in the unwinder at address 0x200206, 28/12/2026). */
 __attribute__((naked)) void RtlCaptureContext(CONTEXT *ctx) {
     __asm__ __volatile__(
         "pushfq\n\t"
+        ".cfi_adjust_cfa_offset 8\n\t"
         "movl $0x100007, 0x30(%rdi)\n\t"   /* ContextFlags = CONTEXT_FULL */
         "movq %rax, 0x78(%rdi)\n\t"
         "movq %rcx, 0x80(%rdi)\n\t"
@@ -1950,6 +2049,7 @@ __attribute__((naked)) void RtlCaptureContext(CONTEXT *ctx) {
         "movw $0x33, 0x38(%rdi)\n\t"      /* SegCs (Linux's __USER_CS) */
         "movw $0x2b, 0x42(%rdi)\n\t"      /* SegSs (Linux's __USER_DS) */
         "addq $8, %rsp\n\t"
+        ".cfi_adjust_cfa_offset -8\n\t"
         "ret\n\t"
     );
 }
@@ -1981,13 +2081,18 @@ __attribute__((naked)) void RtlRestoreContext(CONTEXT *ctx, EXCEPTION_RECORD *re
         "movq 0x80(%rdi), %rcx\n\t"       /* Rcx */
         "movq 0xb0(%rdi), %rdi\n\t"       /* Rdi last (rdi was the context) */
         "movq %rdx, %rsp\n\t"             /* rsp = S */
+        ".cfi_def_cfa %rsp, 0\n\t"        /* (the caller is the context's from here on: its rsp S, its Rip [S-16]) */
+        ".cfi_offset %rip, -0x10\n\t"
         "subq $0x20, %rsp\n\t"            /* rsp = S-32 */
+        ".cfi_adjust_cfa_offset 0x20\n\t"
         "popq %rdx\n\t"                   /* rdx = the restored Rdx */
+        ".cfi_adjust_cfa_offset -8\n\t"
         "popfq\n\t"                       /* eflags = [S-24] */
+        ".cfi_adjust_cfa_offset -8\n\t"
         "retq $8\n\t"                     /* rip = [S-16]; rsp = S */
     );
 }
-#else
+#elif !defined(__APPLE__)   /* (macOS: macos/fiber_arm64.S) */
 /* (not x86-64: what can be said portably. The registers a suspended context holds cannot be
  * reached from C here, and RtlRestoreContext cannot resume one: it says so and stops, as
  * hle_rb_state.c's run_on_scratch expects a restore never to return.) */
@@ -2046,10 +2151,10 @@ BOOL GetProcessAffinityMask(HANDLE process, DWORD_PTR *process_affinity_mask, DW
 }
 
 /* Vectored exception handlers: the handlers added, in the order they would be called (one
- * added with first=1 before the ones added after it, as Windows does). The list is kept here;
- * no signal dispatch walks it - on Linux the faults are reported by host.c's signal handler,
- * and the handlers are for the rollback's own bookkeeping (hle_rb_state.c's sm_fault) and for
- * the reports Windows runs through the kernel (host.c and gpu_vk_landing.c, Windows only). */
+ * added with first=1 before the ones added after it, as Windows does). On Linux host.c's signal
+ * handler hands them the writes that fault (rt_veh_fault, below) before it reports one: the
+ * rollback's state map (hle_rb_state.c's sm_fault) is the one there is. Windows' own reports
+ * (host.c, gpu_vk_landing.c) are not registered here. */
 typedef struct VehNode {
     PVEH_FILTER fn;
     struct VehNode *next;
@@ -2064,7 +2169,7 @@ PVOID AddVectoredExceptionHandler(ULONG first, PVEH_FILTER handler) {
     node->fn = handler;
     pthread_mutex_lock(&veh_lock);
     node->next = first ? veh_head : NULL;   /* (first: before the ones added after it) */
-    if (first) { veh_head = node; if (!veh_tail) veh_tail = node; }   /* (the first one in an empty list is the tail too) */
+    if (first) { __atomic_store_n(&veh_head, node, __ATOMIC_RELEASE); if (!veh_tail) veh_tail = node; }   /* (the first one in an empty list is the tail too) */
     else {
         if (veh_tail) veh_tail->next = node;
         else veh_head = node;
@@ -2089,6 +2194,37 @@ BOOL RemoveVectoredExceptionHandler(PVOID handle) {
     free(node);
     return TRUE;
 }
+
+#ifndef __APPLE__
+/* (from host.c's fault handler) A write to `address` faulted at `pc`: 1 if a handler took it (the
+ * write goes again), 0 if none did - a real crash, reported as ever. It runs inside the signal, on
+ * the thread that wrote, so nothing here locks or allocates (the list is only ever added to while
+ * the game runs), and a handler may only take a lock that no thread holds while it writes guest
+ * memory: sm_fault's sm_lock is one. errno and the last error are the interrupted code's. */
+int rt_veh_fault(void *address, u64 pc, u64 sp) {
+    VehNode *v = __atomic_load_n(&veh_head, __ATOMIC_ACQUIRE);
+    if (!v) return 0;
+    int e = errno, took = 0;
+    DWORD le = last_error;
+    CONTEXT cx;   /* (where it was, to read: nothing is put back from it) */
+    memset(&cx, 0, sizeof cx);
+    cx.ContextFlags = CONTEXT_CONTROL;
+    cx.Rip = pc;
+    cx.Rsp = sp;
+    EXCEPTION_RECORD rec;
+    memset(&rec, 0, sizeof rec);
+    rec.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+    rec.ExceptionAddress = (void *)(uintptr_t)pc;
+    rec.NumberParameters = 2;
+    rec.ExceptionInformation[0] = 1;   /* (a write) */
+    rec.ExceptionInformation[1] = (ULONG_PTR)address;
+    EXCEPTION_POINTERS ep = {&rec, &cx};
+    for (; v && !took; v = v->next) took = v->fn(&ep) == EXCEPTION_CONTINUE_EXECUTION;
+    errno = e;
+    last_error = le;
+    return took;
+}
+#endif
 
 /* No window system here: the message goes to stderr (hle_env.c's error dialog, hle_rb_core.c's
  * net_gone_box, host.c's fatal reports) and answers OK. */

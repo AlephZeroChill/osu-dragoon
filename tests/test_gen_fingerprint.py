@@ -185,10 +185,13 @@ class UpdateGate(unittest.TestCase):
     def load(self, gate):
         import importlib
         with mock.patch.dict(os.environ, {'SSBU_UPDATE_GATE': gate}):
-            sys.modules.pop('skyline', None)
+            before = sys.modules.pop('skyline', None)
             import skyline
             importlib.reload(skyline)
-        self.addCleanup(sys.modules.pop, 'skyline', None)
+        if before is None:
+            del sys.modules['skyline']
+        else:   # (the one other tests hold and patch: test_vanilla_plugins.py)
+            sys.modules['skyline'] = before
         return skyline
 
     def test_not_built(self):
@@ -236,6 +239,20 @@ class PluginC(unittest.TestCase):
                                            encoding='utf-8', newline='\n')
             os.utime(tools / 'lift.py', ns=(later, later))
             self.assertTrue(skyline.c_stale(str(table)))   # (what the lifter does changed)
+            stamp = table.parent / 'module.txt'
+            stamp.write_text('AB 7200000000 plugin 0\n')
+            os.utime(stamp, ns=(later - 10**9, later - 10**9))
+            self.assertTrue(skyline.c_stale(str(table)))   # (the stamp of the build before)
+            os.utime(stamp, ns=(later + 10**9, later + 10**9))
+            self.assertTrue(skyline.c_stale(str(table)))   # (newer than the recompiler's files, but another one made it: an update's files keep their old dates)
+            text, made = stamp.read_text(), stamp.stat().st_mtime_ns
+            modcache.clear_stamp(str(table.parent))        # (what recomp.py does before it writes a module's C)
+            self.assertFalse((table.parent / 'generator.txt').exists())
+            stamp.write_text(text)
+            os.utime(stamp, ns=(made, made))
+            self.assertFalse(skyline.c_stale(str(table)))   # (the game's build made it again: the same text, its old date)
+            stamp.unlink()
+            self.assertFalse(skyline.c_stale(str(table)))   # (and marked)
             self.assertTrue(skyline.c_stale(str(tools / 'none' / 'g_module.c')))
 
 

@@ -2,27 +2,22 @@
 
 **Dragoon** is a generalized, MIT-licensed optimizing JIT compiler library written in Rust for emulators and native runtimes that demand **high performance, low latency, and fast deterministic rollback** (targeting x86-64 from MIPS/R4300, PowerPC, and AArch64 guests, with first-class store-marking built directly into generated code).
 
-**This repository is Dragoon's first full-scale target:** a fork of [OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) that replaces upstream's static C recompiler with Dragoon while keeping the Switch HLE runtime (Vulkan/Direct3D 11 graphics, audio, controllers and GameCube adapters, ARCropolis/Skyline modding, and rollback netplay).
+**This repository is Dragoon's first full-scale target:** a fork of [OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) that replaces upstream's static C recompiler with Dragoon while keeping the Switch HLE runtime (Vulkan/Direct3D 11 graphics, audio, controllers and GameCube adapters, ARCropolis/Skyline modding, and rollback netplay). It is based on OpenSmash **0.6.4**.
 
 > [!IMPORTANT]
 > **This repository does not contain the game.** It holds no game files, keys, firmware, or saves, and never will. You need your own copy of *Super Smash Bros. Ultimate* (version **13.0.5**) and keys dumped from your own Nintendo Switch.
 
-## Why Dragoon beats static recompilation here
+## What Dragoon changes here
 
-Replacing AOT C recompilation with Dragoon fundamentally changes setup, distribution, modding, and rollback performance:
-
-- **Seconds to set up instead of hours — ~1 GB disk instead of ~60 GB.**
-  Upstream generates gigabytes of C, installs a full Clang/LLVM compiler toolchain, decrypts the 14 GB base NCA, writes a 3.6 GB `romfs_patch.bin`, extracts 98 fighter NROs, and compiles for 30 minutes to several hours. This fork ships the runtime pre-built, reads both your base game and 13.0.5 update **in place** via `romfs.crypt`, loads fighter NROs on demand from memory, and sets itself up in seconds.
-- **~18× faster rollback saves & ~24× faster rollback loads — built into the JIT.**
-  Dragoon instruments guest writes directly into a 256-byte mark table (`dragoon_marks`), eliminating OS page-protection faults (`GetWriteWatch` / `userfaultfd`) and working identically on Linux and Windows. In measured rollback fights ([docs/DRAGOON.md#rollback](docs/DRAGOON.md#rollback)):
-  - **Save:** **0.15 ms** vs **2.8 ms** upstream (~18× faster)
-  - **Load:** **0.23 ms** vs **5.6 ms** upstream (~24× faster)
-  - **Rollback frame (median, resimulating 2 frames):** **6.2 ms** vs **11.7 ms** upstream
-  - Plus Brawl Online–style automatic input delay, continuous GGPO-style time sync, mid-match delay adjustment, and solo rollback against vanilla netcode.
-- **Near-native throughput & exact determinism.**
-  Runs at near the same speed as the recompiled code, compiles ahead on low-priority background threads, and remembers what ran (`ran.bin`) for warm starts and a tighter code layout. Produces bit-identical logs and plays online rollback matches directly against both Dragoon and statically recompiled opponents.
-- **Instant modding, Skyline hooks, and HDR.**
-  Upstream requires regenerating and recompiling C for inline hooks, code patches, and newly added plugins. Under Dragoon, function hooks, inline hooks, and code patches take effect immediately, fighter NROs load straight from guest memory on `nn::ro::LoadModule`, and standard modding plugins are fetched lazily only if you enable mods or HDR (supported on Linux too).
+- **Nothing to build: seconds to set up, ~1 GB of disk.**
+  OpenSmash 0.6.4 generates and compiles the game's code on your PC: 5 to 30 minutes on most, with a compiler to download and about 8 GB of free disk space (24 GB for an `.nsz`). This fork ships the finished program, reads your base game and its 13.0.5 update **where they are**, and loads the fighters' code from there too.
+- **Fast rollback on every system.**
+  Dragoon marks each 256-byte block that the game writes to, right in the code it makes (`dragoon_marks`), so a save or a load only touches what changed. In measured rollback fights ([docs/DRAGOON.md#rollback](docs/DRAGOON.md#rollback)) a save took **0.15 ms**, a load **0.23 ms**, and a rollback frame with 2 frames run again **6.2 ms** (median). The recompiled code of 0.6.3 took 2.8, 5.6 and 11.7 ms; 0.6.4 marks its writes as well, and has not been compared yet.
+  Plus Brawl Online–style automatic input delay, continuous GGPO-style time sync, mid-match delay adjustment, and solo rollback against players whose game has none.
+- **Near-native speed, the same results.**
+  Runs at near the same speed as the recompiled code, compiles ahead on low-priority background threads, and remembers what ran (`ran.bin`) for warm starts and a tighter code layout. Produces bit-identical logs and plays online rollback matches directly against both Dragoon and recompiled opponents.
+- **Mods, Skyline hooks and HDR at once.**
+  A recompiled game has to be built again for inline hooks, code patches and new plugins. With Dragoon they all work at the next start, and the standard modding plugins are fetched only if you turn on mods or HDR (on Linux too).
 
 See [docs/DRAGOON.md](docs/DRAGOON.md) for architecture details, full benchmark tables, and tuning environment variables.
 
@@ -34,11 +29,11 @@ Requires x86-64 with **AVX2**, a **Vulkan** driver, Ubuntu 22.04 or newer, and y
 
 1. Make `OpenSmash-x86_64.AppImage` executable and launch it. It unpacks into `~/.local/share/OpenSmash` (`OPENSMASH_HOME` overrides the location) and opens the launcher.
 2. If your game and keys are in an emulator's folders (yuzu, its forks, Ryujinx, Flatpak installs too), the launcher finds them and sets itself up. Otherwise choose the two folders. (Firmware, for the Switch's own fonts, is optional and in the settings.)
-3. Click **Play Now**.
+3. Choose a way to play, then **Play**.
 
-The game is read directly from your own `.nsp`/`.xci`/`.nca` files while playing, so leave them where they are (if you move them, the launcher guides you back to setup). Updates are checked and applied automatically from [GitHub Releases](https://github.com/AlephZeroChill/osu-dragoon/releases) in **Settings → Update** (with SHA-256 verification), or by running a newer AppImage; your saves, mods, and settings stay intact.
+The game is read directly from your own `.nsp`/`.xci`/`.nca` files while playing, so leave them where they are (if you move them, the launcher guides you back to setup). Updates are checked and applied automatically from [GitHub Releases](https://github.com/AlephZeroChill/osu-dragoon/releases) in **Settings → Manage Install → Update** (with SHA-256 verification), or by running a newer AppImage; your saves, mods, and settings stay intact.
 
-To build the AppImage yourself from git: `python3 tools/linux/ready_made.py` (needs the .NET 8 SDK, `mksquashfs`, and Podman or Docker; see [docs/DRAGOON.md#the-appimage](docs/DRAGOON.md#the-appimage)).
+To build the AppImage yourself from git: `python3 tools/linux/ready_made.py` (needs the .NET 8 SDK, `mksquashfs`, and Podman or Docker; see [docs/DRAGOON.md](docs/DRAGOON.md#packaging-an-appimage-from-git)).
 
 ### Building from source (Linux & Windows)
 
@@ -65,11 +60,12 @@ See [docs/DRAGOON.md#cross-building-for-windows-on-linux](docs/DRAGOON.md#cross-
 ## Features
 
 - **Dragoon JIT runtime:** Generalized optimizing ARM64 → x86-64 JIT with low-priority background precompilation, warm starts from what earlier sessions ran (`ran.bin`), on-demand NRO loading, and built-in write-mark instrumentation.
-- **Online & rollback netplay:** Regional official lobbies (EU, NA East, South America; **Auto** picks the fastest), private/LAN rooms with room codes, Discord/account sign-in, GSP & mastery leaderboards, sub-millisecond mark-based rollback with automatic input delay, and solo rollback against vanilla netcode ([docs/MULTIPLAYER.md](docs/MULTIPLAYER.md)).
+- **Online & rollback netplay:** Regional official lobbies (EU, NA East, South America; **Auto** picks the fastest), private/LAN rooms with room codes, rooms and arenas that connect players directly (or always through the relay, as you choose), Discord/account sign-in, GSP & mastery leaderboards, sub-millisecond mark-based rollback with automatic input delay, and solo rollback against vanilla netcode ([docs/MULTIPLAYER.md](docs/MULTIPLAYER.md)).
+- **Together with OpenSmash:** Online play needs 0.6.4 or newer on both sides; whether a player's game is Dragoon's or recompiled makes no difference.
 - **Low-latency rendering:** Draws after the logic frame without queuing extra frames behind presentation, supports 120/240 Hz on Linux, native **Vulkan** by default on both Linux and Windows (with Direct3D 11 / DXVK fallback), ultrawide support ([docs/ULTRAWIDE.md](docs/ULTRAWIDE.md)), and non-blocking async shader compilation with optional background pre-compilation.
 - **Complete save out of the box:** All base fighters and stages are unlocked from the very first launch ([docs/DLC-AND-UNLOCKS.md](docs/DLC-AND-UNLOCKS.md)).
 - **Mods & HDR:** Built-in Avalonia launcher and mod manager supporting ARCropolis mods, Skyline plugins, custom fighters, and one-click HewDraw Remix (HDR) setup on Windows and Linux ([docs/SKYLINE.md](docs/SKYLINE.md)).
-- **Controllers & UI languages:** SDL3/SDL2 gamepads, direct GameCube adapter support via libusb, keyboard remapping, and localized UI in English, Simplified Chinese, Japanese, Korean, Spanish, French, and German ([docs/LOCALIZATION.md](docs/LOCALIZATION.md)).
+- **Controllers & UI languages:** SDL3/SDL2 gamepads, stick calibration, direct GameCube adapter support via libusb, keyboard remapping, leverless keyboard controls, and localized UI in English, Simplified Chinese, Japanese, Korean, Spanish, French, and German ([docs/LOCALIZATION.md](docs/LOCALIZATION.md)).
 
 ## Status & known limitations
 

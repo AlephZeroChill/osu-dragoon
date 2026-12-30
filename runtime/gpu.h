@@ -40,6 +40,11 @@ i64 gpu_queue_done_qpc(u64 mark);                           /* QPC timestamp whe
 void gpu_queue_wait(u64 mark);                            /* until that many have run */
 u64 gpu_queue_draws(u64 mark);                            /* (SSBU_SEQ) draw calls run once they had */
 void gpu_queue_drain(void);                               /* until everything queued has run */
+/* The submission the GPU thread runs now, as it was queued: the fight's frame (0: no rollback build), the rollbacks so far (-1:
+ * none counted), the frames since the last one's load, the catch-up's frames left with it (rb_fast: 0 a frame of its own, 1
+ * the catch-up's last, shown), and the draws before it. (gpu_vk.c, odd_target_note) */
+typedef struct GpuJobNow { long long frame, rollbacks, since; int again; u64 draws; } GpuJobNow;
+extern GpuJobNow gpu_job_now;
 /* (rollback, hle_rb_state.c) The guest memory the GPU thread writes (semaphores, inline and copy-engine uploads,
  * constant buffer loads, the renderer's write-backs): pages, logged as runs, a run published once its writes are
  * done. A save copies memory while the GPU thread still runs what was queued before it, then waits for that and
@@ -60,6 +65,13 @@ void gpu_queue_round(void);                               /* (at the safe point)
 void gpu_queue_cut(void);                                 /* (a load) the work of the frame since is not wanted any more, done or not: it stops */
 void gpu_channels_keep(void);                             /* (gpu.c, the GPU thread) the registers as they are */
 void gpu_channels_back(void);                             /* and as they were then */
+int gpu_queue_after_done(void);                           /* whether it has */
+#ifdef __linux__
+#include "linux/include/gpu_apart.h"   /* (a rollback's load beside the frame just drawn) */
+#else
+#define GPU_SEEN(p, n) (p)
+#define GPU_PUT(g, src, n) 0
+#endif
 void gpu_memory_unmapping(u64 addr, u64 size);            /* guest memory about to be decommitted (hle_nv.c) */
 /* Until sync point `id` reaches `threshold` (or `timeout_ms` passes; ~0u: no limit): 1 reached. */
 int gpu_syncpt_wait(u32 id, u32 threshold, u32 timeout_ms);

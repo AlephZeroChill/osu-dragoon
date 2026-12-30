@@ -18,7 +18,6 @@
 
 #include "display.h"
 #include "gpu_vulkan.h"
-#include "gpu_window.h"
 
 #ifndef SSBU_HAVE_VULKAN
 
@@ -42,6 +41,10 @@ void *vk_loader(char *why, size_t size) {
 #include <vulkan/vulkan.h>
 #ifndef _WIN32
 #include <dlfcn.h>
+#endif
+#ifdef __linux__
+int rt_vulkan_surface_ext(const char **name);       /* (linux/window.c: SDL's surface for the game's window) */
+int rt_vulkan_surface(void *instance, void *out);
 #endif
 
 #ifdef _WIN32
@@ -194,20 +197,17 @@ int vk_probe(void *window, char *what, size_t size) {
     VkExtensionProperties *iext = calloc(next ? next : 1, sizeof *iext);
     if (!iext) { snprintf(what, size, "out of memory"); return 0; }
     vk.EnumerateInstanceExtensionProperties(NULL, &next, iext);
-    const char *want_ext[16];
+    const char *want_ext[2];
     uint32_t nwant = 0;
     int surfaces = 0;
 #ifdef _WIN32
     surfaces = has_extension(iext, next, VK_KHR_SURFACE_EXTENSION_NAME) && has_extension(iext, next, VK_KHR_WIN32_SURFACE_EXTENSION_NAME);
     if (surfaces) { want_ext[nwant++] = VK_KHR_SURFACE_EXTENSION_NAME; want_ext[nwant++] = VK_KHR_WIN32_SURFACE_EXTENSION_NAME; }
 #elif defined(__linux__)
-    if (window) {
-        unsigned n = 0;
-        if (rt_vk_instance_extensions(&n, want_ext, 16) && n > 0) {
-            surfaces = 1;
-            for (unsigned i = 0; i < n; i++) surfaces &= has_extension(iext, next, want_ext[i]);
-            if (surfaces) nwant = n;
-        }
+    if (window && rt_vulkan_surface_ext(&want_ext[1])) {
+        want_ext[0] = VK_KHR_SURFACE_EXTENSION_NAME;
+        surfaces = has_extension(iext, next, want_ext[0]) && has_extension(iext, next, want_ext[1]);
+        if (surfaces) nwant = 2;
     }
 #endif
     free(iext);
@@ -257,7 +257,7 @@ int vk_probe(void *window, char *what, size_t size) {
     }
 #elif defined(__linux__)
     if (window && surfaces && vk.GetPhysicalDeviceSurfaceSupportKHR && vk.DestroySurfaceKHR) {
-        if (!rt_vk_create_surface(inst, &surface)) {
+        if (!rt_vulkan_surface((void *)inst, &surface)) {
             snprintf(what, size, "SDL_Vulkan_CreateSurface on the game's window failed");
             goto done;
         }

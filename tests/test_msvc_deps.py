@@ -464,7 +464,8 @@ class ToolchainChoiceTests(unittest.TestCase):
         self.assertEqual(cc.LINK_OPTIONS, (['/winsysroot:' + cc.WINSYSROOT] if cc.WINSYSROOT else [])
                          + (['/vfsoverlay:' + cc.ANY_CASE] if cc.ANY_CASE else []))
         self.assertEqual(cc.ANY_CASE is not None, cc.WINSYSROOT is not None and os.name != 'nt')
-        self.assertTrue(set(cc.BASE_CFLAGS) <= set(cc.CFLAGS))
+        self.assertEqual(set(cc.BASE_CFLAGS) - set(cc.CFLAGS), {'-w'})   # (the runtime has CONST_KEPT in its place)
+        self.assertTrue(set(cc.CONST_KEPT) <= set(cc.CFLAGS))
 
 
 if __name__ == '__main__':
