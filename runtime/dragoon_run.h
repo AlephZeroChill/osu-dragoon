@@ -54,6 +54,8 @@ u64 dragoon_guest_of(u64 host);
 void dragoon_status(void);
 /* The program ends well: notes what was compiled for the next start. Only the first call does anything. */
 void dragoon_end(void);
+/* With SSBU_DRAGOON_PROFILE: counting how often code runs begins anew. */
+void dragoon_profile_clear(void);
 
 /* Module 0 to 2 of the game's program (main, subsdk0, sdk) from its folder: its tables, and its image without relocations,
  * to be freed. NULL and why if it cannot be used. */

@@ -25,6 +25,7 @@ sys.path[:0] = [os.path.join(ROOT, "tools"), os.path.join(ROOT, "tools", "dev")]
 import cc  # noqa: E402
 import dragoon  # noqa: E402
 import dragoon_ran  # noqa: E402
+import dragoon_weights  # noqa: E402
 
 LINUX, WINDOWS = sys.platform.startswith("linux"), sys.platform == "win32"
 OUT, WINDOWS_OUT = os.path.join(ROOT, "build-linux-dragoon"), os.path.join(ROOT, "build")
@@ -139,6 +140,37 @@ class Starts:
             f.write(b"\xff" * 64)
         self.same(self.start(modules))
 
+    def test_weights(self):
+        """A run counts what it runs; weights made from that come with the program, or are named, and change nothing the game does."""
+        modules = self.modules("weights")
+        folder = os.path.dirname(modules)
+        loaded = lambda said: int(re.search(r", weights for (\d+) places$", said, re.M)[1])
+        result = self.start(modules, SSBU_DRAGOON_PROFILE="counts")
+        self.same(result)
+        self.assertEqual(loaded(result[1]), 0)
+        total = {}
+        dragoon_weights.add(total, os.path.join(folder, "counts"))
+        made = dragoon_weights.make(total)
+        n = sum(map(len, made.values()))
+        self.assertGreater(n, 1000)
+        self.assertGreater(sum(b > 15 for places in made.values() for b in places.values()), 100, "no branches")
+        shipped = os.path.join(folder, "media", "dragoon.weights")
+        os.mkdir(os.path.dirname(shipped))
+        dragoon_weights.write(shipped, made)
+        self.assertEqual(dragoon_weights.read(shipped), made)
+        for settings, expected in (({}, n), ({"SSBU_DRAGOON_WEIGHTS": "0"}, 0), ({"SSBU_DRAGOON_WEIGHTS": "other"}, n)):
+            with self.subTest(settings):
+                if expected and settings:
+                    os.replace(shipped, os.path.join(folder, "other"))
+                result = self.start(modules, **settings)
+                self.same(result)
+                self.assertEqual(loaded(result[1]), expected)
+        with open(os.path.join(folder, "other"), "r+b") as f:   # (cut off, and with nonsense in it: a start must do without)
+            f.truncate(os.path.getsize(f.name) // 2 + 3)
+            f.seek(200)
+            f.write(b"\xff" * 64)
+        self.same(self.start(modules, SSBU_DRAGOON_WEIGHTS="other"))
+
     def test_nothing_ahead(self):
         modules = self.modules("nothing")
         result = self.start(modules, SSBU_DRAGOON_AHEAD="0")
@@ -236,6 +268,20 @@ class MadeUpGame(Starts, unittest.TestCase):
 class MadeUpGameOnWindows(Starts, unittest.TestCase):
     program = WINDOWS_PROGRAM
     in_wine = WINE is not None
+
+
+class Weights(unittest.TestCase):
+    def test_the_byte(self):
+        """What dragoon_weights in Dragoon's dragoon.h says of it: how often in the low four bits, the taken share in the high ones."""
+        for counts, byte in (((0, 0, 0), 0), ((1, 0, 0), 1), ((3, 0, 0), 1), ((4, 0, 0), 2), ((1 << 40, 0, 0), 15), ((9, 1, 0), 0xf1), ((0, 0, 1), 0x11),
+                             ((0, 950, 50), 0xf5), ((0, 8, 8), 0x83)):
+            self.assertEqual(dragoon_weights.weight(*counts), byte, counts)
+
+    def test_the_shipped_ones(self):
+        modules = dragoon_weights.read(os.path.join(ROOT, "media", "dragoon.weights"))
+        self.assertGreater(max(map(len, modules.values())), 10000)
+        self.assertTrue(all(re.fullmatch("[0-9A-F]{36,64}", name) for name in modules), sorted(modules))
+        self.assertTrue(all(b & 15 for places in modules.values() for b in places.values()))
 
 
 @unittest.skipIf(missing(*GAME), missing(*GAME))

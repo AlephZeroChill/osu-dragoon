@@ -172,7 +172,7 @@ static RanFile read_ran(const char *path) {
 }
 
 /* (beside the program, or in media/ for one that was built here) */
-static RanFile read_shipped(void) {
+static RanFile read_shipped(const char *name) {
     char path[1200];
 #ifdef _WIN32
     const DWORD n = GetModuleFileNameA(NULL, path, sizeof path - 32);
@@ -183,9 +183,10 @@ static RanFile read_shipped(void) {
 #endif
     path[n > 0 ? n : 0] = 0;
     char *slash = strrchr(path, to);
-    strcpy(slash ? slash + 1 : path, "dragoon.ran");
+    strcpy(slash ? slash + 1 : path, name);
     const RanFile r = read_ran(path);
-    return r.size ? r : read_ran("media/dragoon.ran");
+    snprintf(path, sizeof path, "media/%s", name);
+    return r.size ? r : read_ran(path);
 }
 
 /* The part after `last`, or the first if that is NULL. NULL if there is none. */
@@ -274,6 +275,68 @@ static void write_ran(void) {
     if (!good || !MoveFileExA(path, own_path, MOVEFILE_REPLACE_EXISTING)) remove(path);
 }
 
+/* ---- how often code runs ----------------------------------------------------------------- */
+/* Weights: a byte for each instruction that says how often it runs, and for a branch how often it is taken (dragoon_weights). With
+ * them Dragoon puts code that runs one after the other next to each other, so less of it has to be fetched and fewer jumps are
+ * guessed wrong. They come with the game (media/dragoon.weights, tools/dev/dragoon_weights.py), from fights counted with
+ * SSBU_DRAGOON_PROFILE=<file>: what is hot is nearly the same with all fighters and on all stages. SSBU_DRAGOON_WEIGHTS=<file>
+ * takes others, 0 none. The file has a part for each module like the ones above, with for each byte that is not 0 how many zeros
+ * are before it (7 bits a byte, the lowest first) and the byte. */
+static u8 *weights;
+static RanFile weighed;
+static u32 places;    /* that have a weight */
+static u32 *counts;   /* three for each instruction: how often it ran, was taken, was not taken */
+
+static void take_weights(const RtModule *mod) {
+    const RanPart *part = NULL;
+    while ((part = next_part(&weighed, part))) if (is_part(part, mod)) break;
+    const u64 from = (mod->base - DRAGOON_CODE) / 4, count = mod->text_size / 4;
+    if (!weights || !part || from + count > RAN_COUNT) return;
+    u64 i = 0;
+    for (const u8 *at = (const u8 *)(part + 1), *stop = at + part->bytes; at < stop; i++) {
+        u64 zeros = 0;
+        for (u32 shift = 0; at < stop && shift < 32; shift += 7) {
+            zeros |= (u64)(*at & 127) << shift;
+            if (*at++ < 128) break;
+        }
+        if (at == stop || zeros >= count - i) return;   /* (not this module's) */
+        weights[from + (i += zeros)] = *at++;
+        places++;
+    }
+}
+
+/* What ran before is not part of it: menus, loading. (Other threads run meanwhile, so a few counts may stay.) */
+void dragoon_profile_clear(void) {
+    for (u32 m = 0; counts && m < loaded_count; m++) {
+        const u64 from = (loaded[m]->base - DRAGOON_CODE) / 4, count = loaded[m]->text_size / 4;
+        if (from + count > RAN_COUNT) continue;
+        for (u32 *at = counts + from * 3, *end = at + count * 3; at < end; at++) if (*at) *at = 0;
+    }
+}
+
+/* For each module its build id and how many follow, then for each instruction that ran which one it is and its counts. */
+static void write_counts(void) {
+    FILE *f = fopen(getenv("SSBU_DRAGOON_PROFILE"), "wb");
+    if (!f) return;
+    for (u32 m = 0; m < loaded_count; m++) {
+        const RtModule *mod = loaded[m];
+        const u64 from = (mod->base - DRAGOON_CODE) / 4, count = mod->text_size / 4;
+        if (from + count > RAN_COUNT || strlen(mod->build_id) < 8) continue;
+        RanPart part = {};
+        memcpy(part.id, mod->build_id, strnlen(mod->build_id, sizeof part.id));
+        const long head = ftell(f);
+        fwrite(&part, sizeof part, 1, f);
+        for (u64 i = 0; i < count; i++) {
+            const u32 *c = counts + (from + i) * 3, line[4] = {(u32)i, c[0], c[1], c[2]};
+            if (line[1] | line[2] | line[3]) part.bytes += (u32)fwrite(line, sizeof line, 1, f);
+        }
+        fseek(f, head, SEEK_SET);
+        fwrite(&part, sizeof part, 1, f);
+        fseek(f, 0, SEEK_END);
+    }
+    fclose(f);
+}
+
 /* ---- compiling ahead --------------------------------------------------------------------- */
 static SRWLOCK hooks = SRWLOCK_INIT;   /* (what `held` and `inlined` say is what the engine has) */
 static void hold(u64 back);
@@ -283,6 +346,7 @@ void dragoon_ahead(const RtModule *mod) {
         __atomic_store_n(&image_end[(at - DRAGOON_CODE) / PART], mod->base + mod->image_size, __ATOMIC_RELEASE);
     take_ran(&shipped, mod);
     take_ran(&own, mod);
+    take_weights(mod);
     if (loaded_count < sizeof loaded / sizeof *loaded) loaded[loaded_count++] = mod;
     if (!ahead) return;
     u8 *const from = ran_of(mod);
@@ -699,17 +763,18 @@ void dragoon_status(void) {
     const dragoon_stats s = dragoon_get_stats(engine);
     fprintf(stderr, "[dragoon] %llu regions from %llu instructions, %llu KB of code and %llu KB of tables, %llu ms of compiling "
             "(longest %llu us), %llu late by %llu ms, %llu changed, %llu flushes, %llu waiting; entered %llu times, "
-            "at most %u deep, %u stubs\n",
+            "at most %u deep, %u stubs, weights for %u places\n",
             (unsigned long long)s.regions, (unsigned long long)s.instructions, (unsigned long long)s.code >> 10,
             (unsigned long long)s.tables >> 10, (unsigned long long)s.nanoseconds / 1000000, (unsigned long long)s.longest / 1000,
             (unsigned long long)s.late, (unsigned long long)s.late_nanoseconds / 1000000,
             (unsigned long long)s.changed, (unsigned long long)s.flushes, (unsigned long long)s.waiting, (unsigned long long)s.entered,
-            __atomic_load_n(&deepest, __ATOMIC_RELAXED), __atomic_load_n(&stub_count, __ATOMIC_RELAXED));
+            __atomic_load_n(&deepest, __ATOMIC_RELAXED), __atomic_load_n(&stub_count, __ATOMIC_RELAXED), places);
 }
 
 static void end_once(void) {
     if (getenv("SSBU_DRAGOON_STATUS")) dragoon_status();   /* (it is part of SSBU_STATUS' reports, too) */
     if (ahead) write_ran();
+    if (counts) write_counts();
 }
 
 /* (two threads may end the program at once: the second waits, or the first one's file would not be finished) */
@@ -788,8 +853,12 @@ void dragoon_start(const char *dir) {
     if (!engine) rt_fatal("Dragoon did not start");
     ran = dragoon_seen(engine, DRAGOON_CODE, RAN_COUNT);
     snprintf(own_path, sizeof own_path, "%s/ran.bin", dir);
-    shipped = read_shipped();
+    shipped = read_shipped("dragoon.ran");
     own = read_ran(own_path);
+    const char *list = getenv("SSBU_DRAGOON_WEIGHTS");
+    weighed = !list || !*list ? read_shipped("dragoon.weights") : strcmp(list, "0") ? read_ran(list) : RanFile{};
+    if (weighed.size) weights = dragoon_weights(engine, DRAGOON_CODE, RAN_COUNT);
+    if (getenv("SSBU_DRAGOON_PROFILE")) counts = dragoon_profile_counts(engine, DRAGOON_CODE, RAN_COUNT);
     atexit(dragoon_end);
     const char *flush = getenv("SSBU_DRAGOON_FLUSH_MS");
     flush_ms = flush ? atoi(flush) : 0;

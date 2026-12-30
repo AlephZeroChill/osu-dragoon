@@ -19,6 +19,9 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include <stdio.h>
 
+#ifdef SSBU_DRAGOON
+#include "dragoon_run.h"
+#endif
 #include "fight_test.h"
 #include "frame_hooks.h"
 #include "game_addr.h"
@@ -452,6 +455,9 @@ void test_fight_presented(void) {
     test_fight_frame = n;
     if (ended) fprintf(stderr, "[fight] fight off (the game's ready-go cleared) at frame %lld shown, after %lld fight frames\n", shown, end.frames);
     if (n == 1) {
+#ifdef SSBU_DRAGOON
+        dragoon_profile_clear();   /* (it counts the fight, without the menus and loading) */
+#endif
         u64 block = GAME_ADDR(MATCH_BLOCK), sel = stage_choice();
         fprintf(stderr, "[fight] fight %d on (the game's ready-go) at frame %lld shown: p1 kind %d, p2 kind %d type %u cpu power %u | stage id %x, "
                 "ui_stage %llx form %u, hazards %u | rule: stock %u, item appear %u\n", ++fights, shown, (int)(i8)ld8(block + 0x588),
