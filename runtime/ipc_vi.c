@@ -179,19 +179,36 @@ static void ready_init(void) {
     if (ready_on) fprintf(stderr, "[display] a queued picture waits until it is drawn (SSBU_VI_READY on (set SSBU_VI_READY=0 to turn off), poll %.1f ms)\n", ready_poll_ms);
 }
 /* (hle_nv.c, the game's thread, before a submission is queued: its done mark is mark + 1) */
+static volatile int vi_giving, vi_last_q = -1, vi_blank = -1;   /* (vi_picture_giving; the slot queued last; one queued without a picture) */
 void vi_ready_submit(void) {
     ready_init();
-    if (!ready_on) return;
+    if (!ready_on || vi_giving) return;
     int s = ready_last_q;
     if (s >= 0 && !ready_mark[s]) ready_mark[s] = gpu_queue_mark() + 1;
 }
 static void vi_ready_queued(int slot) {   /* (QUEUE_BUFFER, under the queue's lock) */
+    vi_last_q = slot;
+    if (vi_blank == slot) vi_blank = -1;
     ready_init();
     if (!ready_on) return;
     int s = ready_last_q;
     if (s >= 0 && s != slot && !ready_mark[s]) ready_mark[s] = gpu_queue_mark();
     ready_mark[slot] = 0;
     ready_last_q = slot;
+}
+int vi_ready_wanted(void) { ready_init(); return ready_on > 0; }   /* (hle_latency.c: SSBU_SAME_PASS needs it) */
+/* (hle_latency.c, SSBU_SAME_PASS, the game's thread) Around the call that gives the commands for the buffer just queued. They
+ * may come in two submissions, the first of them an older picture's, and the buffer is drawn after the last one. */
+void vi_picture_giving(void) { vi_giving = 1; }
+/* drawn 0: there were none, and none will come. The buffer still has an old picture. It takes its turn like any other - the
+ * game waits for the next one in turn, so it cannot be let go - but the picture before it stays on the screen. */
+void vi_picture_given(int drawn) {
+    int s = vi_last_q;
+    if (s >= 0) {
+        if (!drawn) vi_blank = s;
+        if (ready_last_q == s) ready_mark[s] = gpu_queue_mark();
+    }
+    vi_giving = 0;
 }
 static int vi_slot_drawn(int slot) {
     u64 done = gpu_queue_done_count();
@@ -207,7 +224,8 @@ extern int rb_on;   /* (hle_rb_core.c) */
 static volatile int ready_grace;   /* (refreshes left after a vi_rb_load) */
 static LONG64 vi_ready_waited;   /* (the last refresh's wait for the card to finish drawing the oldest slot) */
 static int vi_ready_active(void) {
-    int rb_online_match_now(void), rb_net_fight_now(void), game_fight_on(void);   /* (hle_rb_core.c, hle_latency.c) */
+    int rb_online_match_now(void), rb_net_fight_now(void), game_fight_on(void), same_pass_now(void);   /* (hle_rb_core.c, hle_fight_test.c, hle_latency.c) */
+    if (same_pass_now()) return 1;   /* (a picture's commands come some time after its buffer: the workers may still be at them) */
     /* (offline: in a fight only - the flashbacks were there; menus, movies and loads queue a picture and may submit
      * nothing after it for a while, and the wait would then show nothing new for up to 50 ms a refresh) */
     if ((!rb_net_fight_now() && game_fight_on()) || rb_online_match_now() > 0 || ready_on == 2) return 1;
@@ -225,7 +243,7 @@ static int vi_ready_skip(void) {
         if (queue.slots[i].state == QUEUED && (oldest < 0 || queue.slots[i].queued_at < queue.slots[oldest].queued_at)) oldest = i;
     u64 at = oldest >= 0 ? queue.slots[oldest].queued_at : 0;
     queue_unlock();
-    if (oldest < 0) return 0;
+    if (oldest < 0) { int same_pass_now(void); return same_pass_now(); }   /* (one queued right now is not drawn yet) */
     if (vi_slot_drawn(oldest)) return 0;
     LARGE_INTEGER f, q0, q; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&q0);
     for (;;) {
@@ -424,8 +442,11 @@ static int take_oldest_held(int hold) {
         if (!hold) WakeAllConditionVariable(&queue.freed);   /* (a buffer came free: DEQUEUE_BUFFER's wait, SSBU_VI_DEQUEUE_WAIT_MS) */
         if (queue.slots[oldest].keep) { queue.slots[oldest].keep = 0; keep_pending = 0; }
         queue.frames++;
-        shown_size = queue.slots[oldest].buffer_size;
-        memcpy(shown, queue.slots[oldest].buffer, shown_size);
+        if (vi_blank == oldest) vi_blank = -1;   /* (vi_picture_given: the picture before it once more) */
+        else {
+            shown_size = queue.slots[oldest].buffer_size;
+            memcpy(shown, queue.slots[oldest].buffer, shown_size);
+        }
         shown_mark = queue.slots[oldest].gpu_mark;
         shown_slot = oldest; shown_left = 0;
         for (int i = 0; i < SLOTS; i++) shown_left += queue.slots[i].state == QUEUED;   /* (SSBU_LAT_TRACE: still queued behind it) */
@@ -950,6 +971,7 @@ void vi_rb_load(const void *p) {
         fprintf(stderr, "[display] a load put the buffers' turn back: after %d, was after %d (%lld times so far)\n", s[SLOTS].state, vi_last_dq, vi_order_loads);
     vi_last_dq = s[SLOTS].state;   /* (the turn as at the save: the frames run again take the buffers they had) */
     vi_prev_dq = -1;
+    vi_last_q = vi_blank = -1;
     /* (round 6) The slot on screen now. The catch-up needs every slot free, to give its frames the slots of their first
      * pass (rb_dequeue_pick), so the one on screen is let go below with the queued ones. But it stayed free after the
      * catch-up: the first real frame after a rollback found a buffer at once, did not wait for the display, and the

@@ -66,6 +66,7 @@ static int texture_snapshots;
 void mod_refresh_file_opened(const char *path) { (void)path; texture_snapshots++; }
 void native_mods_load(void) {}   /* (hle_native_mods.c: no mods here) */
 void select_screen_install(void) {}   /* (hle_select_screen.c: no game here) */
+void latency_install(void) {}   /* (hle_latency.c: no game here) */
 int skyline_provides(const char *path) { (void)path; return 0; }
 void skyline_mods_mounted(void) {}
 u64 rt_symbol(const char *name) { (void)name; return 0; }

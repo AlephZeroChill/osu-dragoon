@@ -25,6 +25,8 @@ void dragoon_ahead(const RtModule *mod);
 void dragoon_patches(const RtModule *mod);
 /* From now on rt_inline_hook is called each time before the instruction there runs. */
 void dragoon_inline(u64 addr);
+/* hle_skyline.c: fn(c, arg) there, which runs no guest code. If it changes c->pc, the guest goes on there instead. */
+void rt_inline_native(u64 at, void (*fn)(Cpu *c, u64 arg), u64 arg);
 /* Code there was written over. */
 void dragoon_changed(u64 start, u64 size);
 /* From now on the dispatch table has a native function for this guest address. */

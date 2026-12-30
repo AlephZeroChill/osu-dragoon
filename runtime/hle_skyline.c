@@ -184,6 +184,12 @@ static void add_inline_hook(u64 at, u64 callback, InlineNative *native, u64 arg)
 #endif
 }
 
+/* fn(c, arg) before the instruction at `at`, from the runtime's own code. It runs no guest code, and may change c->pc: the
+ * guest then goes on there. Only with Dragoon: recompiled code has the call only where the build put it. */
+#ifdef SSBU_DRAGOON
+void rt_inline_native(u64 at, void (*fn)(Cpu *c, u64 arg), u64 arg) { add_inline_hook(at, 0, fn, arg); }
+#endif
+
 HLE(A64InlineHook) {
     char a[96], b[96], s[96];
     u64 at = c->x[0], site = NO_BUILD ? 0 : cave_site(at);   /* (without a build, the call really goes to the cave) */

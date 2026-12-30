@@ -500,8 +500,10 @@ static void system_instruction(Cpu *c, u64 pc) {
 static void go_on(Cpu *c, const u64 back, const u64 bottom, bool original) {
     for (;;) {
         if (original && is_code(c->pc) && bit_at(inlined, c->pc)) {
-            rt_inline_hook(c, c->pc);   /* (guest code, which may do anything) */
+            const u64 at = c->pc;
+            rt_inline_hook(c, at);   /* (guest code, which may do anything) */
             runs_here(c);
+            original = c->pc == at;   /* (a native one may have it go on elsewhere: rt_inline_native) */
         }
         dragoon_event e = original ? dragoon_run_original(engine, c) : dragoon_run(engine, c);
         original = false;

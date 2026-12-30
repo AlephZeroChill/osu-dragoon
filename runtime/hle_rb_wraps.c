@@ -20,17 +20,26 @@ int draw_late_kick(Cpu *c);                                      /* (hle_latency
 int draw_late_effect(Cpu *c);
 int draw_late_camera(Cpu *c);
 int draw_late_effects(Cpu *c);
+int draw_late_layer(Cpu *c);
+int draw_late_safe_point(void);
+void same_pass_safe_point(void);                                 /* (hle_latency.c: SSBU_SAME_PASS) */
 void draw_late_run(Cpu *c, u64 lr, void (*kick)(Cpu *));
 void vi_double_wait(void);                                       /* (ipc_vi.c: SSBU_VI_DOUBLE) */
 extern volatile LONG rb_fast;
+
+static void kicked_already(Cpu *c) { c->x[0] = 0; }
 
 /* FUN 0x7103549720: kicks the task workers. Right after the main loop's call to it returns is
  * the safe point where states are saved and loaded. */
 /* signature: 16 words, sha256 d1a578dd945f0fbd */
 HLE_WRAP(7103549720) {
-    if (c->x[30] == 0x710374a0d4ull && rb_fast <= 0) vi_double_wait();
+    int safe_point = c->x[30] == 0x710374a0d4ull;
+    GuestFn *orig = f_7103549720_orig;
+    if (safe_point && rb_fast <= 0) vi_double_wait();
+    if (safe_point && draw_late_safe_point()) orig = kicked_already;
     if (draw_late_kick(c)) return;
-    rb_job_kick(c, f_7103549720_orig);
+    rb_job_kick(c, orig);
+    if (safe_point) same_pass_safe_point();   /* (after a load this is the save's pass) */
 }
 static void kick_now(Cpu *c) { rb_job_kick(c, f_7103549720_orig); }
 
@@ -43,9 +52,9 @@ HLE_WRAP(710361d5f0) { if (draw_late_camera(c)) return; LITE(710361d5f0, 1, 0); 
 /* signature: 16 words, sha256 e34905d68bcf5199 */
 HLE_WRAP(7103618c80) { if (draw_late_camera(c)) return; LITE(7103618c80, 1, 0); }
 /* signature: 16 words, sha256 37f50293dde03309 */
-HLE_WRAP(7103864cb0) { LITE(7103864cb0, 1, 0); }
+HLE_WRAP(7103864cb0) { if (draw_late_camera(c)) return; LITE(7103864cb0, 1, 0); }
 /* signature: 16 words, sha256 6b0f9737340e8575 */
-HLE_WRAP(7103619630) { LITE(7103619630, 1, 0); }
+HLE_WRAP(7103619630) { if (draw_late_camera(c)) return; LITE(7103619630, 1, 0); }
 /* signature: 16 words, sha256 5464bb21a5206c20 */
 HLE_WRAP(7103619130) { if (draw_late_camera(c)) return; LITE(7103619130, 1, 0); }
 /* signature: 16 words, sha256 9299926a178c8cb0 */
@@ -63,7 +72,7 @@ HLE_WRAP(7103576970) { LITE(7103576970, 4, 0); }
 /* signature: 16 words, sha256 2438a775b8d86c9d */
 HLE_WRAP(71035941f0) { LITE(71035941f0, 4, 0); }
 /* signature: 16 words, sha256 04abe7790f27c281 */
-HLE_WRAP(7103785da0) { LITE(7103785da0, 8, 0); }
+HLE_WRAP(7103785da0) { if (draw_late_layer(c)) return; LITE(7103785da0, 8, 0); }
 /* signature: 16 words, sha256 8e36aaa2c026b144 */
 HLE_WRAP(71036f31b0) { LITE(71036f31b0, 16, 0); }
 /* signature: 16 words, sha256 71bbcba75fe77864 */

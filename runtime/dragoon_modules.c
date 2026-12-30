@@ -45,14 +45,16 @@ static int only_for_rollback(u64 addr) {
     for (u32 i = 0; i < sizeof ALL / sizeof *ALL; i++) if (ALL[i] == addr) return 1;
     return 0;
 }
-/* Some of them work without rollback too: pictures drawn and shown sooner (hle_latency.c: SSBU_DRAW_LATE; ipc_vi.c: SSBU_VI_DOUBLE). */
+/* Some of them work without rollback too: pictures drawn and shown sooner (hle_latency.c: SSBU_DRAW_LATE, SSBU_SAME_PASS;
+ * ipc_vi.c: SSBU_VI_DOUBLE). */
 static int for_pictures_too(u64 addr) {
-    static const u64 THEM[] = {0x7103549720, 0x7103725030, 0x710356dd50, 0x710361d5f0, 0x7103618c80, 0x7103619130, 0x710355baf0};
+    static const u64 THEM[] = {0x7103549720, 0x7103725030, 0x710356dd50, 0x710361d5f0, 0x7103618c80, 0x7103619130, 0x710355baf0,
+                               0x7103864cb0, 0x7103619630, 0x7103785da0};
     u32 i = 0;
     while (i < sizeof THEM / sizeof *THEM && THEM[i] != addr) i++;
     if (i == sizeof THEM / sizeof *THEM) return 0;
-    const char *late = getenv("SSBU_DRAW_LATE"), *two = getenv("SSBU_VI_DOUBLE");
-    return !(late && *late == '0' && two && *two == '0');
+    const char *late = getenv("SSBU_DRAW_LATE"), *two = getenv("SSBU_VI_DOUBLE"), *same = getenv("SSBU_SAME_PASS");
+    return !(late && *late == '0' && two && *two == '0' && same && *same == '0');
 }
 
 static RtGameFn *native(const char *name) {
