@@ -503,7 +503,7 @@ static void nm_h_factory(Ctx *c, void *user) {
             nm_log("[registry] %s: factory %s: the fighter's library does not make the agent with name hash %llx: the DONOR's factory makes it", nm->module,
                    g_nm_fact[k].sym, (unsigned long long)(keep[0] & 0xffffffffffull));
     }
-    g_nm_fact[k].orig(c);
+    ORIGINAL_LAST(c, g_nm_fact[k].orig);
 }
 static void nm_factory_hooks(NewMod *nm) {
     u32 count = 0;

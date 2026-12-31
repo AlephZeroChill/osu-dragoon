@@ -182,10 +182,10 @@ static int prepare(Cpu *c, u64 module, i32 *kind, i32 *slot) {
 }
 
 static void hook_int(Cpu *c) {
+    if (!entry_n) { dragoon_tail_call(c, orig_int); return; }
     u64 module = c->x[0], param = c->x[1], sub = c->x[2];
     rt_call(c, orig_int);
     i32 original = (i32)c->x[0];
-    if (!entry_n) return;
     i32 kind, slot;
     if (!prepare(c, module, &kind, &slot)) { c->x[0] = (u64)(u32)original; return; }
     float mul;
@@ -202,10 +202,10 @@ static void hook_int(Cpu *c) {
 }
 
 static void hook_int64(Cpu *c) {
+    if (!entry_n) { dragoon_tail_call(c, orig_int64); return; }
     u64 module = c->x[0], param = c->x[1], sub = c->x[2];
     rt_call(c, orig_int64);
     i64 original = (i64)c->x[0];
-    if (!entry_n) return;
     i32 kind, slot;
     if (!prepare(c, module, &kind, &slot)) { c->x[0] = (u64)original; return; }
     float mul;
@@ -222,11 +222,11 @@ static void hook_int64(Cpu *c) {
 }
 
 static void hook_float(Cpu *c) {
+    if (!entry_n) { dragoon_tail_call(c, orig_float); return; }
     u64 module = c->x[0], param = c->x[1], sub = c->x[2];
     rt_call(c, orig_float);
     float original;
     memcpy(&original, &c->v[0], 4);
-    if (!entry_n) return;
     i32 kind, slot;
     if (!prepare(c, module, &kind, &slot)) {
         memcpy(&c->v[0], &original, 4);

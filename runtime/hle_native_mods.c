@@ -55,7 +55,7 @@ static void run(int i, Cpu *c) {
     Hook *h = &hooks[i];
     InterlockedIncrement64(&h->calls);
     if (h->on) h->repl(c, h->user);
-    else h->orig(c);
+    else ORIGINAL_LAST(c, h->orig);
 }
 /* One thunk per hook (a native function has no room for a closure): thunk_<g><k><j> is hook g*64 + k*8 + j. */
 #define T(g, k, j) static void thunk_##g##k##j(Cpu *c) { run((g) * 64 + (k) * 8 + (j), c); }

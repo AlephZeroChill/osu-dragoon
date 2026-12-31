@@ -82,7 +82,7 @@ HLE_WRAP(7109199790) {
         fprintf(stderr, "[net] error result %#x (module %u, description %u) recorded, from:\n", r, r & 0x1FF, r >> 9 & 0x1FFF);
         rt_backtrace();
     }
-    f_7109199790_orig(c);
+    WRAPPED_LAST(c, 7109199790);
 }
 /* (and every Pia job - room creation, joining, ... - that ends in failure: Pia's own result
  * codes, which go nowhere near ErrorResultVariant) */
@@ -93,7 +93,7 @@ HLE_WRAP(71000b41f0) {
         fprintf(stderr, "[net] pia job failed: result %u (%#x), from:\n", r, r);
         rt_backtrace();
     }
-    f_71000b41f0_orig(c);
+    WRAPPED_LAST(c, 71000b41f0);
 }
 
 /* ---- nn::ldn: local wireless, emulated on the virtual LAN ------------------------------

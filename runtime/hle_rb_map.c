@@ -205,18 +205,52 @@ static void gone(u64 p) {
         if (left) InterlockedIncrement(&rb_map_gen);
     }
 }
+#define MAP_POOL 64
+static struct { volatile LONG used; u32 s; u64 a, b; } map_pool[MAP_POOL];
+static int map_slot_take(u32 s, u64 a, u64 b) {
+    for (int i = 0; i < MAP_POOL; i++) {
+        if (!__atomic_exchange_n(&map_pool[i].used, 1, __ATOMIC_ACQ_REL)) {
+            map_pool[i].s = s; map_pool[i].a = a; map_pool[i].b = b;
+            return i;
+        }
+    }
+    return -1;
+}
+static void hook_aa_post(Cpu *c, u64 i) {
+    u32 s = map_pool[i].s; u64 size = map_pool[i].a;
+    __atomic_store_n(&map_pool[i].used, 0, __ATOMIC_RELEASE);
+    noted(c->x[0], size, s);
+}
 static void hook_aa(Cpu *c) {   /* aligned_alloc(align, size) */
     u32 s = site_now(c); u64 size = c->x[1];
+    int i = map_slot_take(s, size, 0);
+    if (i >= 0) { dragoon_hook_after(c, hook_aa_post, (u64)i); dragoon_tail_call(c, orig_aa); return; }
     rt_call(c, orig_aa);
     noted(c->x[0], size, s);
 }
+static void hook_pm_post(Cpu *c, u64 i) {
+    u32 s = map_pool[i].s; u64 at = map_pool[i].a, size = map_pool[i].b;
+    __atomic_store_n(&map_pool[i].used, 0, __ATOMIC_RELEASE);
+    if ((u32)c->x[0] == 0 && at) noted(ld64(at), size, s);
+}
 static void hook_pm(Cpu *c) {   /* posix_memalign(&p, align, size) */
     u32 s = site_now(c); u64 at = c->x[0], size = c->x[2];
+    int i = map_slot_take(s, at, size);
+    if (i >= 0) { dragoon_hook_after(c, hook_pm_post, (u64)i); dragoon_tail_call(c, orig_pm); return; }
     rt_call(c, orig_pm);
     if ((u32)c->x[0] == 0 && at) noted(ld64(at), size, s);
 }
+static void hook_ra_post(Cpu *c, u64 i) {
+    u32 s = map_pool[i].s; u64 p = map_pool[i].a, size = map_pool[i].b;
+    __atomic_store_n(&map_pool[i].used, 0, __ATOMIC_RELEASE);
+    u64 r = c->x[0];
+    if (p && (r || !size)) gone(p);
+    if (r && size) noted(r, size, s);
+}
 static void hook_ra(Cpu *c) {   /* realloc(p, size) */
     u32 s = site_now(c); u64 p = c->x[0], size = c->x[1];
+    int i = map_slot_take(s, p, size);
+    if (i >= 0) { dragoon_hook_after(c, hook_ra_post, (u64)i); dragoon_tail_call(c, orig_ra); return; }
     rt_call(c, orig_ra);
     u64 r = c->x[0];
     if (p && (r || !size)) gone(p);
@@ -224,7 +258,7 @@ static void hook_ra(Cpu *c) {   /* realloc(p, size) */
 }
 static void hook_fr(Cpu *c) {   /* free(p) */
     gone(c->x[0]);
-    rt_call(c, orig_fr);
+    dragoon_tail_call(c, orig_fr);
 }
 
 static void read_list(void) {

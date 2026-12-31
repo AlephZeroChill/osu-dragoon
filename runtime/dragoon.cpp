@@ -28,7 +28,11 @@ extern "C" {
 }
 #include "dragoon_run.h"
 #include "fight_test.h"
+#include "one_cache.h"
 #undef ExitProcess   /* (dragoon_exit.h: this is where it is called) */
+
+/* Non-code sentinel address inside the 4 GiB Dragoon window for return-trampoline post-hooks (dragoon_hook_after). */
+#define DRAGOON_HOOK_RETURN (DRAGOON_CODE + DRAGOON_CODE_SIZE - 4ull)
 
 extern "C" {
 void rt_unwind_jumpto(Cpu *c);
@@ -578,7 +582,8 @@ static __attribute__((noinline)) void runs_here(Cpu *c) {
 #endif
 }
 
-#define GOES_ON 1   /* (in Cpu.called: with the original. No function is there) */
+#define GOES_ON 1     /* (in Cpu.called: with the original. No function is there) */
+#define TAIL_CALL 2   /* (in Cpu.called: continue at c->pc at depth 0, dragoon_tail_call) */
 
 /* Whether the native function that has just come back ended with dragoon_last. */
 static bool went_on(Cpu *c) { return __builtin_expect(c->called == GOES_ON, 0) ? (c->called = 0, true) : (c->called = 0, false); }
@@ -721,6 +726,33 @@ static void system_instruction(Cpu *c, u64 pc) {
 
 static void go_on(Cpu *c, const u64 back, const u64 bottom, bool original) {
     for (;;) {
+        if (c->pc == DRAGOON_HOOK_RETURN) {
+            while (c->pc == DRAGOON_HOOK_RETURN) {
+                /* Match the topmost hook for the current stack pointer (fiber-safe), pruning any
+                 * strictly deeper frames on the same stack skipped by guest longjmp / exception unwind. */
+                int idx = (int)c->ret_depth - 1;
+                while (idx >= 0 && c->ret_hooks[idx].sp != c->sp) idx--;
+                if (idx < 0) rt_fatal("dragoon: hit DRAGOON_HOOK_RETURN with no matching return hook (sp=%#llx, depth=%u)",
+                                      (unsigned long long)c->sp, c->ret_depth);
+                const DragoonRetHook h = c->ret_hooks[idx];
+                for (u32 j = (u32)idx; j + 1 < c->ret_depth; j++) c->ret_hooks[j] = c->ret_hooks[j + 1];
+                c->ret_depth--;
+                /* Prune unwound frames on the same stack (within 4 MiB below c->sp). */
+                u32 keep = 0;
+                for (u32 j = 0; j < c->ret_depth; j++) {
+                    const u64 sp = c->ret_hooks[j].sp;
+                    if (!(c->sp > sp && c->sp - sp < (4ull << 20))) c->ret_hooks[keep++] = c->ret_hooks[j];
+                }
+                c->ret_depth = keep;
+                c->pc = h.lr;
+                c->x[30] = h.lr;
+                c->called = 0;
+                if (h.post) h.post(c, h.user);
+                runs_here(c);
+                if (c->pc == back && c->sp == bottom) return;
+            }
+            continue;
+        }
         if (original && is_code(c->pc) && bit_at(inlined, c->pc)) {
             const u64 at = c->pc;
             rt_inline_hook(c, at);   /* (guest code, which may do anything) */
@@ -731,6 +763,7 @@ static void go_on(Cpu *c, const u64 back, const u64 bottom, bool original) {
         original = false;
         if (marks) kernel_rb_passed(c->thread);   /* (compiled code has written all that it has marked) */
         const u64 pc = c->pc;
+        if (pc == DRAGOON_HOOK_RETURN) continue;
         if (pc == back && c->sp == bottom) return;
         if (e.kind == DRAGOON_STOPPED || e.kind == DRAGOON_DEADLINE) continue;
         if (e.kind == DRAGOON_INTERPRET && is_code(pc)) {
@@ -745,16 +778,25 @@ static void go_on(Cpu *c, const u64 back, const u64 bottom, bool original) {
         /* Unwind jump never returns. If the frame it goes to is in this run, no host frame is in the way. */
         if (fn == rt_unwind_jumpto && ld64(c->x[0] + 0xF8) < bottom) { original = true; continue; }
         const u64 next = c->x[30];
+        const u32 saved_floor = c->ret_floor;
+        c->ret_floor = c->ret_depth;
         c->called = pc;
         fn(c);
+        c->ret_floor = saved_floor;
         runs_here(c);   /* (another fiber may have run on this thread, or this one is on another thread now) */
-        if (went_on(c)) {
+        const u64 how = c->called;
+        c->called = 0;
+        if (__builtin_expect(how == GOES_ON, 0)) {
             c->pc = pc;
             original = true;
             continue;
         }
-        c->pc = next;
-        if (next == back && c->sp == bottom) return;
+        if (__builtin_expect(how == TAIL_CALL, 0)) {
+            original = (c->pc == pc);
+            continue;
+        }
+        c->pc = (c->x[30] == DRAGOON_HOOK_RETURN) ? DRAGOON_HOOK_RETURN : next;
+        if (c->pc == back && c->sp == bottom) return;
     }
 }
 
@@ -801,7 +843,7 @@ static u32 deepest;   /* the most runs one inside another (dragoon_status: about
 static void run(Cpu *c, u64 at, bool original) {
     if (__builtin_expect(in_leaf, 0)) rt_fatal("the native function at %#llx is a leaf (dragoon_leaf), but it runs the guest's code at %#llx", (unsigned long long)c->called, (unsigned long long)at);
     /* (a new fiber starts with its own entry as the return address: it is never left that way) */
-    const u64 back = c->x[30] == at ? UINT64_MAX : c->x[30], bottom = c->sp, outer_back = c->back, outer_bottom = c->bottom;
+    const u64 back = c->x[30] == at ? UINT64_MAX : c->x[30], bottom = c->sp, outer_pc = c->pc, outer_back = c->back, outer_bottom = c->bottom;
     const u32 depth = c->depth + 1;
     if (!c->table) prepare(c);
     if (depth > __atomic_load_n(&deepest, __ATOMIC_RELAXED)) __atomic_store_n(&deepest, depth, __ATOMIC_RELAXED);
@@ -818,6 +860,7 @@ static void run(Cpu *c, u64 at, bool original) {
         c->pc = at;
         original = false;
     }
+    c->pc = outer_pc;
     c->back = outer_back;
     c->bottom = outer_bottom;
     c->depth = depth - 1;
@@ -850,6 +893,33 @@ GuestFn *dragoon_enter(u64 addr) {
 
 GuestFn *dragoon_original(u64 addr) { return stub(enter_original, addr); }
 
+void dragoon_hook_after(Cpu *c, void (*post)(Cpu *c, u64 user), u64 user) {
+    u32 keep = 0;
+    for (u32 j = 0; j < c->ret_depth; j++) {
+        const u64 sp = c->ret_hooks[j].sp;
+        if (!(c->sp > sp && c->sp - sp < (4ull << 20))) c->ret_hooks[keep++] = c->ret_hooks[j];
+    }
+    c->ret_depth = keep;
+    if (c->ret_depth >= DRAGOON_RET_HOOKS_MAX) rt_fatal("dragoon_hook_after: return-hook stack overflow (%u)", c->ret_depth);
+    c->ret_hooks[c->ret_depth++] = {c->x[30], c->sp, post, user};
+    c->x[30] = DRAGOON_HOOK_RETURN;
+}
+
+static void call_orig_with_hooks(Cpu *c, GuestFn *orig) {
+    const u32 floor = c->called ? c->ret_floor : 0;
+    DragoonRetHook popped[DRAGOON_RET_HOOKS_MAX];
+    u32 n = 0;
+    while (c->x[30] == DRAGOON_HOOK_RETURN && c->ret_depth > floor && c->ret_hooks[c->ret_depth - 1].sp == c->sp) {
+        DragoonRetHook h = c->ret_hooks[--c->ret_depth];
+        c->x[30] = h.lr;
+        popped[n++] = h;
+    }
+    if (n) c->called = 0;
+    orig(c);
+    for (u32 i = 0; i < n; i++)
+        if (popped[i].post) popped[i].post(c, popped[i].user);
+}
+
 void dragoon_last(Cpu *c, GuestFn *orig) {
     const u8 *p = (const u8 *)orig;
     if (p - stubs >= 0 && p - stubs < (ptrdiff_t)STUBS * STUB && c->called) {
@@ -862,12 +932,21 @@ void dragoon_last(Cpu *c, GuestFn *orig) {
             return;
         }
     }
-    orig(c);
+    call_orig_with_hooks(c, orig);
 }
 
 void dragoon_wrapped_last(Cpu *c, u64 addr, GuestFn *orig) {
     if (c->called == addr) c->called = GOES_ON;
-    else orig(c);
+    else call_orig_with_hooks(c, orig);
+}
+
+void dragoon_tail_call(Cpu *c, u64 target) {
+    if (c->called) {
+        c->pc = target;
+        c->called = TAIL_CALL;
+        return;
+    }
+    call_orig_with_hooks(c, dragoon_enter(target));
 }
 
 GuestFn *dragoon_wrapper(void (*wrap)(Cpu *, GuestFn *), GuestFn *orig) {
@@ -954,6 +1033,7 @@ _Noreturn void dragoon_exit(unsigned code) {
 static void begin(void *) {
 #ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    one_cache_any();
 #else
     setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
     rt_cores_any();
@@ -1007,6 +1087,7 @@ void dragoon_start(const char *dir) {
     marks_start();
     engine = dragoon_arm64_new(&options, &registers, marks, DRAGOON_CODE, passes_flags, data);
     if (!engine) rt_fatal("Dragoon did not start");
+    dragoon_hook_stop(engine, DRAGOON_HOOK_RETURN, 1);
     ran = dragoon_seen(engine, DRAGOON_CODE, RAN_COUNT);
     snprintf(own_path, sizeof own_path, "%s/ran.bin", dir);
     shipped = read_shipped("dragoon.ran");

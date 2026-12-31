@@ -56,7 +56,7 @@ HLE_WRAP(71036f6400) {
     rt_callsym(c, "_ZNSt3__15mutex6unlockEv", 1, renderer + RENDERER_LOCK);
     c->x[0] = renderer;
     c->x[30] = lr;
-    f_71036f6400_orig(c);
+    WRAPPED_LAST(c, 71036f6400);
 }
 
 /* The audio renderer's Flush. */
@@ -154,13 +154,21 @@ void movie_start(void) {
 
 typedef struct Preroll { u64 player; i64 audio; u32 polls, still; u64 since; } Preroll;
 static _Thread_local Preroll preroll;
+static _Thread_local Preroll preroll_saved[4];
+static _Thread_local u32 preroll_depth;
+
+static void movie_preroll_post(Cpu *c, u64 user) {
+    (void)c; (void)user;
+    if (preroll_depth > 0) preroll = preroll_saved[--preroll_depth];
+    else memset(&preroll, 0, sizeof preroll);
+}
 
 /* signature: 16 words, sha256 653ad22cdc9a960a */
 HLE_WRAP(71036f26f0) {
-    Preroll outer = preroll;   /* (Start does not call itself; kept all the same) */
+    if (preroll_depth < 4) preroll_saved[preroll_depth++] = preroll;
     preroll = (Preroll){c->x[0], -1, 0, 0, rt_now_ns()};
-    f_71036f26f0_orig(c);
-    preroll = outer;
+    dragoon_hook_after(c, movie_preroll_post, 0);
+    WRAPPED_LAST(c, 71036f26f0);
 }
 
 /* From SleepThread (kernel.c): 1 if this sleep is a poll of Start's pre-roll that has nothing

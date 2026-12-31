@@ -18,6 +18,8 @@
 #include "host.h"
 #ifdef __linux__
 #include "linux/cores.h"
+#elif defined(_WIN32)
+#include "one_cache.h"
 #endif
 char rt_romfs_warning[320];   /* (hle_fs.c fills it: unconfirmed game data, for crash reports) */   /* (every platform) */
 #include "clock.h"
@@ -559,7 +561,7 @@ static void framing_dump(Cpu *c) {
         if (fabsf(*own - 16.0f / 9) < 1e-3f) *own = a;
         if (fabsf(c->v[0].f[0] - 16.0f / 9) < 1e-3f) c->v[0].f[0] = a;
     }
-    fdump_orig(c);
+    ORIGINAL_LAST(c, fdump_orig);
 }
 /* The views (wide, zoomed, hybrid): the render camera's matrices are copied for drawing, culling and the HUD
  * by f_7103555140 (dst x0 = the camera + 0x1d0, src x1 = its own); after that copy, that block is moved by the
@@ -647,9 +649,8 @@ static void stage_fit(u64 block) {
     stage_out_k = k; stage_out_dx = dx;
 }
 
-static void wide_copy(Cpu *c) {
-    u64 dst = c->x[0];
-    copy_orig(c);
+static void wide_copy_post(Cpu *c, u64 dst) {
+    (void)c;
     u64 cam = render_camera();
     /* Training's camera is orthographic (+0x150 = 1; its box at +0x140: left, right, top, bottom), and the
      * game builds that projection (+0x290, inverse +0x2d0) from the box, 16:9 whatever +0x164 says: the
@@ -697,6 +698,10 @@ static void wide_copy(Cpu *c) {
     wide_applied.on = 0;   /* (the copy wrote fresh values: nothing of the last frame to put back) */
     wide_apply(dst, wide_now);
 }
+static void wide_copy(Cpu *c) {
+    dragoon_hook_after(c, wide_copy_post, c->x[0]);
+    ORIGINAL_LAST(c, copy_orig);
+}
 /* The zoomed view: a shadow camera. The game camera's update
  * (f_71004fdc10, x0 the camera) frames with f_71004fe4f0 (goal into the block at +0x70: look now +0x0,
  * goal +0x10, position now +0x20, goal +0x30) and moves it with f_71004fec80 (x3 = +0x110). Right after
@@ -718,7 +723,7 @@ static void rec_call(CallRec *r, Cpu *c, GuestFn *orig) {
         memcpy(r->x1buf, G2H(c->x[1]), sizeof r->x1buf);
         r->valid = 1;
     }
-    orig(c);
+    ORIGINAL_LAST(c, orig);
 }
 static void rec_frame_call(Cpu *c) { rec_call(&rec_frame, c, frame_fn_orig); }
 static void rec_move_call(Cpu *c) { rec_call(&rec_move, c, move_fn_orig); }
@@ -737,12 +742,7 @@ static void replay_call(const CallRec *r, Cpu *base_c, u64 base, u64 blk, u64 x3
 }
 static u64 shadow_cam;
 static int shadow_ready;
-static void shadow_update(Cpu *c) {
-    if (!view_on() || !wide_style_shadow()) { shadow_ready = 0; upd_orig(c); return; }   /* (another view now: the next zoomed one starts afresh) */
-    u64 cam = c->x[0];
-    rec_cam = cam;
-    rec_frame.valid = rec_move.valid = 0;
-    upd_orig(c);
+static void shadow_update_post(Cpu *c, u64 cam) {
     rec_cam = 0;
     if (!in_fight() || !rec_frame.valid || !rec_move.valid) { if (!in_fight()) shadow_ready = 0; return; }
     if (!shadow_ready || cam != shadow_cam) {   /* (a new fight: start from the game's camera) */
@@ -774,6 +774,14 @@ static void shadow_update(Cpu *c) {
     if (d[0] == d[0] && d[1] == d[1] && d[2] == d[2] && fabsf(d[0]) < 2000 && fabsf(d[1]) < 2000 && fabsf(d[2]) < 2000)
         memcpy((void *)wide_goal_offset, d, sizeof d);
 }
+static void shadow_update(Cpu *c) {
+    if (!view_on() || !wide_style_shadow()) { shadow_ready = 0; ORIGINAL_LAST(c, upd_orig); return; }   /* (another view now: the next zoomed one starts afresh) */
+    u64 cam = c->x[0];
+    rec_cam = cam;
+    rec_frame.valid = rec_move.valid = 0;
+    dragoon_hook_after(c, shadow_update_post, cam);
+    ORIGINAL_LAST(c, upd_orig);
+}
 /* (the view as set now: the settings menu changes it during a fight) */
 static int wide_style_shadow(void) { return display_view() == VIEW_ZOOMED; }
 static int wide_style_stage(void) { return display_view() == VIEW_HYBRID; }
@@ -786,11 +794,12 @@ static void framing_hook(Cpu *c) {
     if (dump < 0) dump = getenv("SSBU_DEBUG_FRAMING_DUMP") != NULL;
     if (rec_cam) rec_call(&rec_frame, c, frame_fn_orig);
     else if (dump) framing_dump(c);
-    else frame_fn_orig(c);
+    else ORIGINAL_LAST(c, frame_fn_orig);
 }
 
 static GuestFn *prep_orig;
-static void wide_prep(Cpu *c) { prep_orig(c); wide_restore(); }
+static void wide_prep_post(Cpu *c, u64 user) { (void)c; (void)user; wide_restore(); }
+static void wide_prep(Cpu *c) { dragoon_hook_after(c, wide_prep_post, 0); ORIGINAL_LAST(c, prep_orig); }
 
 static void hook_framing_dump(void) {
     u64 orig = rt_hook_function(0x71004fe4f0ull, rt_native(framing_dump, "framing dump"));
@@ -864,9 +873,23 @@ static u64 render_camera(void) {
     return *P(u64, a + 0xd8) ? *P(u64, a + 0xe0) : 0x7105334060ull;
 }
 volatile LONG hud_calls[12];   /* (SSBU_DEBUG_CAM_TRACE: calls of each HUD world-to-screen function) */
+static struct { volatile LONG used; u64 cam; float view_t[3], p0, i0; int view_here, wide_here, swap, dec_depth; } hud_pool[16];
+static void hud_call_post(Cpu *c, u64 slot) {
+    (void)c;
+    u64 cam = hud_pool[slot].cam;
+    float view_t[3], p0 = hud_pool[slot].p0, i0 = hud_pool[slot].i0;
+    memcpy(view_t, hud_pool[slot].view_t, sizeof view_t);
+    int view_here = hud_pool[slot].view_here, wide_here = hud_pool[slot].wide_here;
+    int swap = hud_pool[slot].swap, dec_depth = hud_pool[slot].dec_depth;
+    __atomic_store_n(&hud_pool[slot].used, 0, __ATOMIC_RELEASE);
+    if (view_here) memcpy(G2W(cam + 48, 12), view_t, 12);
+    if (wide_here) wide_restore();
+    if (swap) { *PW(float, cam + 0x290) = p0; *PW(float, cam + 0x2d0) = i0; }
+    if (dec_depth) InterlockedDecrement(&hud_depth);
+}
 static void hud_call(int k, Cpu *c) {
     InterlockedIncrement(&hud_calls[k]);
-    if (!aspect_native()) { hud_orig[k](c); return; }   /* (16:9: the game's own, untouched) */
+    if (!aspect_native()) { ORIGINAL_LAST(c, hud_orig[k]); return; }   /* (16:9: the game's own, untouched) */
     u64 cam = render_camera();
     int wide_here = 0;   /* (the views: the HUD places things where the picture shows them) */
     if (cam && copy_orig && !wide_applied.on && in_fight() && (wide_now[0] != 0 || wide_now[1] != 0 || wide_now[2] != 0 || shadow_k != 1)) {
@@ -901,14 +924,26 @@ static void hud_call(int k, Cpu *c) {
         float built = p[5] / p[0];
         if (built > 1.7f && built < 3.7f) wide = built / (16.0f / 9);
     }
-    int swap = p && *P(float, cam + 0x168) == 1080.0f && InterlockedIncrement(&hud_depth) == 1;   /* (outermost only) */
+    int dec_depth = p && *P(float, cam + 0x168) == 1080.0f;
+    int swap = dec_depth && InterlockedIncrement(&hud_depth) == 1;   /* (outermost only) */
     float p0 = 0, i0 = 0;
     if (swap) { p0 = p[0]; i0 = inv[0]; *PW(float, cam + 0x290) = p0 * wide; *PW(float, cam + 0x2d0) = i0 / wide; }
+    for (u64 s = 0; s < 16; s++) {
+        if (!__atomic_exchange_n(&hud_pool[s].used, 1, __ATOMIC_ACQ_REL)) {
+            hud_pool[s].cam = cam; memcpy(hud_pool[s].view_t, view_t, sizeof view_t);
+            hud_pool[s].p0 = p0; hud_pool[s].i0 = i0;
+            hud_pool[s].view_here = view_here; hud_pool[s].wide_here = wide_here;
+            hud_pool[s].swap = swap; hud_pool[s].dec_depth = dec_depth;
+            dragoon_hook_after(c, hud_call_post, s);
+            ORIGINAL_LAST(c, hud_orig[k]);
+            return;
+        }
+    }
     hud_orig[k](c);
     if (view_here) memcpy(G2W(cam + 48, 12), view_t, 12);
     if (wide_here) wide_restore();
     if (swap) { *PW(float, cam + 0x290) = p0; *PW(float, cam + 0x2d0) = i0; }
-    if (p && *P(float, cam + 0x168) == 1080.0f) InterlockedDecrement(&hud_depth);
+    if (dec_depth) InterlockedDecrement(&hud_depth);
 }
 #define HUDW(k) static void hud_w##k(Cpu *c) { hud_call(k, c); }
 HUDW(0) HUDW(1) HUDW(2) HUDW(3) HUDW(4) HUDW(5) HUDW(6) HUDW(7) HUDW(8) HUDW(9) HUDW(10) HUDW(11)
@@ -993,6 +1028,30 @@ static void pane_calc(Cpu *c) {
     }
     ORIGINAL_LAST(c, pane_calc_orig);
 }
+static struct { volatile LONG used; u64 pane; float x0, sx0; int has_x, has_sx; } pane_pool[32];
+static void pane_place_post(Cpu *c, u64 slot) {
+    (void)c;
+    u64 pane = pane_pool[slot].pane;
+    float x0 = pane_pool[slot].x0, sx0 = pane_pool[slot].sx0;
+    int has_x = pane_pool[slot].has_x, has_sx = pane_pool[slot].has_sx;
+    __atomic_store_n(&pane_pool[slot].used, 0, __ATOMIC_RELEASE);
+    if (has_x) *PW(float, pane + 0x30) = x0;
+    if (has_sx) *PW(float, pane + 0x48) = sx0;
+}
+static void pane_place_tail(Cpu *c, u64 pane, int has_x, float x0, int has_sx, float sx0) {
+    for (u64 s = 0; s < 32; s++) {
+        if (!__atomic_exchange_n(&pane_pool[s].used, 1, __ATOMIC_ACQ_REL)) {
+            pane_pool[s].pane = pane; pane_pool[s].x0 = x0; pane_pool[s].sx0 = sx0;
+            pane_pool[s].has_x = has_x; pane_pool[s].has_sx = has_sx;
+            dragoon_hook_after(c, pane_place_post, s);
+            ORIGINAL_LAST(c, pane_place_orig);
+            return;
+        }
+    }
+    pane_place_orig(c);
+    if (has_x) *PW(float, pane + 0x30) = x0;
+    if (has_sx) *PW(float, pane + 0x48) = sx0;
+}
 static void pane_place(Cpu *c) {
     u64 pane = c->x[0], parent = *P(u64, pane + 0x18);
     float *x = NULL, x0 = 0, *sx = NULL, sx0 = 0, g = display_aspect() / (16.0f / 9);
@@ -1013,9 +1072,7 @@ static void pane_place(Cpu *c) {
         else if (where == TIMER_LEFT) *x = x0 + (-half + (960 - r0)) - l0;
         else *x = x0 + 960 * (gw - 1);
         (void)w;
-        pane_place_orig(c);
-        *PW(float, pane + 0x30) = x0;
-        if (sx) *PW(float, pane + 0x48) = sx0;
+        pane_place_tail(c, pane, 1, x0, sx != NULL, sx0);
         return;
     }
     if (*P(u64, 0x71052b8f00ull) && !hud_over && !strcmp(name, "edge_y")) {
@@ -1127,9 +1184,7 @@ static void pane_place(Cpu *c) {
                    *P(u8, pane + 0x58) & 1, *P(u8, pane + 0x59), *P(u8, pane + 0x5b) & 3, *P(float, pane + 0x30), *P(float, pane + 0x34), *P(float, pane + 0x50), *P(float, pane + 0x54), *P(float, pane + 0x48));
     }
     if (!x && !sx) { ORIGINAL_LAST(c, pane_place_orig); return; }
-    pane_place_orig(c);
-    if (x) *PW(float, pane + 0x30) = x0;
-    if (sx) *PW(float, pane + 0x48) = sx0;
+    pane_place_tail(c, pane, x != NULL, x0, sx != NULL, sx0);
 }
 static void hook_hud_anchors(void) {
     u64 orig = rt_hook_function(0x71000589a0ull, rt_native(pane_place, "ultrawide HUD anchors"));
@@ -2110,8 +2165,10 @@ const char *rt_symbol_at(u64 addr, const char *prefix) {   /* (every export look
 /* Functions the loader wraps so that progress through start-up is visible. */
 static u64 real_startup, real_main;
 void zstd_native_install(void);   /* (hle_zstd.c: SSBU_ZSTD_NATIVE, before any game code runs) */
-static void wrap_startup(Cpu *c) { zstd_native_install(); phase = "nninitStartup"; printf("[boot] nninitStartup\n"); fflush(stdout); rt_call(c, real_startup); phase = "start-up after nninitStartup"; }
-static void wrap_main(Cpu *c) { phase = "nnMain"; printf("[boot] nnMain entered\n"); fflush(stdout); rt_call(c, real_main); printf("[boot] nnMain returned\n"); }
+static void wrap_startup_post(Cpu *c, u64 user) { (void)c; (void)user; phase = "start-up after nninitStartup"; }
+static void wrap_startup(Cpu *c) { zstd_native_install(); phase = "nninitStartup"; printf("[boot] nninitStartup\n"); fflush(stdout); dragoon_hook_after(c, wrap_startup_post, 0); dragoon_tail_call(c, real_startup); }
+static void wrap_main_post(Cpu *c, u64 user) { (void)c; (void)user; printf("[boot] nnMain returned\n"); }
+static void wrap_main(Cpu *c) { phase = "nnMain"; printf("[boot] nnMain entered\n"); fflush(stdout); dragoon_hook_after(c, wrap_main_post, 0); dragoon_tail_call(c, real_main); }
 
 static u64 resolve(const char *name, int weak) {
     struct Sym *s = sym_slot(name);
@@ -3049,6 +3106,8 @@ int main(int argc, char **argv) {
     display_dpi_aware();
 #ifdef __linux__
     rt_cores_start();   /* (before the first thread) */
+#elif defined(_WIN32)
+    one_cache_hold();   /* (before the first thread) */
 #endif
 #ifdef _WIN32
     _setmaxstdio(2048);   /* (fopen's files open at once: 512 without this, mods and logs included) */

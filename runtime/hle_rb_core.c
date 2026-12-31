@@ -88,6 +88,7 @@ int rb_fight_counts(long long *frame, long long *rollbacks) { *frame = 0; *rollb
 #include <math.h>
 
 #include "host.h"
+#include "one_cache.h"
 #include "frame_hooks.h"
 #include "fp_mode.h"
 #include "kernel_watch.h"   /* (kernel_rb_switch) */
@@ -311,6 +312,7 @@ static void summary(const char *why) {
     S.sp_same = S.sp_other = 0; S.sp_lo = S.sp_hi = S.sp_ref;
     S.quiet = S.not_quiet = 0; S.nq = 0; S.alive_max = S.sleeping_max = S.fib_run_max = 0;
     S.fib_live_lo = ~0u; S.fib_live_hi = 0; S.nb = 0; S.gap_lo = 1e9; S.gap_hi = 0; S.gap_sum = 0; S.ngap = 0; S.win = 0;
+    one_cache_review();
 }
 
 static void note_busy(u64 id) {
@@ -6117,18 +6119,23 @@ int rb_skipf(Cpu *c, int which) {
     skipf_n[which]++;
     return 1;
 }
+static double gc_step_t0;
+static void rb_gc_step_post(Cpu *c, u64 again) {
+    (void)c;
+    double d = now_ms() - gc_step_t0;
+    gc_ms[again] += d; gc_n[again]++;
+    if (!again) gc_frame_ms += d;
+}
 void rb_gc_step(Cpu *c, GuestFn *orig) {
-    if (!rb_on || !S.in_fight || c->thread != rb_main_kthread || c->x[30] != 0x71037480c0ull) { orig(c); return; }
+    if (!rb_on || !S.in_fight || c->thread != rb_main_kthread || c->x[30] != 0x71037480c0ull) { dragoon_wrapped_last(c, 0x71038fec40ull, orig); return; }
     if (gc_rerun < 0) { const char *e = getenv("SSBU_RB_GC_RERUN"); gc_rerun = e && *e && *e != '0'; }   /* (none by default since v0.5.0, round 7; 1: as before) */
     int again = rb_fast > 0;
     if (again && !gc_rerun) { gc_skipped++; c->x[20] = 0; return; }
     if (gc_catch < 0) { const char *e = getenv("SSBU_RB_GC_CATCH"), *m = getenv("SSBU_RB_GC_MS"); gc_catch = e && *e && *e != '0'; gc_cap_ms = m && atof(m) > 0 ? atof(m) : 0; }
     if (!again && ((!gc_catch && gc_catch_tick) || (gc_cap_ms > 0 && gc_frame_ms >= gc_cap_ms))) { gc_skipped++; c->x[20] = 0; return; }
-    double t0 = now_ms();
-    orig(c);
-    double d = now_ms() - t0;
-    gc_ms[again] += d; gc_n[again]++;
-    if (!again) gc_frame_ms += d;
+    gc_step_t0 = now_ms();
+    dragoon_hook_after(c, rb_gc_step_post, (u64)again);
+    dragoon_wrapped_last(c, 0x71038fec40ull, orig);
 }
 static void gc_skipf_summary(void) {
     fprintf(stderr, "[rb] Lua collector in the main loop: %lld steps in real frames (%.1f ms), %lld in frames run again (%.1f ms), %lld left out; "
@@ -6193,20 +6200,26 @@ static void tree_report(void) {
                 (unsigned long long)v[i].vt, v[i].dmin, v[i].excl[1], tot[1] ? 100 * v[i].excl[1] / tot[1] : 0, v[i].incl[1], v[i].n[1], v[i].excl[0], v[i].n[0]);
     free(v);
 }
+static struct { u64 vt; int kd; double t0; } tree_frame[256];
+static void rb_tree_node_post(Cpu *c, u64 d) {
+    (void)c;
+    double dt = now_ms() - tree_frame[d].t0;
+    tree_depth = (int)d;
+    TreeE *e = tree_slot(tree_frame[d].vt ? tree_frame[d].vt : 1);
+    int kd = tree_frame[d].kd;
+    if (e) { e->n[kd]++; e->incl[kd] += dt; e->excl[kd] += dt - tree_child[d + 1]; if ((int)d < e->dmin) e->dmin = (int)d; }
+    tree_child[d] += dt;
+}
 void rb_tree_node(Cpu *c, GuestFn *orig) {   /* (hle_rb_wraps.c, the wrap of FUN 0x7103725030) */
-    if (!rb_on) { orig(c); return; }
+    if (!rb_on) { dragoon_wrapped_last(c, 0x7103725030ull, orig); return; }
     if (tree_on < 0) { const char *e = getenv("SSBU_RB_TREE"); tree_on = e && *e == '1'; }
-    if (tree_on != 1 || !S.in_fight || c->thread != rb_main_kthread || tree_depth >= 255) { orig(c); return; }
+    if (tree_on != 1 || !S.in_fight || c->thread != rb_main_kthread || tree_depth >= 255) { dragoon_wrapped_last(c, 0x7103725030ull, orig); return; }
     u64 node = c->x[0], vt = node ? ld64(node) : 0;
     int kd = rb_fast > 0, d = tree_depth;
     tree_child[d + 1] = 0; tree_depth++;
-    double t0 = now_ms();
-    orig(c);
-    double dt = now_ms() - t0;
-    tree_depth--;
-    TreeE *e = tree_slot(vt ? vt : 1);
-    if (e) { e->n[kd]++; e->incl[kd] += dt; e->excl[kd] += dt - tree_child[d + 1]; if (d < e->dmin) e->dmin = d; }
-    tree_child[d] += dt;
+    tree_frame[d].vt = vt; tree_frame[d].kd = kd; tree_frame[d].t0 = now_ms();
+    dragoon_hook_after(c, rb_tree_node_post, (u64)d);
+    dragoon_wrapped_last(c, 0x7103725030ull, orig);
 }
 
 /* ---- M5: who draws from the script random generators at a fight's start ----------------------
@@ -6222,17 +6235,37 @@ static void rand_log(Cpu *c, const char *fn, u64 hash, u64 lr, const u32 *before
             (unsigned long long)lr, moved, ld32(LOGIC_FRAME), S.frames, rb_fast > 0 ? " (re-run)" : "");
     (void)c;
 }
+static struct { volatile LONG used; int which; u64 hash, lr; u32 before[9]; } rand_pool[16];
+static void rb_rand_draw_post(Cpu *c, u64 slot) {
+    int which = rand_pool[slot].which;
+    u64 hash = rand_pool[slot].hash, lr = rand_pool[slot].lr;
+    u32 before[9]; memcpy(before, rand_pool[slot].before, sizeof before);
+    __atomic_store_n(&rand_pool[slot].used, 0, __ATOMIC_RELEASE);
+    rand_log(c, which & 1 ? "randf" : "rand", hash, lr, before);
+}
 void rb_rand_draw(Cpu *c, GuestFn *orig, int which) {   /* (hle_rb_wraps.c: 0 rand, 1 randf) */
     static int logged[2];
-    if (!rb_on) { orig(c); return; }
+    const u64 addr = (which & 1) ? 0x71022756c0ull : 0x7102275320ull;
+    if (!rb_on) { dragoon_wrapped_last(c, addr, orig); return; }
     int log = net_mode >= 1 && S.in_fight && S.frames <= 300 && logged[which & 1] < 60;
-    if (log) logged[which & 1]++;
+    if (!log) { dragoon_wrapped_last(c, addr, orig); return; }
+    logged[which & 1]++;
     u64 hash = c->x[0] & 0xFFFFFFFFFFull, lr = c->x[30];
+    u64 rb = rng_base();
+    for (u64 i = 0; i < 16; i++) {
+        if (!__atomic_exchange_n(&rand_pool[i].used, 1, __ATOMIC_ACQ_REL)) {
+            rand_pool[i].which = which; rand_pool[i].hash = hash; rand_pool[i].lr = lr;
+            memset(rand_pool[i].before, 0, sizeof rand_pool[i].before);
+            for (int q = 0; q < 9 && rb; q++) rand_pool[i].before[q] = ld32(rb + 20ull * q + 16);
+            dragoon_hook_after(c, rb_rand_draw_post, i);
+            dragoon_wrapped_last(c, addr, orig);
+            return;
+        }
+    }
     u32 before[9] = {0};
-    u64 rb = log ? rng_base() : 0;
     for (int q = 0; q < 9 && rb; q++) before[q] = ld32(rb + 20ull * q + 16);
     orig(c);
-    if (log) rand_log(c, which & 1 ? "randf" : "rand", hash, lr, before);
+    rand_log(c, which & 1 ? "randf" : "rand", hash, lr, before);
 }
 
 /* M5: the player record builder (13.0.5 0x71017880c0, 13.0.4 0x7101788260: ssbu-recomp PR #116's
@@ -7026,7 +7059,7 @@ static void quit_errq_hook(Cpu *c) {
     }
     {   static LONG n; if (InterlockedIncrement(&n) <= 20) fprintf(stderr, "[rb] the game queues a network error: code %d, w2 %u, w3 %u, from main+%#llx%s\n", code,
                                                                 (unsigned)(c->x[2] & 0xff), (unsigned)(c->x[3] & 0xff), (unsigned long long)(lr - 0x7100000000ull), from_end ? " (its fight netcode's end)" : ""); }
-    quit_errq_orig(c);
+    ORIGINAL_LAST(c, quit_errq_orig);
 }
 static void quit_errq_install(void) {   /* (once, at the first online match's set-up: before any fight's end) */
     static LONG done;
@@ -7587,44 +7620,58 @@ static void record_before_steps(Cpu *c) {
 }
 
 /* FUN 0x7103549720: kicks the task workers (see the top of this file). */
-/* (hle_rb_wraps.c's wrap of it calls this. Never inlined: the frame below is this function's own,
- * the same every frame, reached through the same calls.) */
-__attribute__((noinline)) void rb_job_kick(Cpu *c, GuestFn *orig) {
-    if (!rb_on) { orig(c); return; }
-    u64 lr = c->x[30];
-    if (!kick_skipped(lr)) orig(c);
-    if (rb_on && lr == SAFE_POINT) {
-        uintptr_t frame = (uintptr_t)__builtin_frame_address(0);
-        rb_main_kthread = c->thread;
-        {   /* the frame now ending: safe point -> poll -> frame end -> frame end's return -> here */
-            double now = now_ms();
-            if (rb_fast > 0 && fp_out && seg_poll > fp_out && seg_fe_in > seg_poll && seg_fe_out >= seg_fe_in) {
-                seg_sum[0] += seg_poll - fp_out; seg_sum[1] += seg_fe_in - seg_poll;
-                seg_sum[2] += seg_fe_out - seg_fe_in; seg_sum[3] += now - seg_fe_out; seg_n++;
-            }
-            seg_poll = 0;
+/* Runs as a return-trampoline post-hook (dragoon_hook_after) from go_on so the frame below is
+ * identical on every safe point (whether the kick ran or was skipped) and host depth stays 0. */
+void same_pass_safe_point(void);
+__attribute__((noinline)) static void rb_safe_point_after(Cpu *c, u64 user) {
+    (void)user;
+    uintptr_t frame = (uintptr_t)__builtin_frame_address(0);
+    rb_main_kthread = c->thread;
+    {   /* the frame now ending: safe point -> poll -> frame end -> frame end's return -> here */
+        double now = now_ms();
+        if (rb_fast > 0 && fp_out && seg_poll > fp_out && seg_fe_in > seg_poll && seg_fe_out >= seg_fe_in) {
+            seg_sum[0] += seg_poll - fp_out; seg_sum[1] += seg_fe_in - seg_poll;
+            seg_sum[2] += seg_fe_out - seg_fe_in; seg_sum[3] += now - seg_fe_out; seg_n++;
         }
-        fp_in = now_ms(); fp_fast = rb_fast > 0 ? (rb_fast > 1 ? 1 : 2) : 0; fp_loaded = 0;
-        double game = fp_out ? fp_in - fp_out : 0;
-        safe_point(c, frame);
-        double census = fp_census_last;
-        /* (net mode: from a match set-up, the entrance and countdown too: on real time there, the two PCs
-         * began the fight with the fighters at different points of their entrances (twopc2-5)) */
-        if (clock_on) rb_clock_frame(S.in_fight || (net_countdown && net_early_on()), rt_now_ns());
-        savestates(c, frame);
-        if (S.in_fight && !S.idle) { void gpu_queue_round(void); gpu_queue_round(); }
-        /* (after a load this runs in the save's frame: the statics, not the locals of then, are now's) */
-        double out = now_ms();
-        if (fp_fast && !fp_loaded) {
-            int k = fp_fast - 1;
-            fp_n[k]++;
-            fp_sum[k][0] += game; fp_sum[k][1] += census;
-            fp_sum[k][2] += rb_save_ms[0]; fp_sum[k][3] += rb_save_ms[1]; fp_sum[k][4] += rb_save_ms[2] - rb_save_ms[0] - rb_save_ms[1];
-            fp_sum[k][5] += out - fp_in - census - rb_save_ms[2] - fp_hash_last;
-            fp_sum[k][6] += fp_hash_last;
-        }
-        fp_out = out;
+        seg_poll = 0;
     }
+    fp_in = now_ms(); fp_fast = rb_fast > 0 ? (rb_fast > 1 ? 1 : 2) : 0; fp_loaded = 0;
+    double game = fp_out ? fp_in - fp_out : 0;
+    safe_point(c, frame);
+    double census = fp_census_last;
+    /* (net mode: from a match set-up, the entrance and countdown too: on real time there, the two PCs
+     * began the fight with the fighters at different points of their entrances (twopc2-5)) */
+    if (clock_on) rb_clock_frame(S.in_fight || (net_countdown && net_early_on()), rt_now_ns());
+    savestates(c, frame);
+    if (S.in_fight && !S.idle) { void gpu_queue_round(void); gpu_queue_round(); }
+    /* (after a load this runs in the save's frame: the statics, not the locals of then, are now's) */
+    double out = now_ms();
+    if (fp_fast && !fp_loaded) {
+        int k = fp_fast - 1;
+        fp_n[k]++;
+        fp_sum[k][0] += game; fp_sum[k][1] += census;
+        fp_sum[k][2] += rb_save_ms[0]; fp_sum[k][3] += rb_save_ms[1]; fp_sum[k][4] += rb_save_ms[2] - rb_save_ms[0] - rb_save_ms[1];
+        fp_sum[k][5] += out - fp_in - census - rb_save_ms[2] - fp_hash_last;
+        fp_sum[k][6] += fp_hash_last;
+    }
+    fp_out = out;
+    same_pass_safe_point();   /* (after a load this is the save's pass) */
+}
+
+void rb_job_kick(Cpu *c, GuestFn *orig) {
+    if (!rb_on) { if (orig) dragoon_wrapped_last(c, 0x7103549720ull, orig); else c->x[0] = 0; return; }
+    u64 lr = c->x[30];
+    int is_sp = (lr == SAFE_POINT);
+    int skip = kick_skipped(lr);
+    if (is_sp) {
+        dragoon_hook_after(c, rb_safe_point_after, 0);
+        if (skip) return;
+        if (!orig) { c->x[0] = 0; return; }
+        dragoon_wrapped_last(c, 0x7103549720ull, orig);
+        return;
+    }
+    if (!skip && orig) dragoon_wrapped_last(c, 0x7103549720ull, orig);
+    else if (!orig) c->x[0] = 0;
 }
 
 /* Nothing in this fight needs the savestates: no net mode, no test mode, and SSBU_RB not asked for by hand. */

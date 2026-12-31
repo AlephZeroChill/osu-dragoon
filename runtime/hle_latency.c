@@ -40,16 +40,24 @@ static int frame_index_shift(void) {
  * buffer queued beside it, the two must keep one offset for good (buffers handed out in turn: ipc_vi.c vi_last_dq) */
 volatile int lat_draw_entry = -1;
 
+static struct { u64 ring; u32 count, shifted; } lat_idx_saved;
+static void lat_idx_post(Cpu *c, u64 user) {
+    (void)c; (void)user;
+    if (ld32(lat_idx_saved.ring + 0x30) == lat_idx_saved.shifted) st32(lat_idx_saved.ring + 0x30, lat_idx_saved.count);
+}
+
 /* signature: 16 words, sha256 e5a536ff7e787dcd */
 HLE_WRAP(710386b0c0) {
     int shift = frame_index_shift();
     u64 ring = shift ? ld64(c->x[0] + 0xa0) : 0;
-    if (!ring) { f_710386b0c0_orig(c); return; }
+    if (!ring) { WRAPPED_LAST(c, 710386b0c0); return; }
     u32 count = ld32(ring + 0x30);
+    u32 shifted = count + 3 - (u32)shift;
     lat_draw_entry = (int)((count + 2 - (u32)shift) % 3);
-    st32(ring + 0x30, count + 3 - (u32)shift);   /* ((count + 3 - shift + 2) % 3 = (count + 2 - shift) % 3) */
-    f_710386b0c0_orig(c);
-    if (ld32(ring + 0x30) == count + 3 - (u32)shift) st32(ring + 0x30, count);
+    st32(ring + 0x30, shifted);   /* ((count + 3 - shift + 2) % 3 = (count + 2 - shift) % 3) */
+    lat_idx_saved.ring = ring; lat_idx_saved.count = count; lat_idx_saved.shifted = shifted;
+    dragoon_hook_after(c, lat_idx_post, 0);
+    WRAPPED_LAST(c, 710386b0c0);
 }
 
 /* ---- Each picture recorded after its pass's logic frame (on; SSBU_DRAW_LATE=0 turns it off) ---------------------
@@ -447,23 +455,47 @@ void same_pass_safe_point(void) {
     same_pass_next(&same, game_fight_on() && rt_refresh_mult <= 1 && !same_pass_rests(&same, now / 1000000));
     same_frame_began = now;
 }
+static struct { u64 sets, x1, began; SamePick p; int second; } same_saved;
+static void same_pass_post_final(Cpu *c, u64 user) {
+    (void)c; (void)user;
+    if (same.now || !same_saved.p.drawn) vi_picture_given(same_saved.p.drawn);
+    if (!same.now || rb_fast > 0 || display_speed() != 1) return;
+    u64 now = rt_now_ns();
+    if (now - same_frame_began > 16666667ull && now - same_saved.began > 500000ull && same_pass_late(&same, now / 1000000) && ++same_rests <= 5)
+        fprintf(stderr, "[latency] SSBU_SAME_PASS: frames take too long, pictures are drawn a pass later for %d s\n", SAME_REST_MS / 1000);
+}
+static void same_pass_post_first(Cpu *c, u64 user) {
+    (void)user;
+    c->x[0] = same_saved.sets; c->x[1] = same_saved.x1;
+    rb_guest_writing(G2W(same_saved.sets + SETS_CHOSEN, 8), 8);
+    st64(same_saved.sets + SETS_CHOSEN, (u64)same_saved.p.newest);
+    same_saved.second = 1;
+    c->pc = 0x710384fa10ull;   /* (re-enter wrapper at depth 0 for the second call) */
+}
 /* signature: 16 words, sha256 237d4d9426ba1130 */
 HLE_WRAP(710384fa10) {
-    if (c->x[30] != 0x7103749b7cull || !same_on()) { f_710384fa10_orig(c); return; }
+    if (same_saved.second) {
+        same_saved.second = 0;
+        dragoon_hook_after(c, same_pass_post_final, 0);
+        WRAPPED_LAST(c, 710384fa10);
+        return;
+    }
+    if (c->x[30] != 0x7103749b7cull || !same_on()) { WRAPPED_LAST(c, 710384fa10); return; }
     const u64 sets = c->x[0], x1 = c->x[1], began = rt_now_ns();
     const u64 lists[2] = {ld64(sets + SETS_LISTS), ld64(sets + SETS_SIZE + SETS_LISTS)};
     SamePick p = same_pass_pick(&same, game_fight_on(), ld8(sets + SETS_CHOSEN_ANY) != 0, (int)(ld64(sets + SETS_CHOSEN) & 1),
                                 ld8(sets + SETS_RECORDED) != 0, (int)(ld64(sets + SETS_TO_RECORD) & 1), lists);
     if (same.now || !p.drawn) vi_picture_giving();
+    same_saved.sets = sets; same_saved.x1 = x1; same_saved.began = began; same_saved.p = p;
+    if (same.now && p.older_first) {
+        dragoon_hook_after(c, same_pass_post_first, 0);
+        WRAPPED_LAST(c, 710384fa10);
+        return;
+    }
     if (same.now) {
-        if (p.older_first) { f_710384fa10_orig(c); c->x[0] = sets; c->x[1] = x1; }
         rb_guest_writing(G2W(sets + SETS_CHOSEN, 8), 8);
         st64(sets + SETS_CHOSEN, (u64)p.newest);
     }
-    f_710384fa10_orig(c);
-    if (same.now || !p.drawn) vi_picture_given(p.drawn);
-    if (!same.now || rb_fast > 0 || display_speed() != 1) return;
-    u64 now = rt_now_ns();
-    if (now - same_frame_began > 16666667ull && now - began > 500000ull && same_pass_late(&same, now / 1000000) && ++same_rests <= 5)
-        fprintf(stderr, "[latency] SSBU_SAME_PASS: frames take too long, pictures are drawn a pass later for %d s\n", SAME_REST_MS / 1000);
+    dragoon_hook_after(c, same_pass_post_final, 0);
+    WRAPPED_LAST(c, 710384fa10);
 }

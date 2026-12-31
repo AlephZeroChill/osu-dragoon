@@ -38,6 +38,10 @@ GuestFn *dragoon_enter(u64 addr);
 GuestFn *dragoon_original(u64 addr);
 /* orig(c) as the last thing that a native function does: the run that called it goes on with the game's own code. */
 void dragoon_last(Cpu *c, GuestFn *orig);
+/* Tail-jump to guest address `target` at host stack depth 0 (for rt_wrap_symbol / rt_hook_function wrappers). */
+void dragoon_tail_call(Cpu *c, u64 target);
+/* Return-trampoline post-hook: run `post(c, user)` when the wrapped guest function returns, keeping host stack depth 0. */
+void dragoon_hook_after(Cpu *c, void (*post)(Cpu *c, u64 user), u64 user);
 /* Before dragoon_watch: this native function runs no guest code but with dragoon_last, does not wait and always comes back.
  * Compiled code then calls it directly. */
 void dragoon_leaf(GuestFn *fn);

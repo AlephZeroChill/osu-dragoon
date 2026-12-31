@@ -47,7 +47,16 @@ typedef union V128 {
     f32 f[4]; f64 g[2];
 } V128;
 
-typedef struct Cpu {
+typedef struct Cpu Cpu;
+typedef struct DragoonRetHook {
+    u64 lr;
+    u64 sp;
+    void (*post)(Cpu *c, u64 user);
+    u64 user;
+} DragoonRetHook;
+#define DRAGOON_RET_HOOKS_MAX 16
+
+struct Cpu {
     u64 x[31];
     u64 sp;
     _Alignas(16) V128 v[32];
@@ -55,7 +64,7 @@ typedef struct Cpu {
     u64 tpidr;     /* TPIDR_EL0: free for the guest's use */
     u64 tpidrro;   /* TPIDRRO_EL0: address of the thread's thread-local region */
     void *thread;  /* the native kernel's object for the thread running on this context */
-    /* What Dragoon and runtime/linux/dragoon.cpp keep besides. All zero is a new context. */
+    /* What Dragoon and runtime/dragoon.cpp keep besides. All zero is a new context. */
     u8 flags[4];   /* N, Z, C, V */
     _Alignas(8) u8 limit[7];   /* the engine's own; `stop` has to follow it */
     u8 stop;
@@ -66,7 +75,9 @@ typedef struct Cpu {
     u64 back, bottom;   /* the innermost run's return address, and the stack pointer it returns with */
     u64 called;    /* the function in whose place a native one runs now, if nothing is between them (dragoon_last) */
     u32 depth;     /* how many runs there are, one inside a native function of another */
-} Cpu;
+    u32 ret_depth, ret_floor;
+    DragoonRetHook ret_hooks[DRAGOON_RET_HOOKS_MAX];
+};
 
 typedef void GuestFn(Cpu *);
 

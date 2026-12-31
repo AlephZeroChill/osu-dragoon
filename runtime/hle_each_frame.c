@@ -47,12 +47,49 @@ int frame_hook_count(int point) {
     return l ? l->n : 0;
 }
 
-/* The befores from the outermost in, the game's function, the afters from the innermost out. */
-static void run(const FrameHooks *l, Cpu *c, GuestFn *orig) {
+/* The befores from the outermost in, the game's function, the afters from the innermost out.
+ * Uses return-trampoline post-hooks (dragoon_hook_after) when any after callback is present so
+ * host C stack depth stays 0 across the wrapped call. */
+#define FH_POOL 64
+typedef struct FrameHookCall {
+    volatile LONG used;
+    const FrameHooks *l;
+    u64 args[8];
+} FrameHookCall;
+static FrameHookCall fh_pool[FH_POOL];
+
+static void frame_hook_post(Cpu *c, u64 idx) {
+    const FrameHooks *l = fh_pool[idx].l;
+    u64 args[8];
+    memcpy(args, fh_pool[idx].args, sizeof args);
+    __atomic_store_n(&fh_pool[idx].used, 0, __ATOMIC_RELEASE);
+    for (int i = l->n; i-- > 0;)
+        if (l->hook[i].after) l->hook[i].after(c, args, l->hook[i].ctx);
+}
+
+static void run(const FrameHooks *l, Cpu *c, u64 addr, GuestFn *orig) {
     u64 args[8];
     memcpy(args, c->x, sizeof args);
-    for (int i = 0; i < l->n; i++)
+    int has_after = 0;
+    for (int i = 0; i < l->n; i++) {
         if (l->hook[i].before) l->hook[i].before(c, args, l->hook[i].ctx);
+        if (l->hook[i].after) has_after = 1;
+    }
+    if (!has_after) {
+        if (addr) dragoon_wrapped_last(c, addr, orig);
+        else ORIGINAL_LAST(c, orig);
+        return;
+    }
+    for (u64 i = 0; i < FH_POOL; i++) {
+        if (!__atomic_exchange_n(&fh_pool[i].used, 1, __ATOMIC_ACQ_REL)) {
+            fh_pool[i].l = l;
+            memcpy(fh_pool[i].args, args, sizeof args);
+            dragoon_hook_after(c, frame_hook_post, i);
+            if (addr) dragoon_wrapped_last(c, addr, orig);
+            else ORIGINAL_LAST(c, orig);
+            return;
+        }
+    }
     orig(c);
     for (int i = l->n; i-- > 0;)
         if (l->hook[i].after) l->hook[i].after(c, args, l->hook[i].ctx);
@@ -63,8 +100,8 @@ static void run(const FrameHooks *l, Cpu *c, GuestFn *orig) {
  * its exported name, as lua2cpp_common lies where each install puts it. */
 HLE_WRAP_EXPORT(_ZN7lua2cpp16L2CFighterCommon31sys_line_system_control_fighterEv) {
     const FrameHooks *l = __atomic_load_n(&in_use[FRAME_HOOK_LINE], __ATOMIC_ACQUIRE);
-    if (!l) { orig(c); return; }
-    run(l, c, orig);
+    if (!l) { ORIGINAL_LAST(c, orig); return; }
+    run(l, c, 0, orig);
 }
 
 /* The frame end of the graphics module (FRAME_END in game_addr.h): it compares the game's refresh
@@ -73,8 +110,8 @@ HLE_WRAP_EXPORT(_ZN7lua2cpp16L2CFighterCommon31sys_line_system_control_fighterEv
  * game then runs that many extra logic frames on the same pad sample. */
 HLE_WRAP(71038701e0) {
     const FrameHooks *l = __atomic_load_n(&in_use[FRAME_HOOK_END], __ATOMIC_ACQUIRE);
-    if (!l) { f_71038701e0_orig(c); return; }
-    run(l, c, f_71038701e0_orig);
+    if (!l) { WRAPPED_LAST(c, 71038701e0); return; }
+    run(l, c, 0x71038701e0ull, f_71038701e0_orig);
 }
 
 /* The player record builder (PLAYER_RECORD_BUILDER in game_addr.h): one player's choice on the
@@ -83,6 +120,6 @@ HLE_WRAP(71038701e0) {
  * controls screen's test fight). */
 HLE_WRAP(71017880c0) {
     const FrameHooks *l = __atomic_load_n(&in_use[FRAME_HOOK_RECORD], __ATOMIC_ACQUIRE);
-    if (!l) { f_71017880c0_orig(c); return; }
-    run(l, c, f_71017880c0_orig);
+    if (!l) { WRAPPED_LAST(c, 71017880c0); return; }
+    run(l, c, 0x71017880c0ull, f_71017880c0_orig);
 }

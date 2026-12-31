@@ -42,10 +42,8 @@ void online_delay_changed(void) { InterlockedIncrement(&delay_gen); }
 int rb_solo_on(void);
 static int delay_forced(void) { return rb_solo_on() ? -1 : online_delay_setting(); }
 
-/* signature: 16 words, sha256 c50efee7642ad370 */
-HLE_WRAP(71016cc940) {
-    u64 self = c->x[0];
-    f_71016cc940_orig(c);
+static void delay_set_post(Cpu *c, u64 self) {
+    (void)c;
     u8 game = ld8(self + 0x41);
     InterlockedExchange(&last_auto, game);
     int want = delay_forced();
@@ -59,6 +57,12 @@ HLE_WRAP(71016cc940) {
         if (want < 0) fprintf(stderr, "[net] online input delay: %u frame%s, the game's choice (auto; call %ld)\n", game, game == 1 ? "" : "s", calls);
         else fprintf(stderr, "[net] online input delay: %d frame%s, the setting (the game chose %u; call %ld)\n", want, want == 1 ? "" : "s", game, calls);
     }
+}
+
+/* signature: 16 words, sha256 c50efee7642ad370 */
+HLE_WRAP(71016cc940) {
+    dragoon_hook_after(c, delay_set_post, c->x[0]);
+    WRAPPED_LAST(c, 71016cc940);
 }
 
 /* Rollback's Online matches (hle_rb_core.c online_setup): every player is a local one on both games, its pads read
@@ -417,16 +421,21 @@ static void penalty_settle(Cpu *c) {
     online_penalty_watch("settled");
 }
 
+static void penalty_check_post(Cpu *c, u64 user) {
+    (void)user;
+    static u64 was = 2;
+    if ((c->x[0] & 1) != was && penalty_log_on())
+        fprintf(stderr, "[net] penalty: the game's ban check says %s (SSBU_NET_PENALTY=game)\n", c->x[0] & 1 ? "BANNED" : "not banned");
+    was = c->x[0] & 1;
+}
+
 /* The ban check: the online manager's penalty (+0xa0) -> 1 banned now. With the ban off, "no" - and the list emptied,
  * for a player whose records came while nothing watched them (the game's own netcode, rollback off). */
 /* signature: 16 words, sha256 48d077dac9b83857 */
 HLE_WRAP(7101705be0) {
     if (penalty_game()) {
-        f_7101705be0_orig(c);
-        static u64 was = 2;
-        if ((c->x[0] & 1) != was && penalty_log_on())
-            fprintf(stderr, "[net] penalty: the game's ban check says %s (SSBU_NET_PENALTY=game)\n", c->x[0] & 1 ? "BANNED" : "not banned");
-        was = c->x[0] & 1;
+        dragoon_hook_after(c, penalty_check_post, 0);
+        WRAPPED_LAST(c, 7101705be0);
         return;
     }
     u64 p = ld64(c->x[0] + 8);
@@ -439,7 +448,7 @@ HLE_WRAP(7101705be0) {
 /* The ban's end (network time; the popup's minutes are it minus now): 0, as for an empty list, with the ban off. */
 /* signature: 16 words, sha256 bceb56e125fe8cf1 */
 HLE_WRAP(7101705d60) {
-    if (penalty_game()) { f_7101705d60_orig(c); return; }
+    if (penalty_game()) { WRAPPED_LAST(c, 7101705d60); return; }
     c->x[0] = 0;
 }
 
@@ -507,6 +516,29 @@ static void penalty_eval_log(const char *where) {
                     "+0x34 %u, +0x38 %u, +0x3c %u; players %02x\n", where, (unsigned long long)(ld64(o) & 0x3ff), ld32(o + 0x18),
             ld32(o + 0x1c), ld32(o + 0x20), ld32(o + 0x24), ld32(o + 0x28), ld32(o + 0x2c), ld32(o + 0x30), ld32(o + 0x34),
             ld32(o + 0x38), ld32(o + 0x3c), ld8(o + 0xc));
+}
+
+static void online_step_after(Cpu *c, u64 self) {
+    (void)c;
+    {   /* (test-only SSBU_NET_WAIT_LOG=1: count state-4 steps where the lockstep released no new frame on a delay peer) */
+        static int wl = -1, was_s4; static u16 last_rel; static long calls_s4, waits_s4;
+        if (wl < 0) { const char *e = getenv("SSBU_NET_WAIT_LOG"); wl = e && *e == '1'; }
+        if (wl) {
+            u8 st = ld8(self + 0x62);
+            u16 rel = ld16(self + 2);
+            if (st == 4) {
+                if (was_s4 && rel == last_rel) waits_s4++;
+                else if (!was_s4) { calls_s4 = waits_s4 = 0; }
+                last_rel = rel; calls_s4++; was_s4 = 1;
+                if (calls_s4 % 60 == 0)
+                    fprintf(stderr, "[net] delay waits: calls=%ld waits=%ld rel=%u\n", calls_s4, waits_s4, rel);
+            } else if (was_s4) {
+                fprintf(stderr, "[net] delay waits: end calls=%ld waits=%ld rel=%u\n", calls_s4, waits_s4, last_rel);
+                was_s4 = 0;
+            }
+        }
+    }
+    online_pads_local(self, 1);
 }
 
 /* FUN 0x71016d7730: the per-frame step of the same object (a state machine at this+0x62, 0..5;
@@ -749,30 +781,19 @@ HLE_WRAP(71016d7730) {
         online_pads_local(self, 1);
         return;
     }
-    for (int k = 0; k < 4; k++) {   /* (once; hle_rb_solo.h: again after frames run again) */
-        int solo = rb_solo_step_before(self);
+    int solo = rb_solo_step_before(self);
+    if (!solo) {
+        c->x[0] = self;
+        dragoon_hook_after(c, online_step_after, self);
+        WRAPPED_LAST(c, 71016d7730);
+        return;
+    }
+    for (int k = 0; k < 4; k++) {   /* (hle_rb_solo.h: again after frames run again) */
+        if (k) rb_solo_step_before(self);
         c->x[0] = self;
         f_71016d7730_orig(c);
-        if (solo) rb_solo_step_after(self);
-        if (!solo || !rb_solo_step_again(self)) break;
+        rb_solo_step_after(self);
+        if (!rb_solo_step_again(self)) break;
     }
-    {   /* (test-only SSBU_NET_WAIT_LOG=1: count state-4 steps where the lockstep released no new frame on a delay peer) */
-        static int wl = -1, was_s4; static u16 last_rel; static long calls_s4, waits_s4;
-        if (wl < 0) { const char *e = getenv("SSBU_NET_WAIT_LOG"); wl = e && *e == '1'; }
-        if (wl) {
-            u8 st = ld8(self + 0x62);
-            u16 rel = ld16(self + 2);
-            if (st == 4) {
-                if (was_s4 && rel == last_rel) waits_s4++;
-                else if (!was_s4) { calls_s4 = waits_s4 = 0; }
-                last_rel = rel; calls_s4++; was_s4 = 1;
-                if (calls_s4 % 60 == 0)
-                    fprintf(stderr, "[net] delay waits: calls=%ld waits=%ld rel=%u\n", calls_s4, waits_s4, rel);
-            } else if (was_s4) {
-                fprintf(stderr, "[net] delay waits: end calls=%ld waits=%ld rel=%u\n", calls_s4, waits_s4, last_rel);
-                was_s4 = 0;
-            }
-        }
-    }
-    online_pads_local(self, 1);
+    online_step_after(c, self);
 }

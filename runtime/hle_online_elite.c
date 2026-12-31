@@ -57,21 +57,21 @@ static void elite_said(const char *what) {   /* (the first few asks, in the log)
 /* (object, ui_chara) -> this fighter may play Elite Smash */
 /* signature: 16 words, sha256 23e8084eaf8798c0 */
 HLE_WRAP(71017049d0) {
-    if (elite_game()) { f_71017049d0_orig(c); return; }
+    if (elite_game()) { WRAPPED_LAST(c, 71017049d0); return; }
     elite_said("whether a fighter may play Elite Smash");
     c->x[0] = 0;
 }
 /* (object, bool *out, ui_chara) -> the same; *out is left as the game leaves it with the setting off (not written) */
 /* signature: 16 words, sha256 63ecd0e87ed5440c */
 HLE_WRAP(71017048f0) {
-    if (elite_game()) { f_71017048f0_orig(c); return; }
+    if (elite_game()) { WRAPPED_LAST(c, 71017048f0); return; }
     elite_said("whether a fighter may play Elite Smash (with its note)");
     c->x[0] = 0;
 }
 /* (object) -> Elite Smash is open to this player (a fighter at least may) */
 /* signature: 16 words, sha256 1d31fe702097d82c */
 HLE_WRAP(7101704ab0) {
-    if (elite_game()) { f_7101704ab0_orig(c); return; }
+    if (elite_game()) { WRAPPED_LAST(c, 7101704ab0); return; }
     elite_said("whether Elite Smash is open");
     c->x[0] = 0;
 }

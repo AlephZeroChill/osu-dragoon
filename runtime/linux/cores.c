@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "cores.h"
+#include "../one_cache.h"
 
 #define CORES 6
 #define CACHES 32
@@ -49,6 +50,8 @@ static void read_list(const char *s, cpu_set_t *set) {
 static int better(const Cache *a, const Cache *b) { return a->size != b->size ? a->size > b->size : a->speed > b->speed; }
 
 void rt_cores_start(void) {
+    one_cache_hold();
+    if (one_cache_held()) return;
     const char *on = getenv("SSBU_CORES");
     if (on && !strcmp(on, "0")) return;
     if (rb_on || sched_getaffinity(0, sizeof all, &all) || CPU_COUNT(&all) != sysconf(_SC_NPROCESSORS_ONLN)) return;
@@ -85,6 +88,6 @@ void rt_cores_start(void) {
 }
 
 static void run_on(const cpu_set_t *set) { if (apart) sched_setaffinity(0, sizeof *set, set); }
-void rt_cores_game(void) { run_on(&game); }
-void rt_cores_other(void) { run_on(&others); }
-void rt_cores_any(void) { run_on(&all); }
+void rt_cores_game(void) { if (one_cache_held()) one_cache_pin_thread(); else run_on(&game); }
+void rt_cores_other(void) { if (one_cache_held()) one_cache_pin_thread(); else run_on(&others); }
+void rt_cores_any(void) { if (one_cache_held()) one_cache_any(); else run_on(&all); }

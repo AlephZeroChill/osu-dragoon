@@ -122,7 +122,7 @@ HLE_WRAP(7100249190) {
             fprintf(stderr, "[online] NEX server address left as the game's: no room for \"%s\"\n", host);
         }
     }
-    f_7100249190_orig(c);
+    WRAPPED_LAST(c, 7100249190);
 }
 
 /* NEX's InetAddress from a name (main+0x1becd0; x0 the address, x1 the name -> bool):
@@ -138,7 +138,7 @@ HLE_WRAP(71001becd0) {
         c->x[0] = 1;
         return;
     }
-    f_71001becd0_orig(c);
+    WRAPPED_LAST(c, 71001becd0);
 }
 
 /* Pia's name resolution (main+0xba850; x0 the name, x4 a Pia InetAddress, whose IPv4
@@ -160,7 +160,7 @@ HLE_WRAP(71000ba850) {
         c->x[0] = 1;
         return;
     }
-    f_71000ba850_orig(c);
+    WRAPPED_LAST(c, 71000ba850);
 }
 
 /* ---- nn::crypto: SHA-1 ------------------------------------------------------------

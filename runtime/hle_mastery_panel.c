@@ -87,12 +87,14 @@ static void panel_ask(void) {}
 static int panel_points_of(u64 chara, long long *out) { (void)chara; (void)out; return 0; }
 #endif
 
+static void panel_restore_sp(Cpu *c, u64 sp) { c->sp = sp; }
+
 /* (pane handle, values) -> the row's number set */
 /* signature: 16 words, sha256 c545c1a9089ca736 */
 HLE_WRAP(7101a1c070) {
     u64 from = c->x[30], vals = c->x[1];
     int row = from == PANEL_ROW1_CURSOR || from == PANEL_ROW1_BUILD ? 1 : from == PANEL_ROW2_BUILD ? 2 : from == PANEL_ROW3_BUILD ? 3 : 0;
-    if (!row || !vals || !panel_on()) { f_7101a1c070_orig(c); return; }
+    if (!row || !vals || !panel_on()) { WRAPPED_LAST(c, 7101a1c070); return; }
     u32 mine[8];                        /* (our copy of the values: the setter reads it during the call only) */
     for (int i = 0; i < 8; i++) mine[i] = ld32(vals + 4ull * (u64)i);
     u64 chara = ld64(vals + 24);
@@ -120,6 +122,6 @@ HLE_WRAP(7101a1c070) {
     for (int i = 0; i < 8; i++) st32(copy + 4ull * (u64)i, mine[i]);
     c->sp = copy;
     c->x[1] = copy;
-    f_7101a1c070_orig(c);
-    c->sp = sp;
+    dragoon_hook_after(c, panel_restore_sp, sp);
+    WRAPPED_LAST(c, 7101a1c070);
 }

@@ -403,15 +403,15 @@ int test_fixed_random(u64 buffer, u64 size, const char *who, u64 caller) {
 
 HLE_WRAP_EXPORT(_ZN2nn2os13GetSystemTickEv) {
     if (test_fixed_clock(c->x[30])) { c->x[0] = FIXED_TICK; return; }
-    orig(c);
+    ORIGINAL_LAST(c, orig);
 }
 HLE_WRAP_EXPORT(nnosGetSystemTick) {
     if (test_fixed_clock(c->x[30])) { c->x[0] = FIXED_TICK; return; }
-    orig(c);
+    ORIGINAL_LAST(c, orig);
 }
 HLE_WRAP_EXPORT(_ZN2nn2os19GenerateRandomBytesEPvm) {
     if (test_fixed_random(c->x[0], c->x[1], "nn::os::GenerateRandomBytes", c->x[30] - 4)) return;
-    orig(c);
+    ORIGINAL_LAST(c, orig);
 }
 
 /* ---- SSBU_DEBUG_MATCH, SSBU_DEBUG_MATCH_LIST --------------------------------------------- */

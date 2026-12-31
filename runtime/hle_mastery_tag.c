@@ -115,35 +115,21 @@ void mastery_tag_match_over(const MatchPlayed *m) { (void)m; }
 static int tag_now(MasteryTag *t) { memset(t, 0, sizeof *t); return 0; }
 #endif
 
-/* (table, u16 category, u32 rating) -> u32 the number shown */
-/* signature: 16 words, sha256 aa80ed7ff7dc1fb2 */
-HLE_WRAP(71017d1480) {
-    u64 ret = c->x[30];
-    if ((c->x[1] & 0xffff) != TAG_CATEGORY_FIGHTER || (ret != TAG_BEFORE_RET && ret != TAG_AFTER_RET) || !mastery_tag_on()) {
-        f_71017d1480_orig(c);
-        if ((c->x[1] & 0xffff) == TAG_CATEGORY_FIGHTER) {   /* (the other places that ask a fighter's GSP: once each in the log) */
-            static u64 seen[24]; static int nseen;
-            int k = 0; while (k < nseen && seen[k] != ret) k++;
-            if (k == nseen && nseen < 24) {
-                seen[nseen++] = ret;
-                fprintf(stderr, "[mastery] a fighter's GSP asked from %llx: %u (kept)\n", (unsigned long long)ret, (u32)c->x[0]);
-            }
-        }
-        return;
+static void tag_other_post(Cpu *c, u64 ret) {
+    static u64 seen[24]; static int nseen;
+    int k = 0; while (k < nseen && seen[k] != ret) k++;
+    if (k == nseen && nseen < 24) {
+        seen[nseen++] = ret;
+        fprintf(stderr, "[mastery] a fighter's GSP asked from %llx: %u (kept)\n", (unsigned long long)ret, (u32)c->x[0]);
     }
-    /* The player's slot: both calls get it in x8 as the results table's row, 0x71052C5180 + slot * 0xb0 (x10 the table),
-     * when the page's slot (its object + 4) is 0..7; else x8 is the slot itself and the rating 0. NOT x20 (the page's
-     * object): the generated C keeps x19..x28 in its locals and never writes them to the context at a call, so c->x[20]
-     * there is a stale value - reading through it crashed both games on the page of a game-netcode match (11/12 test). */
-    u64 row = c->x[8];
-    int slot = c->x[10] == TAG_TABLE && row >= TAG_TABLE && (row - TAG_TABLE) % TAG_ROW == 0 && (row - TAG_TABLE) / TAG_ROW < TAG_SLOTS
-             ? (int)((row - TAG_TABLE) / TAG_ROW) : -1;
-    int after = ret == TAG_AFTER_RET;
-    u32 game_rating = (u32)c->x[2];
-    f_71017d1480_orig(c);   /* (the game's own number, kept when the tag is not this game's player's) */
+}
+
+static void tag_results_post(Cpu *c, u64 packed) {
+    int slot = (int)(i16)(u16)(packed & 0xffffu);
+    int after = (int)((packed >> 16) & 1u);
+    u32 game_rating = (u32)(packed >> 32);
     MasteryTag t;
     u32 shown;
-    /* (the fighter: the match's own, read by hle_rb_core.c - the page's object, with its ui_chara, is not reachable here) */
     int mine = slot >= 0 && tag_now(&t) && mastery_tag_panel(&t, slot, t.key, after, &shown);
     static int said;
     if (said < 12) {
@@ -152,10 +138,27 @@ HLE_WRAP(71017d1480) {
                 slot + 1, (u32)c->x[0], game_rating, mine ? "" : " - kept (not this game's player, or its points not known)");
         if (mine) fprintf(stderr, "[mastery] tag: shown as %u mastery points (%s, %lld before, +%d)\n", shown, t.key, t.before, t.gained);
     }
-    /* a tag that is not this game's player's (the opponent's) or whose points are not known: its "after" number is its
-     * "before" one, so the game's Global Smash Power never moves (it went down after a win: the game's own estimate) */
     static u32 last_before[TAG_SLOTS]; static unsigned char have_before[TAG_SLOTS];
     if (mine) c->x[0] = shown;
     else if (after && slot >= 0 && have_before[slot]) c->x[0] = last_before[slot];
     if (!after && slot >= 0) { last_before[slot] = (u32)c->x[0]; have_before[slot] = 1; }
+}
+
+/* (table, u16 category, u32 rating) -> u32 the number shown */
+/* signature: 16 words, sha256 aa80ed7ff7dc1fb2 */
+HLE_WRAP(71017d1480) {
+    u64 ret = c->x[30];
+    if ((c->x[1] & 0xffff) != TAG_CATEGORY_FIGHTER || (ret != TAG_BEFORE_RET && ret != TAG_AFTER_RET) || !mastery_tag_on()) {
+        if ((c->x[1] & 0xffff) == TAG_CATEGORY_FIGHTER) dragoon_hook_after(c, tag_other_post, ret);
+        WRAPPED_LAST(c, 71017d1480);
+        return;
+    }
+    u64 row = c->x[8];
+    int slot = c->x[10] == TAG_TABLE && row >= TAG_TABLE && (row - TAG_TABLE) % TAG_ROW == 0 && (row - TAG_TABLE) / TAG_ROW < TAG_SLOTS
+             ? (int)((row - TAG_TABLE) / TAG_ROW) : -1;
+    int after = ret == TAG_AFTER_RET;
+    u32 game_rating = (u32)c->x[2];
+    u64 packed = ((u64)(u16)(i16)slot) | ((u64)(after & 1) << 16) | ((u64)game_rating << 32);
+    dragoon_hook_after(c, tag_results_post, packed);
+    WRAPPED_LAST(c, 71017d1480);
 }

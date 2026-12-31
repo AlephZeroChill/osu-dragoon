@@ -726,9 +726,9 @@ void rb_solo_recv(Cpu *c, GuestFn *orig) {
     u64 self = c->x[0];
     u32 from_st = (u32)(c->x[1] & 0xff), msg_id = (u32)(c->x[2] & 0xffff);
     u64 desc = c->x[3];
-    if (!SO.hle_active || self != SO.self || (msg_id != 129 && msg_id != 130)) { orig(c); return; }
+    if (!SO.hle_active || self != SO.self || (msg_id != 129 && msg_id != 130)) { dragoon_wrapped_last(c, 0x71016cb360ull, orig); return; }
     u8 state = ld8(self + 98);
-    if (state != 4 && state != 5) { orig(c); return; }
+    if (state != 4 && state != 5) { dragoon_wrapped_last(c, 0x71016cb360ull, orig); return; }
     u32 len = desc ? ld32(desc) : 0;
     u64 ptr = desc ? ld64(desc + 8) : 0;
     if (!ptr || len < 16 || from_st >= 16) return;
@@ -1165,12 +1165,12 @@ void rb_solo_step_after(u64 self) {
  * the next load may take that state. After the fight each is put right once more, and then left to the game */
 void rb_solo_packet(Cpu *c, GuestFn *orig) {
     u64 at = c->x[0];
-    if (!solo_packets) { orig(c); return; }
+    if (!solo_packets) { dragoon_wrapped_last(c, 0x710015e200ull, orig); return; }
     AcquireSRWLockExclusive(&solo_pk_lock);
     int k = 0, live = solo_live;
     while (k < 63 && solo_pk[k].at && solo_pk[k].at != at) k++;
     if (solo_pk[k].at != at) {
-        if (!live) { ReleaseSRWLockExclusive(&solo_pk_lock); orig(c); return; }
+        if (!live) { ReleaseSRWLockExclusive(&solo_pk_lock); dragoon_wrapped_last(c, 0x710015e200ull, orig); return; }
         solo_pk[k].at = at; solo_pk[k].id = ld16(at + 8); solo_pk[k].over = 0;
     }
     u16 was = solo_pk[k].id;

@@ -27,7 +27,7 @@ void draw_late_run(Cpu *c, u64 lr, void (*kick)(Cpu *));
 void vi_double_wait(void);                                       /* (ipc_vi.c: SSBU_VI_DOUBLE) */
 extern volatile LONG rb_fast;
 
-static void kicked_already(Cpu *c) { c->x[0] = 0; }
+static void same_pass_sp_post(Cpu *c, u64 user) { (void)c; (void)user; same_pass_safe_point(); }
 
 /* FUN 0x7103549720: kicks the task workers. Right after the main loop's call to it returns is
  * the safe point where states are saved and loaded. */
@@ -36,17 +36,22 @@ HLE_WRAP(7103549720) {
     int safe_point = c->x[30] == 0x710374a0d4ull;
     GuestFn *orig = f_7103549720_orig;
     if (safe_point && rb_fast <= 0) vi_double_wait();
-    if (safe_point && draw_late_safe_point()) orig = kicked_already;
+    if (safe_point && draw_late_safe_point()) orig = NULL;
     if (draw_late_kick(c)) return;
+    if (!rb_on) {
+        if (!orig) { c->x[0] = 0; if (safe_point) same_pass_safe_point(); return; }
+        if (safe_point) dragoon_hook_after(c, same_pass_sp_post, 0);
+        WRAPPED_LAST(c, 7103549720);
+        return;
+    }
     rb_job_kick(c, orig);
-    if (safe_point) same_pass_safe_point();   /* (after a load this is the save's pass) */
 }
 static void kick_now(Cpu *c) { rb_job_kick(c, f_7103549720_orig); }
 
 /* The main loop's presentation callees, by group (SSBU_RB_LITE): each returns `ret` when a
  * re-run frame leaves it out. 1 camera, 2 UI, 4 lighting, 8 render layers, 16 recorder,
  * 32 dynamic resolution, 64 the effect emitters' tick. */
-#define LITE(a, group, ret) do { if (rb_lite_skip(c, group)) { c->x[0] = (ret); return; } f_##a##_orig(c); } while (0)
+#define LITE(a, group, ret) do { if (rb_lite_skip(c, group)) { c->x[0] = (ret); return; } WRAPPED_LAST(c, a); } while (0)
 /* signature: 16 words, sha256 f789212bc42da8c1 */
 HLE_WRAP(710361d5f0) { if (draw_late_camera(c)) return; LITE(710361d5f0, 1, 0); }
 /* signature: 16 words, sha256 e34905d68bcf5199 */
@@ -86,7 +91,7 @@ HLE_WRAP(71036194a0) { LITE(71036194a0, 32, 0); }
 /* signature: 16 words, sha256 3f29e611e32ef3b3 */
 HLE_WRAP(710356dd50) { if (draw_late_effect(c)) return; LITE(710356dd50, 64, 0); }
 /* signature: 16 words, sha256 cc2369c077f7deb5 */
-HLE_WRAP(710355baf0) { if (draw_late_effects(c)) return; f_710355baf0_orig(c); }
+HLE_WRAP(710355baf0) { if (draw_late_effects(c)) return; WRAPPED_LAST(c, 710355baf0); }
 
 /* (SSBU Arena's SKIPF, 4774203 + f9b673b; the 13.0.5 addresses from its table) Functions that do nothing a re-run frame
  * needs: with SSBU_RB_SKIPF=<bits> a frame run again returns from them at once (bit 0 the first here, ... bit 5 the last).
@@ -94,17 +99,17 @@ HLE_WRAP(710355baf0) { if (draw_late_effects(c)) return; f_710355baf0_orig(c); }
  * v0.5.0 stutter, #508; skipping bit 3 made the name tag above the fighter bounce; skipping bit 4, the computer
  * players' step, took the two games of a fight with Ice Climbers apart: the partner is one). See hle_rb_core.c rb_skipf. */
 /* signature: 16 words, sha256 c5f6532aa6c3a56a */
-HLE_WRAP(71022df110) { if (rb_skipf(c, 0)) return; f_71022df110_orig(c); }
+HLE_WRAP(71022df110) { if (rb_skipf(c, 0)) return; WRAPPED_LAST(c, 71022df110); }
 /* signature: 1 word, sha256 6b592f583029f628 */
-HLE_WRAP(71022dec30) { if (rb_skipf(c, 1)) return; f_71022dec30_orig(c); }
+HLE_WRAP(71022dec30) { if (rb_skipf(c, 1)) return; WRAPPED_LAST(c, 71022dec30); }
 /* signature: 16 words, sha256 7286db578fc2228c */
-HLE_WRAP(71022dc3d0) { if (rb_skipf(c, 2)) return; f_71022dc3d0_orig(c); }
+HLE_WRAP(71022dc3d0) { if (rb_skipf(c, 2)) return; WRAPPED_LAST(c, 71022dc3d0); }
 /* signature: 7 words, sha256 532479222ac7108a */
-HLE_WRAP(7101357e20) { if (rb_skipf(c, 3)) return; f_7101357e20_orig(c); }
+HLE_WRAP(7101357e20) { if (rb_skipf(c, 3)) return; WRAPPED_LAST(c, 7101357e20); }
 /* signature: 7 words, sha256 532479222ac7108a */
-HLE_WRAP(7101358ef0) { if (rb_skipf(c, 4)) return; f_7101358ef0_orig(c); }
+HLE_WRAP(7101358ef0) { if (rb_skipf(c, 4)) return; WRAPPED_LAST(c, 7101358ef0); }
 /* signature: 16 words, sha256 f39684531b855964 */
-HLE_WRAP(710375f020) { if (rb_skipf(c, 5)) return; f_710375f020_orig(c); }
+HLE_WRAP(710375f020) { if (rb_skipf(c, 5)) return; WRAPPED_LAST(c, 710375f020); }
 
 /* FUN 0x71038fec40: one step of the Lua garbage collector. The main loop calls it again and again (return address
  * 0x71037480c0) while its frame has time left: hle_rb_core.c rb_gc_step times it, and can leave it out of re-run frames. */
@@ -122,12 +127,14 @@ HLE_WRAP(71038fec40) {
     WRAPPED_LAST(c, 71038fec40);
 }
 
+static void draw_late_post(Cpu *c, u64 lr) { draw_late_run(c, lr, kick_now); }
+
 /* FUN 0x7103725030: walks the game's task tree once per logic step (SSBU_RB_TREE=1 times it). */
 /* signature: 16 words, sha256 de9e1982b7c954d4 */
 HLE_WRAP(7103725030) {
     u64 lr = c->x[30];
+    if (lr == 0x710374cbd8ull) dragoon_hook_after(c, draw_late_post, lr);
     rb_tree_node(c, f_7103725030_orig);
-    draw_late_run(c, lr, kick_now);
 }
 
 /* app::sv_math::rand(Hash40, int) and randf(Hash40, float): who draws at a fight's start (the log). */
@@ -146,11 +153,11 @@ int rb_solo_pad(Cpu *c);
 void rb_solo_packet(Cpu *c, GuestFn *orig);
 void rb_solo_recv(Cpu *c, GuestFn *orig);
 /* signature: 16 words, sha256 1fb9c6258e6b7bef */
-HLE_WRAP(71016d5e50) { if (!rb_solo_release(c, f_71016d5e50_orig)) f_71016d5e50_orig(c); }
+HLE_WRAP(71016d5e50) { if (!rb_solo_release(c, f_71016d5e50_orig)) WRAPPED_LAST(c, 71016d5e50); }
 /* signature: 16 words, sha256 5334cfc02c5ca132 */
-HLE_WRAP(71017547f0) { if (!rb_solo_handler(c)) f_71017547f0_orig(c); }
+HLE_WRAP(71017547f0) { if (!rb_solo_handler(c)) WRAPPED_LAST(c, 71017547f0); }
 /* signature: 16 words, sha256 0b4adf8c44f20001 */
-HLE_WRAP(7101755160) { if (!rb_solo_pad(c)) f_7101755160_orig(c); }
+HLE_WRAP(7101755160) { if (!rb_solo_pad(c)) WRAPPED_LAST(c, 7101755160); }
 /* signature: 8 words, sha256 8bad33389ac7209d */
 HLE_WRAP(710015e200) { rb_solo_packet(c, f_710015e200_orig); }
 /* signature: 16 words, sha256 1b51d22c9c651443 */
