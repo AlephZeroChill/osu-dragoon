@@ -483,9 +483,9 @@ static void safe_point(Cpu *c, uintptr_t sp) {
  * SSBU_RB_AUTO=<frame>,<every>[,<count>]: in a fight, save at fight frame <frame>, then load it
  * every <every> frames, <count> times (default 100): the stress test. A load comes back through
  * rb_save's call (hle_rb_state.c), so nothing may follow these calls but the return. */
-int rb_save(Cpu *c, u64 frame);   /* 1 saved, 0 not, 2 a load came back here */
-void rb_load(Cpu *c, u64 frame);
-void rb_load_age(Cpu *c, u64 frame, int age);
+int rb_save(Cpu *c, u64 frame);   /* 1 saved, 0 not */
+int rb_load(Cpu *c, u64 frame);   /* 1 loaded, 0 refused */
+int rb_load_age(Cpu *c, u64 frame, int age);   /* 1 loaded, 0 refused */
 void rb_ring_size(int n);
 int rb_ring_count(void);
 void rb_quiet(int q);
@@ -1009,16 +1009,6 @@ static void ring_test(Cpu *c, u64 frame) {
     if (keep_hold_on < 0) { const char *e = getenv("SSBU_RB_KEEPHOLD"); keep_hold_on = !(e && *e == '0'); }
     if (keep_hold_on && ring_since + 1 >= ring_every && rb_fast <= 0) rb_keep_hold_next();
     int r = rb_save(c, frame);
-    if (r == 2) {   /* a load came back here: the state `ring_depth` frames back */
-        logic_frame_loaded();
-        double ms = now_ms() - ring_load_t0;
-        ring_load_ms += ms; if (ms > ring_load_max) ring_load_max = ms;
-        if (cur_depth > 0 && cur_depth <= 64) depth_load[cur_depth] += ms;
-        if (cur_depth > 0 && cur_depth <= 64) depth_rerun[cur_depth] += pending_fast;
-        catch_total = pending_fast;
-        if (fast_on) rb_fast = pending_fast;   /* the frames back to where the game was: fast and unseen */
-        return;
-    }
     if (r == 1) {
         double ms = now_ms() - t0;
         ring_saves++; ring_save_ms += ms; if (ms > ring_save_max) ring_save_max = ms;
@@ -1042,7 +1032,16 @@ static void ring_test(Cpu *c, u64 frame) {
             if (!profiled && e && atof(e) > 0) { profiled = 1; profile_start_gated(atof(e)); } }
         pending_fast = (LONG)(key - found);
         rb_catchup = fast_on;
-        rb_load_age(c, frame, age);   /* (returns only if refused) */
+        if (rb_load_age(c, frame, age)) {
+            logic_frame_loaded();
+            double ms = now_ms() - ring_load_t0;
+            ring_load_ms += ms; if (ms > ring_load_max) ring_load_max = ms;
+            if (cur_depth > 0 && cur_depth <= 64) depth_load[cur_depth] += ms;
+            if (cur_depth > 0 && cur_depth <= 64) depth_rerun[cur_depth] += pending_fast;
+            catch_total = pending_fast;
+            if (fast_on) rb_fast = pending_fast;   /* the frames back to where the game was: fast and unseen */
+            return;
+        }
         rb_catchup = 0;
         rb_release_held();
         ring_loads--; ring_left++;
@@ -2967,7 +2966,7 @@ static void rb_pin(int on) {
     }
 }
 
-static void net_rollback(Cpu *c, u64 frame, u32 key, u32 m);
+static int net_rollback(Cpu *c, u64 frame, u32 key, u32 m);
 static u32 we_sp_key; static int we_sp_ok;   /* (the last real safe point's logic frame: rb_wait_point) */
 /* ---- (2026-11-20) the barrier before an irreversible event (SSBU_RB_IO_BARRIER, default on; =0: off) ----------------
  * A load is refused across a guest thread made or ended (the number of threads, "a guest thread was made since the
@@ -3868,16 +3867,7 @@ static void net_step(Cpu *c, u64 frame) {
         double t0 = now_ms();
         bn_mark("save", key);
         int r = rb_save(c, frame);
-        bn_mark(r == 2 ? "loaded" : "saved", key);
-        if (r == 2) {
-            rb_io_loaded();
-            rb_load_anyframe = 0; lite_in_post = 1;
-            logic_frame_loaded(); catch_total = pending_fast; rb_fast = pending_fast; catch_from = key_now();
-            catch_depth = (int)pending_fast; catch_n = 0; catch_at[0] = now_ms(); catch_load_ms = catch_at[0] - ring_load_t0;
-            if (bn_on_ > 0) bn_load += catch_load_ms;
-            if (first_load == 1) { first_load = 2; fprintf(stderr, "[rb] the fight's first rollback: the older state is back (%.1f ms)\n", catch_load_ms); fflush(stderr); }
-            return;
-        }
+        bn_mark("saved", key);
         if (rb_fast <= 0) { net_work(1, t0); if (bn_on_ > 0) bn_save += now_ms() - t0; }
         if (r == 1) net_saves_made++; else net_saves_refused++;
     }
@@ -4067,9 +4057,25 @@ static void net_step(Cpu *c, u64 frame) {
     if (test_case(2, "SSBU_RB_TEST_DROP", key, NULL)) { fprintf(stderr, "[rb] TEST: every state dropped (logic frame %u)\n", key); rb_release_held(); rb_ring_drop(); }
     net_rollback(c, frame, key, m);
 }
+/* Post-load bookkeeping after rb_load_age succeeds in net_rollback. */
+static void net_after_load(void) {
+    void same_pass_safe_point(void);
+    int outside = rb_load_anyframe;
+    rb_io_loaded();
+    rb_load_anyframe = 0; lite_in_post = 1;
+    logic_frame_loaded(); catch_total = pending_fast; rb_fast = pending_fast; catch_from = key_now();
+    catch_depth = (int)pending_fast; catch_n = 0; catch_at[0] = now_ms(); catch_load_ms = catch_at[0] - ring_load_t0;
+    if (bn_on_ > 0) bn_load += catch_load_ms;
+    bn_mark("loaded", catch_from);
+    if (outside) {
+        if (S.in_fight && !S.idle) { void gpu_queue_round(void); gpu_queue_round(); }
+        fp_out = now_ms();
+        same_pass_safe_point();
+    }
+}
 /* The rollback for a wrong guess at logic frame m, this game at (or, from the wait for the display, about to reach) the
- * safe point of logic frame `key`: the newest state before m loaded, the frames up to `key` run again. Returns only when
- * no state was loaded. */
+ * safe point of logic frame `key`: the newest state before m loaded, the frames up to `key` run again. Returns 1 if a
+ * state was loaded, 0 if refused/impossible. */
 const char *rb_ring_never(int age);   /* (hle_rb_state.c) */
 /* (SSBU_RB_GIVE_UP) why every state the rollback to m would try is refused for good; NULL: one can or may still be loaded */
 static const char *no_state_ever(int age) {
@@ -4084,7 +4090,7 @@ static const char *no_state_ever(int age) {
     }
     return first;
 }
-static void net_rollback(Cpu *c, u64 frame, u32 key, u32 m) {
+static int net_rollback(Cpu *c, u64 frame, u32 key, u32 m) {
     u32 found = 0;
     int age = rb_ring_find(m - 1, &found);
     const char *never = age >= 0 ? no_state_ever(age) : NULL;
@@ -4116,14 +4122,14 @@ static void net_rollback(Cpu *c, u64 frame, u32 key, u32 m) {
             fprintf(stderr, "[rb] net mode: ROLLBACK IMPOSSIBLE: a wrong guess at logic frame %u found no state before it (this game at %u, the oldest state kept %u): "
                     "this game goes on from that guess; the hashes will show the games apart, and a resync can go back only as far as the states kept\n",
                     m, key, rb_ring_count() ? rb_ring_tag(rb_ring_count() - 1) : 0);
-        rb_release_held(); return;
+        rb_release_held(); return 0;
     }
     if (net_resync_pending && m == net_resync_last && net_resync_min && found < net_resync_min) {
         net_resync_pending = 0; net_resync_impossible++; if (net_resync_same > 0) net_resync_same--; net_resync_hopeless = m + 1;   /* (nothing ran again: no try; and none to that frame will run) */
         if (net_resync_impossible <= 5)
             fprintf(stderr, "[rb] net mode: RESYNC IMPOSSIBLE: no state kept from logic frame %u to %u, the frames both games last hashed alike (the newest before %u is %u): "
                     "the games go on apart\n", net_resync_min, m - 1, m, found);
-        rb_release_held(); return;
+        rb_release_held(); return 0;
     }
     if (net_mode == 2 && !solo_live && !rbn_pads_kept(found + 1)) {
         if (net_resync_pending && m == net_resync_last) { net_resync_pending = 0; net_resync_impossible++; if (net_resync_same > 0) net_resync_same--; net_resync_hopeless = m + 1; }
@@ -4131,33 +4137,30 @@ static void net_rollback(Cpu *c, u64 frame, u32 key, u32 m) {
         if (++net_too_deep <= 5)
             fprintf(stderr, "[rb] net mode: ROLLBACK IMPOSSIBLE: state %u (%u frames before %u) is outside the %d-frame pad ring: "
                     "replaying from it would drop inputs\n", found, key - found, key, RBN_RING);
-        rb_release_held(); return;
+        rb_release_held(); return 0;
     }
     int depth = (int)(key - found);
     net_extra += (long long)(m - 1 - found);   /* (frames run again only because no state was kept at m - 1) */
     if (net_resync_pending) { net_resync_pending = 0; net_resync_key = key; ap_resync_ran(m, found, key); }
     net_rollbacks++; net_rerun += depth; net_depth[depth < 15 ? depth : 15]++;
-    /* (the hashes from the wrong guess on go; the frames before it ran on the pads they have now, and their run again
-     * makes them bit for bit: their hashes stay, and the catch-up leaves them - a rollback from an older state, the
-     * catch-up keeping no state of its own, cleared a third of the frames compared before) */
-    /* (sound while a guess is the newest real pad before the frame, held - rbn_get: a frame before m is guessed again
-     * alike. A guess made otherwise, a stick carried on, must clear from found + 1 again) */
     catch_hash_from = m;
     for (u32 f = m; f <= key; f++) if (f - net_key0 < 1u << 20) net_final[f - net_key0] = 0;
     ap_old(m, key);
     pending_fast = depth;
     ring_load_t0 = now_ms();
     bn_mark("load", m);
-    {   static int profiled; const char *e = getenv("SSBU_RB_PROFILE");   /* (the sampling profiler, gated to the frames run again) */
+    {   static int profiled; const char *e = getenv("SSBU_RB_PROFILE");
         if (!profiled && e && atof(e) > 0) { profiled = 1; profile_start_gated(atof(e)); } }
     rb_hist_add(key, found, 0);
     rb_catchup = 1;
     solo_loading = found;
     if (!first_load) { first_load = 1; fprintf(stderr, "[rb] the fight's first rollback: from logic frame %u back to %u\n", key, found); fflush(stderr); }
-    rb_load_age(c, frame, age);   /* (returns only if refused) */
+    if (rb_load_age(c, frame, age)) {
+        if (first_load == 1) { first_load = 2; fprintf(stderr, "[rb] the fight's first rollback: the older state is back (%.1f ms)\n", now_ms() - ring_load_t0); fflush(stderr); }
+        net_after_load();
+        return 1;
+    }
     net_rollbacks--; net_rerun -= depth; net_depth[depth < 15 ? depth : 15]--;
-    /* M7: refused (a thread on another fiber than at that save, even after waiting): an older state may have had
-     * every thread where it is now. Up to 3 more, each a frame or so further back; the frames since go again. */
     for (int older = age + 1; older <= age + 3; older++) {
         u32 tag = rb_ring_tag(older);
         if (!tag || tag < net_key0) break;
@@ -4168,12 +4171,13 @@ static void net_rollback(Cpu *c, u64 frame, u32 key, u32 m) {
         pending_fast = d;
         rb_hist_add(key, tag, 1);
         solo_loading = tag;
-        rb_load_age(c, frame, older);   /* (returns only if refused) */
+        if (rb_load_age(c, frame, older)) { net_after_load(); return 1; }
         net_rollbacks--; net_rerun -= d; net_depth[d < 15 ? d : 15]--; net_older--;
     }
     rb_catchup = 0;   /* (every load refused) */
     rb_release_held();
     rbn_put_mismatch(m);
+    return 0;
 }
 /* ---- ROLLBACK FROM THE WAIT FOR THE DISPLAY (round 6; after SSBU Arena's WAITRB / GOCHECK) ------------------------------
  * A wrong guess was rolled back at the next safe point only. The main loop goes: safe point K-1, pads of K-1 read, the
@@ -4238,7 +4242,7 @@ void rb_wait_point(Cpu *c) {
     rb_we_n[kind == 2]++;
     rb_load_anyframe = 1;
     catch_from_wait = 1;
-    net_rollback(c, 0, key, m);   /* (returns only if no state was loaded: the wrong guess is then the safe point's) */
+    if (net_rollback(c, 0, key, m)) return;
     catch_from_wait = 0;
     rb_load_anyframe = 0;
     rb_we_n[kind == 2]--; rb_we_n[3]++;

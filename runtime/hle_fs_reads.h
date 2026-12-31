@@ -28,7 +28,6 @@
 #define FR_GAP (64u << 10)         /* left out between two reads that still follow each other */
 #define FR_SLOW_MS 5.0             /* from here on the log names a read in a fight */
 
-int kernel_rb_park_guest(void *kthread);   /* (kernel.c) */
 void kernel_rb_pass(void *kthread);
 extern void (*kernel_rb_wake_hook_fs)(void);
 
@@ -149,18 +148,8 @@ static void fr_wake(void) {
     WakeAllConditionVariable(&fr_ahead_done);
 }
 
-/* A guest thread waits, as in hle_net.c's wait_activity: it stops there during a hold, without the lock. Its caller looks at what
- * it waits for again, and after a hold that was a load that may be something else. (under fr_lock) */
+/* Fallback wait when called outside a KCore or during file close (under fr_lock). */
 static void fr_wait(void *kthread, CONDITION_VARIABLE *cv) {
-    if (kernel_rb_park_guest(NULL)) {
-        fr_sum.held++;
-        ReleaseSRWLockExclusive(&fr_lock);
-        kernel_rb_pass(kthread);
-        kernel_rb_park_guest(kthread);
-        kernel_rb_pass(kthread);
-        AcquireSRWLockExclusive(&fr_lock);
-        return;
-    }
     kernel_rb_pass(kthread);
     SleepConditionVariableSRW(cv, &fr_lock, INFINITE, 0);
     kernel_rb_pass(kthread);

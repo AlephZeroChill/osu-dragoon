@@ -1066,7 +1066,10 @@ int rb_solo_handler(Cpu *c) {
              * rb_fast == 0, then the new frame solo_done + 1 runs normally with rb_fast == 0 so it ALWAYS
              * hits vi_double_wait() / display_wait_tick() and presents on screen (fixing runaway speedup
              * and back-to-back wiped frames under frequent rollbacks). */
-            net_rollback(c, 0, solo_done, bad);   /* (returns only if no state was loaded: the next safe point's) */
+            if (net_rollback(c, 0, solo_done, bad)) {
+                dragoon_tail_call(c, c->pc);
+                return 1;
+            }
             rb_load_anyframe = 0;
             SO.rolled_same = 0;
             SO.refused++;

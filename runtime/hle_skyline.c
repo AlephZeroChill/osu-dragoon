@@ -334,7 +334,6 @@ void skyline_mods_mounted(void) {
 static void csk_adding(void) {   /* (csk_add_traced: a character, on the callbacks' thread) */
     if (__atomic_load_n(&mods_gate, __ATOMIC_ACQUIRE) == 1 && !csk_thread) csk_thread = kernel_current_thread_id();
 }
-<<<<<<< HEAD
 /* SSBU_MODS_GATE_FAST=1 (default 0 = as before): the wait ends when the callbacks' round is over even if no plugin added a
  * character. ARCropolis' event thread goes round every 20 ms (a round of callbacks, then SleepThread(20 ms)); the thread
  * that mounts mods: queues ModFilesystemMounted and later runs the CSK Collection's hook (one thread: the game's loading
@@ -344,22 +343,23 @@ static void csk_adding(void) {   /* (csk_add_traced: a character, on the callbac
  * Measured (round 2, 21/12/2026): the wait went from 1,045 ms (the 3 s rule) to ~20-40 ms with no character mods.
  * SSBU_MODS_GATE_TRACE=1: every SleepThread from 0.5 s before the mount to 4 s after, for checking the 20 ms rhythm. */
 #define EV_MAX 8
-static struct { unsigned long tid; u64 last_ns; int run, after; } ev[EV_MAX];   /* (20 ms sleepers; after: sleeps begun since the gate's wait began) */
+static struct { u64 tid; u64 last_ns; int run, after; } ev[EV_MAX];   /* (20 ms sleepers; after: sleeps begun since the gate's wait began) */
 static SRWLOCK ev_lock = SRWLOCK_INIT;
 static volatile u64 gate_wait_ns;   /* (when a hook began waiting: 0 none yet) */
 static int gate_fast(void) { static int v = -1; if (v < 0) { const char *e = getenv("SSBU_MODS_GATE_FAST"); v = !(e && *e == '0'); }   /* (test/os-opt: on by default; =0 off) */ return v; }
 void skyline_note_sleep(unsigned long long ns) {   /* (kernel.c: SleepThread) - the callbacks' round over */
     static int trace = -1, traced;
     if (trace < 0) { const char *e = getenv("SSBU_MODS_GATE_TRACE"); trace = e && *e == '1'; }
+    u64 me = kernel_current_thread_id();
     if (trace && traced < 400) {
         u64 now = rt_now_ns();
         if (!mount_ns || (now > mount_ns ? now - mount_ns < 4000000000ull : 1)) {
             traced++;
-            fprintf(stderr, "[skyline] t=%.3f thread %lu: SleepThread %.3f ms (gate %d)\n", now / 1e9, (unsigned long)GetCurrentThreadId(), ns / 1e6, mods_gate);
+            fprintf(stderr, "[skyline] t=%.3f thread %llu: SleepThread %.3f ms (gate %d)
+", now / 1e9, (unsigned long long)me, ns / 1e6, mods_gate);
         }
     }
     if (gate_fast() && ns == 20000000ull) {
-        unsigned long me = GetCurrentThreadId();
         u64 now = rt_now_ns();
         AcquireSRWLockExclusive(&ev_lock);
         int i, free_i = -1;
@@ -372,11 +372,7 @@ void skyline_note_sleep(unsigned long long ns) {   /* (kernel.c: SleepThread) - 
         }
         ReleaseSRWLockExclusive(&ev_lock);
     }
-    if (csk_thread && csk_thread == GetCurrentThreadId() && __atomic_load_n(&mods_gate, __ATOMIC_ACQUIRE) == 1) {
-=======
-void skyline_note_sleep(void) {   /* (kernel.c: SleepThread) - the callbacks' round over */
-    if (csk_thread && csk_thread == kernel_current_thread_id() && __atomic_load_n(&mods_gate, __ATOMIC_ACQUIRE) == 1) {
->>>>>>> f5f07fd7 (Phase 2: 3-core emulated-kernel scheduler replacing 1:1 host guest threads)
+    if (csk_thread && csk_thread == me && __atomic_load_n(&mods_gate, __ATOMIC_ACQUIRE) == 1) {
         fprintf(stderr, "[skyline] t=%.3f: the plugins' mods-mounted callbacks are done\n", rt_now_ns() / 1e9);
         __atomic_store_n(&mods_gate, 2, __ATOMIC_RELEASE);
     }

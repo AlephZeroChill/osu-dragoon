@@ -166,18 +166,11 @@ static void mk_each(void (*do_)(u32, Mk *), u32 items, u32 alone_below) {
     mk_close(0);
 }
 
-/* fn on a copy thread once the guest's threads go on. 0: there is none that would. */
-static volatile LONG mk_last_one;   /* 1: a copy thread is here, and looks before it goes; 2: it has something to do then */
-static void (*mk_last_fn)(void);
-static int mk_leave(void (*fn)(void)) {
-    mk_last_fn = fn;
-    return InterlockedCompareExchange(&mk_last_one, 2, 1) == 1;
-}
 static void mk_wake(int i) { if (i < nworkers) SetEvent(jobs_go[i]); }
 static void mk_lead(void);
 static void mk_peek(u32 self);
 /* (a copy thread, woken) */
-static void mk_help_(u32 self) {
+static void mk_help(u32 self) {
     const double t = now_ms();
     LONG64 done = -1;
     int peeked = 0;
@@ -196,11 +189,6 @@ static void mk_help_(u32 self) {
         YieldProcessor();
         if (n % 256 == 0) { SwitchToThread(); if (now_ms() - t > 50) return; }   /* (something else holds this up) */
     }
-}
-static void mk_help(u32 self) {
-    if (self == 1) InterlockedExchange(&mk_last_one, 1);
-    mk_help_(self);
-    if (self == 1 && InterlockedExchange(&mk_last_one, 0) == 2) mk_last_fn();
 }
 /* No early pass goes on after this, and none begins before the guest's threads run again. */
 static void mk_early_end(void) {

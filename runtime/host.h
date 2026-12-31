@@ -110,6 +110,8 @@ int kernel_yield_retry_seq(Cpu *c, u32 handle, u64 seq, u64 deadline_ns); /* par
 int kernel_yield_timed_out(Cpu *c);                    /* 1 once if the prior yield on this KThread timed out */
 u64 kernel_yield_deadline(Cpu *c, u64 init_deadline_ns); /* preserve initial deadline across retries */
 void kernel_yield_clear(Cpu *c);                       /* clear saved yield deadline/timeout on completion */
+int kernel_rb_hold_cores(double limit_ms);             /* pause the other 2 guest cores for a rollback save/load */
+void kernel_rb_release_cores(void);                    /* resume the paused guest cores */
 
 /* ---- native system services (ipc.c) ----------------------------------------------- */
 void *ipc_connect(const char *port);                   /* a session on a named port, or NULL */
