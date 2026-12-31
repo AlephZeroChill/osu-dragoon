@@ -1283,9 +1283,52 @@ static void hook_hud_projection(void) {
     }
     printf("[aspect] the HUD's world-to-screen given 16:9: %d of %d functions\n", n, (int)NHUD);
 }
+static volatile int hud_hooks_installed, wide_hooks_installed;
+static SRWLOCK aspect_hooks_lock = SRWLOCK_INIT;
+static void install_wide_hooks_locked(void) {
+    if (wide_hooks_installed || display_shape_locked() || getenv("SSBU_DEBUG_REFERENCE_VIEW")) return;
+    hook_hud_projection();
+    {
+        u64 orig = rt_hook_function(0x71004fdc10ull, rt_native(shadow_update, "ultrawide shadow camera"));
+        if (orig) upd_orig = rt_lookup(orig);
+        u64 f1 = rt_hook_function(0x71004fe4f0ull, rt_native(framing_hook, "ultrawide framing"));
+        u64 f2 = rt_hook_function(0x71004fec80ull, rt_native(rec_move_call, "ultrawide move recorder"));
+        if (f1) frame_fn_orig = fdump_orig = rt_lookup(f1);
+        if (f2) move_fn_orig = rt_lookup(f2);
+        if (!f1 || !f2) orig = 0;
+        printf("[aspect] the views' game camera hooks: %s (main+0x4fdc10)\n", orig ? "on" : "NOT hooked");
+    }
+    {
+        u64 orig = rt_hook_function(0x7103555140ull, rt_native(wide_copy, "ultrawide framing for the picture"));
+        if (orig) copy_orig = rt_lookup(orig);
+        u64 prep = rt_hook_function(0x7103747820ull, rt_native(wide_prep, "ultrawide framing put back"));
+        if (prep) prep_orig = rt_lookup(prep);
+        printf("[aspect] wide framing for the picture: %s (main+0x3555140)\n", orig ? "on" : "NOT hooked");
+    }
+    __atomic_store_n(&wide_hooks_installed, 1, __ATOMIC_RELEASE);
+}
+void rt_aspect_hooks_update(void) {
+    static int dbg_panes = -1, dbg_framing = -1;
+    if (dbg_panes < 0) dbg_panes = getenv("SSBU_DEBUG_PANES") != NULL || getenv("SSBU_DEBUG_PANES_MOVED") != NULL;
+    if (dbg_framing < 0) dbg_framing = getenv("SSBU_DEBUG_FRAMING_DUMP") != NULL;
+    const int wide = aspect_native();
+    const int need_hud = !__atomic_load_n(&hud_hooks_installed, __ATOMIC_ACQUIRE) &&
+                         (wide || display_timer() != TIMER_RIGHT || dbg_panes);
+    const int need_wide = !__atomic_load_n(&wide_hooks_installed, __ATOMIC_ACQUIRE) &&
+                          (wide || dbg_framing);
+    if (!need_hud && !need_wide) return;
+    AcquireSRWLockExclusive(&aspect_hooks_lock);
+    if (need_hud && !hud_hooks_installed) {
+        hook_hud_anchors();
+        __atomic_store_n(&hud_hooks_installed, 1, __ATOMIC_RELEASE);
+    }
+    if (need_wide && !wide_hooks_installed) install_wide_hooks_locked();
+    ReleaseSRWLockExclusive(&aspect_hooks_lock);
+}
 
 #else
 int net_match_now(void) { return 0; }   /* (macOS: held at 16:9) */
+void rt_aspect_hooks_update(void) {}
 #endif   /* (ultrawide) */
 
 #ifdef SSBU_STORE_MARKS
@@ -2947,29 +2990,11 @@ static DWORD WINAPI guest_main(LPVOID unused) {
     c->x[1] = 0;
     c->x[2] = rt_native(exception_handler_ready, "exception_handler_ready");
     c->x[3] = rt_native(call_initializers, "call_initializers");
-#ifndef __APPLE__   /* (ultrawide: Windows and Linux) */
-    if (!display_shape_locked()) hook_hud_projection();
-    hook_hud_anchors();   /* (the timer's place is a setting at any shape; the widening parts wait for a wider picture) */   /* (the shape can change between fights: in from the start, passing through at 16:9) */
-    int views = !display_shape_locked() && !getenv("SSBU_DEBUG_REFERENCE_VIEW");   /* (every view's hooks: view and shape can change) */
+#ifndef __APPLE__   /* (ultrawide: Windows and Linux; hooks installed lazily once non-16:9 or custom timer is active) */
+    int views = !display_shape_locked() && !getenv("SSBU_DEBUG_REFERENCE_VIEW");
     if (!views && (getenv("SSBU_DEBUG_FRAMING_DUMP") || getenv("SSBU_DEBUG_REFERENCE_VIEW"))) hook_framing_dump();
-    if (views) {
-        u64 orig = rt_hook_function(0x71004fdc10ull, rt_native(shadow_update, "ultrawide shadow camera"));
-        if (orig) upd_orig = rt_lookup(orig);
-        u64 f1 = rt_hook_function(0x71004fe4f0ull, rt_native(framing_hook, "ultrawide framing"));
-        u64 f2 = rt_hook_function(0x71004fec80ull, rt_native(rec_move_call, "ultrawide move recorder"));
-        if (f1) frame_fn_orig = fdump_orig = rt_lookup(f1);
-        if (f2) move_fn_orig = rt_lookup(f2);
-        if (!f1 || !f2) orig = 0;
-        printf("[aspect] the views' game camera hooks: %s (main+0x4fdc10)\n", orig ? "on" : "NOT hooked");
-    }
-    if (views) {
-        u64 orig = rt_hook_function(0x7103555140ull, rt_native(wide_copy, "ultrawide framing for the picture"));
-        if (orig) copy_orig = rt_lookup(orig);
-        frame_hook_add(FRAME_HOOK_LINE, 300, fight_line, NULL, NULL);
-        u64 prep = rt_hook_function(0x7103747820ull, rt_native(wide_prep, "ultrawide framing put back"));
-        if (prep) prep_orig = rt_lookup(prep);
-        printf("[aspect] wide framing for the picture: %s (main+0x3555140)\n", orig ? "on" : "NOT hooked");
-    }
+    if (views) frame_hook_add(FRAME_HOOK_LINE, 300, fight_line, NULL, NULL);
+    rt_aspect_hooks_update();
 #endif
     phase = "SDK initialisation (nn::init::Start)";
     printf("[boot] nn::init::Start\n");

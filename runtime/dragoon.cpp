@@ -44,6 +44,8 @@ int rt_code_patches_on(void);
 int kernel_rb_switch(void);   /* (kernel.c) */
 int test_fixed_clock(u64 lr);   /* (hle_fight_test.c) */
 GuestFn hle_memcpy, hle_memmove, hle_memset, hle_memcmp, hle_memchr, hle_strlen, hle_strcmp, hle_strncmp, hle_strchr, hle_strcpy;
+GuestFn hle__ZN2nn3hid15GetNpadStyleSetERKj, hle__ZN2nn3hid19GetTouchScreenStateILm16EEEvPNS0_16TouchScreenStateIXT_EEE,
+    hle__ZN2nn3hid21GetSixAxisSensorStateEPNS0_18SixAxisSensorStateERKNS0_19SixAxisSensorHandleE, hle__ZN2nn2pl8IsVrModeEv;
 }
 
 static dragoon_engine *engine;
@@ -524,7 +526,6 @@ void dragoon_ahead(const RtModule *mod) {
         for (u64 i = 0; i < count; i++) {
             const u64 pc = mod->base + i * 4;
             if (!(from[i] & (BEGINS | RETURNS)) || !(from[i] & RAN) != later || rt_native_at(pc)) continue;
-            if (from[i] & RETURNS) hold(pc);
             if (later == 0 || !ran_only || ran_n == 0) pcs[n++] = pc;
         }
         if (later == 0) ran_n = n;
@@ -620,9 +621,6 @@ static __attribute__((noinline)) void runs_here(Cpu *c) {
 #define TAIL_CALL 2    /* (in Cpu.called: continue at c->pc at depth 0, dragoon_tail_call) */
 #define RETRY_CALL 3   /* (in Cpu.called: yield slice and re-enter same HLE call on wake) */
 
-/* Whether the native function that has just come back ended with dragoon_last. */
-static bool went_on(Cpu *c) { return __builtin_expect(c->called == GOES_ON, 0) ? (c->called = 0, true) : (c->called = 0, false); }
-
 /* Where a run may end, compiled code calls this. It costs a few nanoseconds when it goes on. `patch`: other instructions
  * for the one that is there, or NULL. */
 static u64 maybe_back(void *patch, void *state, u64 pc) {
@@ -691,9 +689,11 @@ void dragoon_patches(const RtModule *mod) {
 }
 
 /* Native functions that only look at memory and registers. Compiled code calls them without coming back here. */
-#define LEAVES 32
-static GuestFn *leaves[LEAVES] = {hle_memcpy, hle_memmove, hle_memset, hle_memcmp, hle_memchr, hle_strlen, hle_strcmp,
-                                  hle_strncmp, hle_strchr, hle_strcpy, dragoon_tick};
+#define LEAVES 64
+static GuestFn *leaves[LEAVES] = {
+    hle_memcpy, hle_memmove, hle_memset, hle_memcmp, hle_memchr, hle_strlen, hle_strcmp, hle_strncmp, hle_strchr, hle_strcpy,
+    dragoon_tick, hle__ZN2nn3hid15GetNpadStyleSetERKj, hle__ZN2nn3hid19GetTouchScreenStateILm16EEEvPNS0_16TouchScreenStateIXT_EEE,
+    hle__ZN2nn3hid21GetSixAxisSensorStateEPNS0_18SixAxisSensorStateERKNS0_19SixAxisSensorHandleE, hle__ZN2nn2pl8IsVrModeEv};
 
 static bool is_leaf(GuestFn *fn) {
     for (GuestFn *leaf : leaves) if (fn == leaf) return true;
@@ -712,12 +712,15 @@ static thread_local bool in_leaf;   /* (it must not run the guest: Dragoon's reg
 
 static u64 call_leaf(void *fn, void *state, u64 pc) {
     Cpu *c = (Cpu *)state;
-    u64 back = c->x[30];
     c->called = pc;
     in_leaf = true;
     ((GuestFn *)fn)(c);
     in_leaf = false;
-    return went_on(c) ? DRAGOON_ORIGINAL : back;
+    const u64 how = c->called;
+    c->called = 0;
+    if (__builtin_expect(how == GOES_ON, 0)) return DRAGOON_ORIGINAL;
+    if (__builtin_expect(how == RETRY_CALL, 0)) { c->stop = 1; return pc; }
+    return c->x[30];
 }
 
 void dragoon_watch(u64 addr, GuestFn *fn) {

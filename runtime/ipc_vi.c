@@ -499,6 +499,7 @@ static void show_held(int hold) {   /* (hold: the buffer event is left to ll_rel
     gpu_lat_shown_known = 0;
     if (!shown_cut && !gpu_queue_was_cut(shown_mark)) present_frame(shown, shown_size);   /* (else half drawn: the picture before stays) */
     test_fight_presented();
+    { void rt_aspect_hooks_update(void); rt_aspect_hooks_update(); }
     { void dragoon_trim_if_idle(void); dragoon_trim_if_idle(); }
     { void perf_frame_shown(void); perf_frame_shown(); }   /* (debug_perf_session.c: the session's summary) */
     if (lat_tf) lat_line("S %.3f %.3f %llu %lld %u %u %d %d %d\n", p0, lat_ms(), (unsigned long long)queue.frames, test_fight_frame,

@@ -657,7 +657,14 @@ static void replaced_by_address(const Image *im, u64 base, u64 next, const char 
         if (f->addr >= base + im->text_end || !has_word(entries, (u32)(f->addr - base))) { absent++; continue; }
         *f->orig = dragoon_original(f->addr);
         if (!rb_on && only_for_rollback(f->addr) && !for_pictures_too(f->addr)) continue;
-        if (!rb_on && f->addr == 0x71038fec40) dragoon_leaf((GuestFn *)f->fn);   /* (one step of the Lua collector) */
+        /* Pure leaf wrappers that never call guest code directly (only WRAPPED_LAST / dragoon_hook_after / early return). */
+        switch (f->addr) {
+        case 0x71038fec40: case 0x7103785da0: case 0x7103725030: case 0x710386b0c0:
+        case 0x710361d5f0: case 0x7103618c80: case 0x7103864cb0: case 0x7103619630: case 0x7103619130: case 0x710356dd50:
+        case 0x71022df110: case 0x71022dec30: case 0x71022dc3d0: case 0x7101357e20: case 0x7101358ef0: case 0x710375f020:
+            dragoon_leaf((GuestFn *)f->fn);
+            break;
+        }
         add_func(funcs, f->addr, (GuestFn *)f->fn, ok);
     }
     if (absent) fprintf(stderr, "[boot] %s: %u functions that the runtime wraps are not there\n", name, absent);
