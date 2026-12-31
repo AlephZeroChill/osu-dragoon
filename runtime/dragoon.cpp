@@ -9,10 +9,13 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include <dragoon.h>
 #include <windows.h>   /* (on Linux linux/include/windows.h) */
+#include <algorithm>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <utility>
+#include <vector>
 #ifndef _WIN32
 #include <sys/resource.h>
 #include <sys/uio.h>
@@ -341,6 +344,151 @@ static void write_counts(void) {
 static SRWLOCK hooks = SRWLOCK_INIT;   /* (what `held` and `inlined` say is what the engine has) */
 static void hold(u64 back);
 
+/* HFSort / C3 call-chain clustering over the `ran` prefix of a module's precompile list, grouped under
+ * `mod->entries` so function heads always compile before internal entries (avoiding Around::taken splits). */
+static void order_by_c3(const RtModule *mod, u64 *pcs, size_t count) {
+    if (count < 2) return;
+    std::sort(pcs, pcs + count);
+    count = (size_t)(std::unique(pcs, pcs + count) - pcs);
+
+    std::vector<u64> funcs;
+    funcs.reserve(mod->entry_count);
+    for (u32 i = 0; i < mod->entry_count; i++) funcs.push_back(mod->base + mod->entries[i]);
+    std::sort(funcs.begin(), funcs.end());
+    funcs.erase(std::unique(funcs.begin(), funcs.end()), funcs.end());
+
+    struct Group { u64 key; u64 end_limit; std::vector<u64> members; };
+    std::vector<Group> groups;
+    groups.reserve(count);
+    for (size_t i = 0; i < count; i++) {
+        const u64 p = pcs[i];
+        u64 key = p, end_limit = p + 4096;
+        if (!funcs.empty()) {
+            auto it = std::upper_bound(funcs.begin(), funcs.end(), p);
+            if (it != funcs.begin()) {
+                const u64 fstart = *(it - 1);
+                if (p - fstart < 65536) {
+                    key = fstart;
+                    end_limit = (it != funcs.end()) ? std::min<u64>(*it, fstart + 16384) : (fstart + 16384);
+                }
+            }
+        }
+        if (!groups.empty() && groups.back().key == key) groups.back().members.push_back(p);
+        else groups.push_back({key, end_limit, {p}});
+    }
+    const size_t n = groups.size();
+    if (n < 2) return;
+
+    std::vector<std::pair<u64, u32>> pc_to_group;
+    pc_to_group.reserve(count + n);
+    for (size_t g = 0; g < n; g++) {
+        pc_to_group.emplace_back(groups[g].key, (u32)g);
+        for (u64 m : groups[g].members) pc_to_group.emplace_back(m, (u32)g);
+    }
+    std::sort(pc_to_group.begin(), pc_to_group.end());
+    pc_to_group.erase(std::unique(pc_to_group.begin(), pc_to_group.end()), pc_to_group.end());
+
+    auto spot_weight = [&](u64 pc) -> u64 {
+        const u64 idx = (pc - DRAGOON_CODE) / 4;
+        if (idx >= RAN_COUNT) return 0;
+        if (weights) {
+            const u8 hot = weights[idx] & 0x0Fu;
+            if (hot) return 16ull << (hot - 1);
+        }
+        return (ran && (ran[idx] & RAN)) ? 1 : 0;
+    };
+
+    std::vector<u64> node_weight(n, 0), node_size(n, 64);
+    std::vector<std::vector<std::pair<u32, u64>>> callers(n);
+    const u64 mod_end = mod->base + mod->text_size;
+
+    for (size_t u = 0; u < n; u++) {
+        const u64 start = groups[u].members.front();
+        const u64 next_g = (u + 1 < n) ? groups[u + 1].members.front() : (groups[u].members.back() + 2048);
+        u64 limit = std::min<u64>(groups[u].end_limit, std::max<u64>(groups[u].members.back() + 512, next_g));
+        if (limit > mod_end) limit = mod_end;
+        const u64 scan_end = start + std::min<u64>(limit > start ? (limit - start) : 256, 16384);
+        u64 w_max = spot_weight(start);
+        u32 scanned = 0, hot_insns = 0;
+        for (u64 pc = start; pc < scan_end; pc += 4) {
+            if (!is_code(pc)) break;
+            const u32 word = ld32(pc);
+            scanned++;
+            const u64 sw = spot_weight(pc);
+            if (sw > w_max) w_max = sw;
+            if (sw > 0) hot_insns++;
+            if ((word >> 26) == 0x25u) {
+                i64 disp = (i64)(word & 0x03FFFFFFu) << 2;
+                if (disp & (1ll << 27)) disp |= ~((1ll << 28) - 1);
+                const u64 target = (u64)((i64)pc + disp);
+                auto it = std::lower_bound(pc_to_group.begin(), pc_to_group.end(), std::pair<u64, u32>{target, 0u});
+                if (it != pc_to_group.end() && it->first == target) {
+                    const u32 v = it->second;
+                    if (v != u) {
+                        const u64 ew = sw > 0 ? sw : (w_max > 0 ? w_max : 1);
+                        auto &list = callers[v];
+                        bool found = false;
+                        for (auto &kv : list) if (kv.first == u) { kv.second += ew; found = true; break; }
+                        if (!found) list.emplace_back((u32)u, ew);
+                    }
+                }
+            }
+        }
+        node_weight[u] = w_max;
+        node_size[u] = std::max<u64>(32, (u64)(hot_insns > 0 ? hot_insns : scanned) * 16);
+    }
+
+    std::vector<u32> order(n), cluster_of(n);
+    std::vector<std::vector<u32>> clusters(n);
+    std::vector<u64> c_weight(n), c_size(n);
+    for (size_t i = 0; i < n; i++) {
+        order[i] = cluster_of[i] = (u32)i;
+        clusters[i].push_back((u32)i);
+        c_weight[i] = node_weight[i];
+        c_size[i] = node_size[i];
+    }
+    std::stable_sort(order.begin(), order.end(), [&](u32 a, u32 b) { return node_weight[a] > node_weight[b]; });
+
+    constexpr u64 kMaxCluster = 1024ull * 1024ull;
+    for (u32 v : order) {
+        if (node_weight[v] == 0 || callers[v].empty()) continue;
+        const u32 cv = cluster_of[v];
+        u32 best_u = UINT32_MAX;
+        u64 best_w = 0;
+        for (const auto &kv : callers[v]) {
+            if (cluster_of[kv.first] == cv || node_weight[kv.first] == 0) continue;
+            if (kv.second > best_w) { best_w = kv.second; best_u = kv.first; }
+        }
+        if (best_u == UINT32_MAX) continue;
+        const u32 cu = cluster_of[best_u];
+        const u64 new_size = c_size[cu] + c_size[cv];
+        if (new_size > kMaxCluster) continue;
+        const u64 new_weight = c_weight[cu] + c_weight[cv];
+        auto ok = [&](u64 cw, u64 cs) { return (double)new_weight * (double)cs * 8.0 >= (double)cw * (double)new_size; };
+        if (!ok(c_weight[cu], c_size[cu]) || !ok(c_weight[cv], c_size[cv])) continue;
+        for (u32 node : clusters[cv]) cluster_of[node] = cu;
+        clusters[cu].insert(clusters[cu].end(), clusters[cv].begin(), clusters[cv].end());
+        clusters[cv].clear();
+        c_weight[cu] = new_weight;
+        c_size[cu] = new_size;
+    }
+
+    std::vector<u32> active;
+    active.reserve(n);
+    for (size_t i = 0; i < n; i++) if (!clusters[i].empty()) active.push_back((u32)i);
+    std::stable_sort(active.begin(), active.end(), [&](u32 a, u32 b) {
+        const bool ha = c_weight[a] > 0, hb = c_weight[b] > 0;
+        if (ha != hb) return ha;
+        if (!ha) return groups[clusters[a][0]].key < groups[clusters[b][0]].key;
+        return (double)c_weight[a] * (double)c_size[b] > (double)c_weight[b] * (double)c_size[a];
+    });
+
+    size_t out_i = 0;
+    for (u32 cid : active)
+        for (u32 node : clusters[cid])
+            for (u64 m : groups[node].members) pcs[out_i++] = m;
+}
+
 void dragoon_ahead(const RtModule *mod) {
     for (u64 at = mod->base; at < mod->base + mod->image_size; at += PART)
         __atomic_store_n(&image_end[(at - DRAGOON_CODE) / PART], mod->base + mod->image_size, __ATOMIC_RELEASE);
@@ -358,14 +506,25 @@ void dragoon_ahead(const RtModule *mod) {
     if (!pcs) return;
     for (u32 i = 0; i < mod->entry_count && !from; i++)
         if (!rt_native_at(mod->base + mod->entries[i])) pcs[n++] = mod->base + mod->entries[i];
-    /* What has run comes first: the game is more likely to need it soon. */
-    for (int later = 0; later < 2; later++)
+    const char *ro = getenv("SSBU_DRAGOON_RAN_ONLY");
+    const bool ran_only = !(ro && *ro == '0');
+    /* What has run comes first: the game is more likely to need it soon. When we already have RAN data
+     * for this module (`ran_n > 0`), skip never-run code so workers do not spend tens of seconds and
+     * hundreds of MB on dead functions; unseen modules (`ran_n == 0`) still precompile in full. */
+    size_t ran_n = 0;
+    for (int later = 0; later < 2; later++) {
         for (u64 i = 0; i < count; i++) {
             const u64 pc = mod->base + i * 4;
             if (!(from[i] & (BEGINS | RETURNS)) || !(from[i] & RAN) != later || rt_native_at(pc)) continue;
             if (from[i] & RETURNS) hold(pc);
-            pcs[n++] = pc;
+            if (later == 0 || !ran_only || ran_n == 0) pcs[n++] = pc;
         }
+        if (later == 0) ran_n = n;
+    }
+    const char *c3 = getenv("SSBU_DRAGOON_C3");
+    const char *c3_alt = getenv("DRAGOON_C3");
+    const bool want_c3 = !(c3 && *c3 == '0') && !(c3_alt && *c3_alt == '0');
+    if (want_c3 && weights && ran_n >= 2) order_by_c3(mod, pcs, ran_n);
     dragoon_precompile(engine, pcs, n, NULL);
     free(pcs);
 }
