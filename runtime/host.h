@@ -42,6 +42,9 @@ void dragoon_last(Cpu *c, GuestFn *orig);
 #define ORIGINAL_LAST(c, orig) dragoon_last(c, orig)
 void dragoon_wrapped_last(Cpu *c, u64 addr, GuestFn *orig);
 #define WRAPPED_LAST(c, addr) dragoon_wrapped_last(c, 0x##addr##ull, f_##addr##_orig)   /* (in HLE_WRAP(addr)) */
+void dragoon_tail_call(Cpu *c, u64 target);
+void dragoon_retry_call(Cpu *c);
+void dragoon_hook_after(Cpu *c, void (*post)(Cpu *c, u64 user), u64 user);
 /* Guest memory is mapped RT_MEMBASE above the guest's addresses (recomp.h: 0 but on macOS), so
  * a guest address handed to the host - as a pointer, to the C library, to the OS - goes through
  * these, as recomp.h's ld and st helpers do. */

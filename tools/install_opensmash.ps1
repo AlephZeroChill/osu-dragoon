@@ -1414,7 +1414,7 @@ function Update-FromZipLocked {
     if ($env:SSBU_UPDATE_LONG_EXTRACT -eq '1') { $extract = Join-Path $work 'extract'; Expand-Zip $zip $extract; $skip = @() }
     else { [void](Expand-ZipShort $zip $extract -Skip $skip -Optional $optional) }
     $top = @(Get-ChildItem -LiteralPath $extract -Directory)
-    if ($top.Count -ne 1 -or -not (Test-Path -LiteralPath (Join-Path $top[0].FullName 'tools\recomp.py'))) {
+    if ($top.Count -ne 1 -or -not (Test-Path -LiteralPath (Join-Path $top[0].FullName 'tools\dragoon.py'))) {
         throw 'The downloaded OpenSmash does not look complete; nothing was changed. Run this again.'
     }
     $src = $top[0].FullName
@@ -1485,7 +1485,7 @@ function Get-MissingSourceFiles {
     <# The files every build reads that this folder lacks (relative paths): a sign of sources not all in place. #>
     param([string]$Dir)
     $out = @()
-    foreach ($f in @('runtime\recomp.h', 'runtime\gpu_shader_cache.h', 'tools\recomp.py', 'tools\build_game.py', 'tools\cc.py')) {
+    foreach ($f in @('runtime\recomp.h', 'runtime\gpu_shader_cache.h', 'tools\dragoon.py', 'tools\build_game.py', 'tools\cc.py')) {
         if (-not (Test-Path -LiteralPath (Join-Path $Dir $f) -PathType Leaf)) { $out += $f }
     }
     return $out

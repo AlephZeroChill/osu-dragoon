@@ -569,7 +569,7 @@ def update_from_zip(old, new, new_date):
     with zipfile.ZipFile(zip_path) as z:
         names = [n for n in z.namelist() if not n.endswith("/")]
         tops = {n.split("/", 1)[0] for n in z.namelist()}
-        if len(tops) != 1 or f"{next(iter(tops))}/tools/recomp.py" not in names:
+        if len(tops) != 1 or f"{next(iter(tops))}/tools/dragoon.py" not in names:
             raise Stop("The downloaded OpenSmash does not look complete; nothing was changed. Run this again.")
         top = next(iter(tops)) + "/"
         files = {}

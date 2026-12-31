@@ -9,13 +9,10 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include <dragoon.h>
 #include <windows.h>   /* (on Linux linux/include/windows.h) */
-#include <algorithm>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <utility>
-#include <vector>
 #ifndef _WIN32
 #ifdef __linux__
 #include <malloc.h>
@@ -353,48 +350,118 @@ static SRWLOCK hooks = SRWLOCK_INIT;   /* (what `held` and `inlined` say is what
 static void hold(u64 back);
 
 /* HFSort / C3 call-chain clustering over the `ran` prefix of a module's precompile list, grouped under
- * `mod->entries` so function heads always compile before internal entries (avoiding Around::taken splits). */
+ * `mod->entries` so function heads always compile before internal entries (avoiding Around::taken splits).
+ * Kept free of C++ STL containers so Windows links without libcpmt.lib (deps/msvc ships only the C runtime). */
+struct C3PcGroup { u64 pc; u32 grp; };
+struct C3Edge { u32 caller; u64 weight; };
+struct C3EdgeList { C3Edge *data; u32 len, cap; };
+struct C3U32List { u32 *data; u32 len, cap; };
+struct C3OrderItem { u32 idx; u64 weight; };
+struct C3ClusterItem { u32 cid; u64 weight, size, first_key; };
+
+static int c3_cmp_u64(const void *a, const void *b) {
+    u64 x = *(const u64 *)a, y = *(const u64 *)b;
+    return (x > y) - (x < y);
+}
+static int c3_cmp_pcg(const void *a, const void *b) {
+    const C3PcGroup *x = (const C3PcGroup *)a, *y = (const C3PcGroup *)b;
+    if (x->pc != y->pc) return (x->pc > y->pc) - (x->pc < y->pc);
+    return (x->grp > y->grp) - (x->grp < y->grp);
+}
+static int c3_cmp_order(const void *a, const void *b) {
+    const C3OrderItem *x = (const C3OrderItem *)a, *y = (const C3OrderItem *)b;
+    if (x->weight != y->weight) return (x->weight < y->weight) - (x->weight > y->weight);
+    return (x->idx > y->idx) - (x->idx < y->idx);
+}
+static int c3_cmp_cluster(const void *a, const void *b) {
+    const C3ClusterItem *x = (const C3ClusterItem *)a, *y = (const C3ClusterItem *)b;
+    int hx = x->weight > 0, hy = y->weight > 0;
+    if (hx != hy) return hy - hx;
+    if (!hx) return (x->first_key > y->first_key) - (x->first_key < y->first_key);
+    double lx = (double)x->weight * (double)y->size, ly = (double)y->weight * (double)x->size;
+    if (lx != ly) return (lx < ly) - (lx > ly);
+    return (x->cid > y->cid) - (x->cid < y->cid);
+}
+static size_t c3_unique_u64(u64 *a, size_t n) {
+    if (n < 2) return n;
+    size_t w = 1;
+    for (size_t i = 1; i < n; i++) if (a[i] != a[w - 1]) a[w++] = a[i];
+    return w;
+}
+static size_t c3_upper_u64(const u64 *a, size_t n, u64 v) {
+    size_t lo = 0, hi = n;
+    while (lo < hi) { size_t m = lo + (hi - lo) / 2; if (a[m] <= v) lo = m + 1; else hi = m; }
+    return lo;
+}
+static size_t c3_lower_pcg(const C3PcGroup *a, size_t n, u64 pc) {
+    size_t lo = 0, hi = n;
+    while (lo < hi) { size_t m = lo + (hi - lo) / 2; if (a[m].pc < pc) lo = m + 1; else hi = m; }
+    return lo;
+}
+static void c3_u32_push(C3U32List *l, u32 v) {
+    if (l->len == l->cap) {
+        l->cap = l->cap ? l->cap * 2 : 4;
+        l->data = (u32 *)realloc(l->data, (size_t)l->cap * sizeof *l->data);
+    }
+    l->data[l->len++] = v;
+}
+static void c3_edge_add(C3EdgeList *l, u32 caller, u64 ew) {
+    for (u32 i = 0; i < l->len; i++) if (l->data[i].caller == caller) { l->data[i].weight += ew; return; }
+    if (l->len == l->cap) {
+        l->cap = l->cap ? l->cap * 2 : 4;
+        l->data = (C3Edge *)realloc(l->data, (size_t)l->cap * sizeof *l->data);
+    }
+    l->data[l->len++] = {caller, ew};
+}
+
 static void order_by_c3(const RtModule *mod, u64 *pcs, size_t count) {
     if (count < 2) return;
-    std::sort(pcs, pcs + count);
-    count = (size_t)(std::unique(pcs, pcs + count) - pcs);
+    qsort(pcs, count, sizeof *pcs, c3_cmp_u64);
+    count = c3_unique_u64(pcs, count);
 
-    std::vector<u64> funcs;
-    funcs.reserve(mod->entry_count);
-    for (u32 i = 0; i < mod->entry_count; i++) funcs.push_back(mod->base + mod->entries[i]);
-    std::sort(funcs.begin(), funcs.end());
-    funcs.erase(std::unique(funcs.begin(), funcs.end()), funcs.end());
+    size_t nfuncs = mod->entry_count;
+    u64 *funcs = nfuncs ? (u64 *)malloc(nfuncs * sizeof *funcs) : NULL;
+    for (size_t i = 0; i < nfuncs; i++) funcs[i] = mod->base + mod->entries[i];
+    if (nfuncs) { qsort(funcs, nfuncs, sizeof *funcs, c3_cmp_u64); nfuncs = c3_unique_u64(funcs, nfuncs); }
 
-    struct Group { u64 key; u64 end_limit; std::vector<u64> members; };
-    std::vector<Group> groups;
-    groups.reserve(count);
+    struct Group { u64 key; u64 end_limit; size_t m0, mlen; };
+    Group *groups = (Group *)malloc(count * sizeof *groups);
+    u64 *members = (u64 *)malloc(count * sizeof *members);
+    size_t n = 0;
     for (size_t i = 0; i < count; i++) {
         const u64 p = pcs[i];
         u64 key = p, end_limit = p + 4096;
-        if (!funcs.empty()) {
-            auto it = std::upper_bound(funcs.begin(), funcs.end(), p);
-            if (it != funcs.begin()) {
-                const u64 fstart = *(it - 1);
+        if (nfuncs) {
+            size_t pos = c3_upper_u64(funcs, nfuncs, p);
+            if (pos > 0) {
+                const u64 fstart = funcs[pos - 1];
                 if (p - fstart < 65536) {
                     key = fstart;
-                    end_limit = (it != funcs.end()) ? std::min<u64>(*it, fstart + 16384) : (fstart + 16384);
+                    end_limit = (pos < nfuncs && funcs[pos] < fstart + 16384) ? funcs[pos] : (fstart + 16384);
                 }
             }
         }
-        if (!groups.empty() && groups.back().key == key) groups.back().members.push_back(p);
-        else groups.push_back({key, end_limit, {p}});
+        members[i] = p;
+        if (n > 0 && groups[n - 1].key == key) groups[n - 1].mlen++;
+        else groups[n++] = {key, end_limit, i, 1};
     }
-    const size_t n = groups.size();
-    if (n < 2) return;
+    free(funcs);
+    if (n < 2) { free(groups); free(members); return; }
 
-    std::vector<std::pair<u64, u32>> pc_to_group;
-    pc_to_group.reserve(count + n);
+    C3PcGroup *pc_to_group = (C3PcGroup *)malloc((count + n) * sizeof *pc_to_group);
+    size_t npcg = 0;
     for (size_t g = 0; g < n; g++) {
-        pc_to_group.emplace_back(groups[g].key, (u32)g);
-        for (u64 m : groups[g].members) pc_to_group.emplace_back(m, (u32)g);
+        pc_to_group[npcg++] = {groups[g].key, (u32)g};
+        for (size_t k = 0; k < groups[g].mlen; k++) pc_to_group[npcg++] = {members[groups[g].m0 + k], (u32)g};
     }
-    std::sort(pc_to_group.begin(), pc_to_group.end());
-    pc_to_group.erase(std::unique(pc_to_group.begin(), pc_to_group.end()), pc_to_group.end());
+    qsort(pc_to_group, npcg, sizeof *pc_to_group, c3_cmp_pcg);
+    {
+        size_t w = 1;
+        for (size_t i = 1; i < npcg; i++)
+            if (pc_to_group[i].pc != pc_to_group[w - 1].pc || pc_to_group[i].grp != pc_to_group[w - 1].grp)
+                pc_to_group[w++] = pc_to_group[i];
+        npcg = w;
+    }
 
     auto spot_weight = [&](u64 pc) -> u64 {
         const u64 idx = (pc - DRAGOON_CODE) / 4;
@@ -406,16 +473,22 @@ static void order_by_c3(const RtModule *mod, u64 *pcs, size_t count) {
         return (ran && (ran[idx] & RAN)) ? 1 : 0;
     };
 
-    std::vector<u64> node_weight(n, 0), node_size(n, 64);
-    std::vector<std::vector<std::pair<u32, u64>>> callers(n);
+    u64 *node_weight = (u64 *)calloc(n, sizeof *node_weight);
+    u64 *node_size = (u64 *)malloc(n * sizeof *node_size);
+    C3EdgeList *callers = (C3EdgeList *)calloc(n, sizeof *callers);
     const u64 mod_end = mod->base + mod->text_size;
 
     for (size_t u = 0; u < n; u++) {
-        const u64 start = groups[u].members.front();
-        const u64 next_g = (u + 1 < n) ? groups[u + 1].members.front() : (groups[u].members.back() + 2048);
-        u64 limit = std::min<u64>(groups[u].end_limit, std::max<u64>(groups[u].members.back() + 512, next_g));
+        const u64 start = members[groups[u].m0];
+        const u64 last_m = members[groups[u].m0 + groups[u].mlen - 1];
+        const u64 next_g = (u + 1 < n) ? members[groups[u + 1].m0] : (last_m + 2048);
+        u64 span = last_m + 512;
+        if (next_g > span) span = next_g;
+        u64 limit = groups[u].end_limit < span ? groups[u].end_limit : span;
         if (limit > mod_end) limit = mod_end;
-        const u64 scan_end = start + std::min<u64>(limit > start ? (limit - start) : 256, 16384);
+        u64 len = limit > start ? (limit - start) : 256;
+        if (len > 16384) len = 16384;
+        const u64 scan_end = start + len;
         u64 w_max = spot_weight(start);
         u32 scanned = 0, hot_insns = 0;
         for (u64 pc = start; pc < scan_end; pc += 4) {
@@ -429,43 +502,48 @@ static void order_by_c3(const RtModule *mod, u64 *pcs, size_t count) {
                 i64 disp = (i64)(word & 0x03FFFFFFu) << 2;
                 if (disp & (1ll << 27)) disp |= ~((1ll << 28) - 1);
                 const u64 target = (u64)((i64)pc + disp);
-                auto it = std::lower_bound(pc_to_group.begin(), pc_to_group.end(), std::pair<u64, u32>{target, 0u});
-                if (it != pc_to_group.end() && it->first == target) {
-                    const u32 v = it->second;
+                size_t pos = c3_lower_pcg(pc_to_group, npcg, target);
+                if (pos < npcg && pc_to_group[pos].pc == target) {
+                    const u32 v = pc_to_group[pos].grp;
                     if (v != u) {
                         const u64 ew = sw > 0 ? sw : (w_max > 0 ? w_max : 1);
-                        auto &list = callers[v];
-                        bool found = false;
-                        for (auto &kv : list) if (kv.first == u) { kv.second += ew; found = true; break; }
-                        if (!found) list.emplace_back((u32)u, ew);
+                        c3_edge_add(&callers[v], (u32)u, ew);
                     }
                 }
             }
         }
         node_weight[u] = w_max;
-        node_size[u] = std::max<u64>(32, (u64)(hot_insns > 0 ? hot_insns : scanned) * 16);
+        u64 sz = (u64)(hot_insns > 0 ? hot_insns : scanned) * 16;
+        node_size[u] = sz > 32 ? sz : 32;
     }
+    free(pc_to_group);
 
-    std::vector<u32> order(n), cluster_of(n);
-    std::vector<std::vector<u32>> clusters(n);
-    std::vector<u64> c_weight(n), c_size(n);
+    C3OrderItem *order = (C3OrderItem *)malloc(n * sizeof *order);
+    u32 *cluster_of = (u32 *)malloc(n * sizeof *cluster_of);
+    C3U32List *clusters = (C3U32List *)calloc(n, sizeof *clusters);
+    u64 *c_weight = (u64 *)malloc(n * sizeof *c_weight);
+    u64 *c_size = (u64 *)malloc(n * sizeof *c_size);
     for (size_t i = 0; i < n; i++) {
-        order[i] = cluster_of[i] = (u32)i;
-        clusters[i].push_back((u32)i);
+        order[i] = {(u32)i, node_weight[i]};
+        cluster_of[i] = (u32)i;
+        c3_u32_push(&clusters[i], (u32)i);
         c_weight[i] = node_weight[i];
         c_size[i] = node_size[i];
     }
-    std::stable_sort(order.begin(), order.end(), [&](u32 a, u32 b) { return node_weight[a] > node_weight[b]; });
+    qsort(order, n, sizeof *order, c3_cmp_order);
 
-    constexpr u64 kMaxCluster = 1024ull * 1024ull;
-    for (u32 v : order) {
-        if (node_weight[v] == 0 || callers[v].empty()) continue;
+    const u64 kMaxCluster = 1024ull * 1024ull;
+    for (size_t oi = 0; oi < n; oi++) {
+        const u32 v = order[oi].idx;
+        if (node_weight[v] == 0 || callers[v].len == 0) continue;
         const u32 cv = cluster_of[v];
         u32 best_u = UINT32_MAX;
         u64 best_w = 0;
-        for (const auto &kv : callers[v]) {
-            if (cluster_of[kv.first] == cv || node_weight[kv.first] == 0) continue;
-            if (kv.second > best_w) { best_w = kv.second; best_u = kv.first; }
+        for (u32 ei = 0; ei < callers[v].len; ei++) {
+            u32 u = callers[v].data[ei].caller;
+            u64 ew = callers[v].data[ei].weight;
+            if (cluster_of[u] == cv || node_weight[u] == 0) continue;
+            if (ew > best_w) { best_w = ew; best_u = u; }
         }
         if (best_u == UINT32_MAX) continue;
         const u32 cu = cluster_of[best_u];
@@ -474,27 +552,37 @@ static void order_by_c3(const RtModule *mod, u64 *pcs, size_t count) {
         const u64 new_weight = c_weight[cu] + c_weight[cv];
         auto ok = [&](u64 cw, u64 cs) { return (double)new_weight * (double)cs * 8.0 >= (double)cw * (double)new_size; };
         if (!ok(c_weight[cu], c_size[cu]) || !ok(c_weight[cv], c_size[cv])) continue;
-        for (u32 node : clusters[cv]) cluster_of[node] = cu;
-        clusters[cu].insert(clusters[cu].end(), clusters[cv].begin(), clusters[cv].end());
-        clusters[cv].clear();
+        for (u32 k = 0; k < clusters[cv].len; k++) {
+            u32 node = clusters[cv].data[k];
+            cluster_of[node] = cu;
+            c3_u32_push(&clusters[cu], node);
+        }
+        clusters[cv].len = 0;
         c_weight[cu] = new_weight;
         c_size[cu] = new_size;
     }
 
-    std::vector<u32> active;
-    active.reserve(n);
-    for (size_t i = 0; i < n; i++) if (!clusters[i].empty()) active.push_back((u32)i);
-    std::stable_sort(active.begin(), active.end(), [&](u32 a, u32 b) {
-        const bool ha = c_weight[a] > 0, hb = c_weight[b] > 0;
-        if (ha != hb) return ha;
-        if (!ha) return groups[clusters[a][0]].key < groups[clusters[b][0]].key;
-        return (double)c_weight[a] * (double)c_size[b] > (double)c_weight[b] * (double)c_size[a];
-    });
+    C3ClusterItem *active = (C3ClusterItem *)malloc(n * sizeof *active);
+    size_t nactive = 0;
+    for (size_t i = 0; i < n; i++)
+        if (clusters[i].len > 0)
+            active[nactive++] = {(u32)i, c_weight[i], c_size[i], groups[clusters[i].data[0]].key};
+    qsort(active, nactive, sizeof *active, c3_cmp_cluster);
 
     size_t out_i = 0;
-    for (u32 cid : active)
-        for (u32 node : clusters[cid])
-            for (u64 m : groups[node].members) pcs[out_i++] = m;
+    for (size_t ai = 0; ai < nactive; ai++) {
+        u32 cid = active[ai].cid;
+        for (u32 k = 0; k < clusters[cid].len; k++) {
+            u32 node = clusters[cid].data[k];
+            for (size_t m = 0; m < groups[node].mlen; m++) pcs[out_i++] = members[groups[node].m0 + m];
+        }
+    }
+
+    free(active);
+    for (size_t i = 0; i < n; i++) { free(callers[i].data); free(clusters[i].data); }
+    free(callers); free(clusters); free(order); free(cluster_of);
+    free(c_weight); free(c_size); free(node_weight); free(node_size);
+    free(groups); free(members);
 }
 
 static volatile u32 ahead_gen, ahead_trimmed;

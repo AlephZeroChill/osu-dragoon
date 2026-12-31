@@ -92,6 +92,43 @@ def include():
     return os.path.join(folder(), "crates", "dragoon-capi", "include")
 
 
+def _windows_cargo_env():
+    """Extra CC/AR/CFLAGS env vars for building dragoon-capi (including dragoon-interp C) targeting x86_64-pc-windows-msvc."""
+    if TOOLS not in sys.path:
+        sys.path.insert(0, TOOLS)
+    import cc
+    import glob
+
+    extra = {}
+    clang_dir = os.path.dirname(cc.CLANG)
+    ext = ".exe" if os.name == "nt" else ""
+    if clang_dir:
+        clang_bin = os.path.join(clang_dir, "clang" + ext)
+        if os.path.isfile(clang_bin) and not os.environ.get("CC_x86_64_pc_windows_msvc"):
+            extra["CC_x86_64_pc_windows_msvc"] = clang_bin
+        for tool in ("llvm-ar" + ext, "llvm-lib" + ext):
+            p = os.path.join(clang_dir, tool)
+            if os.path.isfile(p) and not os.environ.get("AR_x86_64_pc_windows_msvc"):
+                extra["AR_x86_64_pc_windows_msvc"] = p
+                break
+    if cc.WINSYSROOT and not os.environ.get("CFLAGS_x86_64_pc_windows_msvc"):
+        cflags = []
+        for pat in (
+            os.path.join(cc.WINSYSROOT, "VC", "Tools", "MSVC", "*", "include"),
+            os.path.join(cc.WINSYSROOT, "Windows Kits", "10", "Include", "*", "ucrt"),
+            os.path.join(cc.WINSYSROOT, "Windows Kits", "10", "Include", "*", "shared"),
+            os.path.join(cc.WINSYSROOT, "Windows Kits", "10", "Include", "*", "um"),
+        ):
+            found = sorted(glob.glob(pat))
+            if found:
+                cflags += ["-idirafter", f'"{found[-1]}"']
+        if cc.ANY_CASE:
+            cflags += ["-Xclang", "-ivfsoverlay", "-Xclang", f'"{cc.ANY_CASE}"']
+        if cflags:
+            extra["CFLAGS_x86_64_pc_windows_msvc"] = " ".join(cflags)
+    return extra
+
+
 def library(target, triple=None):
     """Dragoon's library, built by Cargo in the folder `target` if need be."""
     name = "CARGO_TARGET_" + (triple or "").upper().replace("-", "_") + "_RUSTFLAGS"
@@ -99,10 +136,14 @@ def library(target, triple=None):
     if os.environ.get("SSBU_LINUX_SYSROOT", "").strip() == "1" or triple == WINDOWS and os.name != "nt":
         crates = os.environ.get("CARGO_HOME") or os.path.join(os.path.expanduser("~"), ".cargo")
         flags += [f"--remap-path-prefix={where}={name_there}" for where, name_there in ((crates, "cargo"), (folder(), "dragoon"))]
+    env = {**os.environ}
+    if triple == WINDOWS:
+        env[name] = "-Ctarget-feature=+crt-static"
+        env.update(_windows_cargo_env())
+    if flags:
+        env["RUSTFLAGS"] = " ".join(flags)
     r = subprocess.run(["cargo", "build", "--quiet", "--release", "--package", "dragoon-capi", "--target-dir", target,
-                        *(["--target", triple] if triple else [])], cwd=folder(),
-                       env={**os.environ, **({name: "-Ctarget-feature=+crt-static"} if triple == WINDOWS else {}),
-                            **({"RUSTFLAGS": " ".join(flags)} if flags else {})})
+                        *(["--target", triple] if triple else [])], cwd=folder(), env=env)
     if r.returncode:
         raise SystemExit(f"Dragoon did not build in {folder()} (SSBU_DRAGOON_DIR names another place)"
                          + (f". It needs Rust's libraries for Windows: rustup target add {triple}" if triple else ""))
@@ -174,9 +215,149 @@ def ready(tree, name):
 
 
 def commands(tree, jobs):
-    program = [sys.executable, os.path.join(TOOLS, "linux", "build_linux.py"), "--port", tree,
-               "--out", os.path.join(tree, "build-linux"), "--jobs", str(jobs)]
-    return [] if shipped(tree) else [program]
+    if shipped(tree):
+        return []
+    if sys.platform == "win32":
+        program = [sys.executable, os.path.join(TOOLS, "dragoon.py"), "--windows",
+                   "--out", os.path.join(tree, "build"), "--jobs", str(jobs)]
+    else:
+        program = [sys.executable, os.path.join(TOOLS, "linux", "build_linux.py"), "--port", tree,
+                   "--out", os.path.join(tree, "build-linux"), "--jobs", str(jobs)]
+    return [program]
+
+
+def windows_runtime_sources(runtime):
+    """Runtime C/C++ sources compiled into build/ssbu.exe on Windows (tools/cc.py)."""
+    sources = [n for n in sorted(os.listdir(runtime))
+               if re.fullmatch(r"(host|kernel|gpu\w*|hle\w*|ipc\w*|debug\w*|net\w*|one_cache)\.c", n)]
+    sources += list(SOURCES)
+    return sources
+
+
+def _write_if_changed(path, text):
+    try:
+        with open(path, encoding="utf-8") as f:
+            if f.read() == text:
+                return
+    except OSError:
+        pass
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+
+
+def windows_program(out, jobs=None):
+    """Build <out>/ssbu.exe with Dragoon (clang-cl + lld-link via tools/cc.py). Works natively on Windows and
+    cross-compiled from Linux against deps/msvc."""
+    from collections import Counter
+    import shutil
+    import time
+
+    if TOOLS not in sys.path:
+        sys.path.insert(0, TOOLS)
+    import build_commit
+    import cc
+    import isa
+    import ladder
+    import objcache
+    import progress
+    import this_pc
+
+    t0 = time.time()
+    out = os.path.abspath(out)
+    os.makedirs(out, exist_ok=True)
+    exe = os.path.join(out, "ssbu.exe")
+    jit = library(os.path.join(out, "dragoon"), WINDOWS)
+    rt_dir = os.path.join(out, "rt")
+    os.makedirs(rt_dir, exist_ok=True)
+
+    record, compiler = objcache.Record(rt_dir), objcache.compiler_id(cc.CLANG)
+    headers = objcache.digest_files([os.path.join(cc.RUNTIME, n) for n in sorted(os.listdir(cc.RUNTIME)) if n.endswith(".h")])
+    job_groups, keys, why = {}, {}, Counter()
+    print(f"instruction set: {cc.ISA} ({cc.ISA_WHY})")
+
+    def want(src, obj, opt, flags):
+        keys[obj] = record.entry([src], cc.compile_command(src, obj, opt, flags), compiler, headers)
+        reason = record.check(obj, keys[obj])
+        if reason:
+            why[reason] += 1
+            job_groups.setdefault(tuple(flags), []).append((src, obj, opt))
+
+    rt_flags = [*cc.CFLAGS, "/DSSBU_DRAGOON", "/I", include()]
+    sources = windows_runtime_sources(cc.RUNTIME)
+    for n in sources:
+        want(os.path.join(cc.RUNTIME, n), os.path.join(rt_dir, os.path.splitext(n)[0] + ".obj"), "/O2", rt_flags)
+
+    decode_src = os.path.join(os.path.dirname(os.path.abspath(cc.RUNTIME)), "ssbu-recomp", "runtime", "tex_decode.c")
+    decode_obj = os.path.join(rt_dir, "tex_decode.obj")
+    if os.path.isfile(decode_src):
+        want(decode_src, decode_obj, "/O2", [*rt_flags, "/I" + os.path.dirname(decode_src)])
+
+    check = os.path.join(rt_dir, "cpu_check.obj")
+    want(os.path.join(cc.RUNTIME, "cpu_check.c"), check, "/O2", cc.CHECK_CFLAGS)
+
+    names, _addrs, _exp = runtime_functions(cc.RUNTIME)
+    table = os.path.join(rt_dir, "hle_table.c")
+    _write_if_changed(table, '#include "host.h"\n\n' + "".join(f"GuestFn hle_{n};\n" for n in names)
+                      + "const HleEntry hle_table[] = {\n" + "".join(f'    {{"{n}", hle_{n}}},\n' for n in names)
+                      + f"    {{0, 0}}\n}};\nconst u32 hle_count = {len(names)};\n")
+    want(table, table[:-2] + ".obj", "/O1", rt_flags)
+
+    funcs = os.path.join(rt_dir, FUNCS)
+    _write_if_changed(funcs, funcs_text(cc.RUNTIME))
+    want(funcs, funcs[:-2] + ".obj", "/O1", rt_flags)
+
+    natives = os.path.join(rt_dir, RUNTIME)
+    _write_if_changed(natives, runtime_text(cc.RUNTIME))
+    want(natives, natives[:-2] + ".obj", "/O1", rt_flags)
+
+    every = [job for group in job_groups.values() for job in group]
+    failures = []
+    steps = ladder.Ladder(progress.level_cost, "clang-cl", memory=ladder.memory_setting())
+    njobs = max(1, int(jobs or min(os.cpu_count() or 4, 8)))
+    try:
+        if objcache.summary(why):
+            print(f"runtime: {objcache.summary(why)}")
+        if every:
+            record.forget([obj for _src, obj, _opt in every])
+            for _src, obj, _opt in every:
+                if os.path.exists(obj):
+                    os.remove(obj)
+            for flags, group in job_groups.items():
+                failures.extend(cc.compile_each(
+                    group, njobs,
+                    compiled=lambda job, _level: record.compiled(job[1], keys[job[1]]),
+                    flags=list(flags), steps=steps))
+    finally:
+        steps.end(out)
+    record.save()
+    for src, err in failures:
+        print(f"FAILED {os.path.basename(src)}:\n{err[:4000]}")
+    if failures:
+        return False
+
+    objs = [os.path.join(rt_dir, os.path.splitext(n)[0] + ".obj") for n in sources]
+    objs += [check, table[:-2] + ".obj", funcs[:-2] + ".obj", natives[:-2] + ".obj"]
+    if os.path.isfile(decode_src):
+        objs.append(decode_obj)
+
+    cc.link(objs, exe, libs=[jit, *SYSTEM_LIBS])
+    build_commit.record(exe)
+    write_note(os.path.join(out, NOTE))
+    isa.record(out, cc.ISA, cc.ISA_TOLD)
+    if cc.SDL3_DLL:
+        dll = os.path.join(out, "SDL3.dll")
+        if not os.path.exists(dll) or os.path.getsize(dll) != os.path.getsize(cc.SDL3_DLL) or \
+                os.path.getmtime(dll) < os.path.getmtime(cc.SDL3_DLL):
+            shutil.copy2(cc.SDL3_DLL, dll)
+    if sys.platform == "win32":
+        import glslang_lib
+        if glslang_lib.have():
+            glslang_lib.build(os.path.join(out, glslang_lib.DLL_NAME))
+    if os.name != "nt" and this_pc.in_file(exe):
+        os.remove(exe)
+        raise SystemExit(f"{exe} had a folder of this PC in it, so it was removed (tools/this_pc.py)")
+    print(f"linked {len(objs)} objects into {exe} ({os.path.getsize(exe) / 1048576:,.0f} MB) in {time.time() - t0:,.0f}s")
+    return True
 
 
 def runtime_functions(runtime):
@@ -223,3 +404,21 @@ def runtime_text(runtime):
     return ('#include "dragoon_run.h"\n\n' f"const u64 rt_dragoon_runtime = {runtime_id(runtime):#x}ull;\n"
             "const RtBuiltPatch rt_dragoon_patches[] = {\n" + "".join(rows) + "    {0}\n};\n"
             f"const u32 rt_dragoon_patch_count = {len(rows)};\n")
+
+
+def main():
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Build OpenSmash-Dragoon for Windows (tools/dragoon.py --windows).")
+    ap.add_argument("--windows", action="store_true", help="build <out>/ssbu.exe with Dragoon")
+    ap.add_argument("--out", default=os.path.join(ROOT, "build"), help="output folder (default: build/)")
+    ap.add_argument("--jobs", type=int, help="parallel compile jobs")
+    a = ap.parse_args()
+    if a.windows:
+        sys.exit(0 if windows_program(a.out, jobs=a.jobs) else 1)
+    ap.print_help()
+    sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -43,10 +43,15 @@ u64 rt_ticks(void) { return 12345; }
 #ifndef _WIN32
 void rt_cores_any(void) {}
 #endif
+void one_cache_any(void) {}
 int test_fixed_clock(u64 lr) { return lr == 1; }
 #define NONE(name) void name(Cpu *) { rt_fatal(#name); }
 NONE(hle_longjmp) NONE(hle__longjmp) NONE(hle_memcpy) NONE(hle_memmove) NONE(hle_memset) NONE(hle_memcmp) NONE(hle_memchr)
 NONE(hle_strlen) NONE(hle_strcmp) NONE(hle_strncmp) NONE(hle_strchr) NONE(hle_strcpy)
+NONE(hle__ZN2nn3hid15GetNpadStyleSetERKj)
+NONE(hle__ZN2nn3hid19GetTouchScreenStateILm16EEEvPNS0_16TouchScreenStateIXT_EEE)
+NONE(hle__ZN2nn3hid21GetSixAxisSensorStateEPNS0_18SixAxisSensorStateERKNS0_19SixAxisSensorHandleE)
+NONE(hle__ZN2nn2pl8IsVrModeEv)
 }
 
 /* ---- the guest's ------------------------------------------------------------------------- */

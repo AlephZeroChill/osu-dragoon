@@ -1644,9 +1644,7 @@ def build_is_current(dll=False, with_dragoon=False):
     if with_dragoon:
         inputs += [os.path.join(d, n) for d, _dirs, names in os.walk(os.path.join(dragoon.folder(), "crates"))
                    for n in names if n.endswith((".rs", ".toml", ".h"))]
-        # (the fighters' own modules are read from the game's data as it runs: dragoon.py prepare leaves them out)
-        if not all(dragoon.ready(ROOT, n) for n in nro_names() if not n.startswith("lua2cpp_")):
-            return False
+    inputs += [os.path.join(EXEFS, n) for n in os.listdir(EXEFS)]
     nro = os.path.join(DUMP, "nro")
     inputs += [os.path.join(nro, n) for n in os.listdir(nro) if n.endswith(".nro")] if os.path.isdir(nro) else []
     if any(os.path.getmtime(p) >= built for p in inputs if os.path.isfile(p)):
@@ -2019,10 +2017,8 @@ def plugins_first(jobs=None, fetching=None):
         # (first the game's own fighter modules get their addresses, dump/nro/bases.txt, as the build has always
         # given them: before any plugin's. Listed after a plugin they would each sit one slot higher than in every
         # install made the old way, and two players' games must lay their modules out alike.)
-        for cmd in ([sys.executable, os.path.join("tools", "skyline.py"), "bases"],
-                    [sys.executable, os.path.join("tools", "std_plugins.py"), "fetch"],
-                    [sys.executable, os.path.join("tools", "skyline.py"), "sync", "--c-later",
-                     *(["--jobs", str(jobs)] if jobs else [])]):
+        for cmd in ([sys.executable, os.path.join("tools", "std_plugins.py"), "fetch"],
+                    [sys.executable, os.path.join("tools", "skyline.py"), "sync", *(["--jobs", str(jobs)] if jobs else [])]):
             if fetching and "fetch" in cmd:
                 if fetching.finish():
                     continue

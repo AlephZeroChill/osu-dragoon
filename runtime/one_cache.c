@@ -210,6 +210,12 @@ int one_cache_held(void) { return oc_is_held; }
 
 #elif defined(_WIN32)
 #include <windows.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+static int oc_popcount(DWORD_PTR m) { return (int)__popcnt64((unsigned long long)m); }
+#else
+static int oc_popcount(DWORD_PTR m) { return __builtin_popcountll((unsigned long long)m); }
+#endif
 
 static DWORD_PTR oc_mask, oc_before_mask;
 static volatile int oc_is_held;
@@ -232,7 +238,7 @@ void one_cache_hold(void) {
             SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *info = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)p;
             if (info->Relationship != RelationCache || info->Cache.Level != 3) continue;
             DWORD_PTR m = info->Cache.GroupMask.Mask & proc;
-            int bits = __builtin_popcountll((unsigned long long)m);
+            int bits = oc_popcount(m);
             if (bits < 6) continue;
             int dup = 0;
             for (int i = 0; i < n; i++) if (masks[i] == m) { dup = 1; break; }
