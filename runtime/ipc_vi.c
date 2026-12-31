@@ -194,7 +194,10 @@ static void vi_ready_queued(int slot) {   /* (QUEUE_BUFFER, under the queue's lo
     ready_init();
     if (!ready_on) return;
     int s = ready_last_q;
-    if (s >= 0 && s != slot && !ready_mark[s]) ready_mark[s] = gpu_queue_mark();
+    if (s >= 0 && s != slot && !ready_mark[s]) {
+        u64 m = gpu_queue_mark();
+        ready_mark[s] = m && !gpu_queue_was_cut(m) ? m : 1;
+    }
     ready_mark[slot] = 0;
     ready_last_q = slot;
 }
@@ -207,8 +210,13 @@ void vi_picture_giving(void) { vi_giving = 1; }
 void vi_picture_given(int drawn) {
     int s = vi_last_q;
     if (s >= 0) {
-        if (!drawn) vi_blank = s;
-        if (ready_last_q == s) ready_mark[s] = gpu_queue_mark();
+        if (!drawn) {
+            vi_blank = s;
+            if (ready_last_q == s) ready_mark[s] = 1;   /* no drawing job: done at once, never treated as cut */
+        } else if (ready_last_q == s) {
+            u64 m = gpu_queue_mark();
+            ready_mark[s] = m && !gpu_queue_was_cut(m) ? m : 1;
+        }
     }
     vi_giving = 0;
 }
@@ -221,7 +229,12 @@ static int vi_slot_drawn(int slot) {
 /* A rollback's load left out some of its drawing (gpu_queue.c gpu_queue_cut): it is not shown, and goes with the queue the load
  * puts back a moment later. */
 int gpu_queue_was_cut(u64 mark);
-static int vi_slot_cut(int slot) { u64 m = ready_mark[slot]; return gpu_queue_was_cut(m ? m : queue.slots[slot].gpu_mark); }
+static int vi_slot_cut(int slot) {
+    if (slot == vi_blank) return 0;
+    u64 m = ready_mark[slot];
+    if (m <= 1) return 0;   /* 0 = draw not submitted yet (not cut!), 1 = already done / blank */
+    return gpu_queue_was_cut(m);
+}
 /* (vsync thread, at a refresh, before take_oldest) 1: the oldest queued buffer is not drawn yet - show nothing new now */
 /* On offline (no savestates, or outside a net fight: low_latency can release late enough that the card is still
  * drawing it), in an Online match (rb_online_match_now), for a few refreshes after a rollback's load (vi_rb_load),
@@ -321,8 +334,9 @@ static int vi_turn_pick(u64 freemask, int lowest) {
     }
     if (rb_fast > 0) return lowest;
     int st = queue.slots[nx].state, behind = 0;
-    for (int i = 0; i < SLOTS; i++) behind |= queue.slots[i].state == QUEUED;
-    if (st == QUEUED || (st == ACQUIRED && (behind || (ll_held >> nx & 1)))) {   /* (its turn's buffer still queued, shown, or held by low_latency: the game waits for it, as on the console) */
+    for (int i = 0; i < SLOTS; i++)
+        behind |= queue.slots[i].state == QUEUED && (ready_on <= 0 || ready_mark[i] != 0);
+    if ((st == QUEUED && (ready_on <= 0 || ready_mark[nx] != 0)) || (st == ACQUIRED && (behind || (ll_held >> nx & 1)))) {   /* (its turn's buffer still queued, shown, or held by low_latency: the game waits for it, as on the console; never wait on a buffer whose draw hasn't been submitted by this thread yet!) */
         if (++vi_order_waits <= 4 || vi_order_waits % 100000 == 0)
             fprintf(stderr, "[display] buffer %d free but buffer %d's turn: the game waits for it (%lld times so far)\n", lowest, nx, vi_order_waits);
         return -1;
@@ -481,6 +495,8 @@ static int take_oldest_held(int hold) {
         }
         shown_mark = queue.slots[oldest].gpu_mark;
         shown_cut = vi_slot_cut(oldest);
+        if (ready_on > 0 && ready_mark[oldest] > 1) shown_mark = ready_mark[oldest];
+        else if (ready_on > 0 && ready_mark[oldest] == 1 && gpu_queue_was_cut(shown_mark)) shown_mark = 0;
         shown_slot = oldest; shown_left = 0;
         for (int i = 0; i < SLOTS; i++) shown_left += queue.slots[i].state == QUEUED;   /* (SSBU_LAT_TRACE: still queued behind it) */
     }
@@ -895,6 +911,13 @@ static DWORD WINAPI vsync_thread(LPVOID unused) {
         LONG64 d = fast ? 0 : ll_delay();
         int hold = d > 0 && ll_hold_on();
         queue_lock();
+        if (not_drawn && !fast) {
+            /* double_refresh may have dropped an older cut/undrawn slot in favor of a ready newer one. */
+            int q_old = -1;
+            for (int i = 0; i < SLOTS; i++)
+                if (queue.slots[i].state == QUEUED && (q_old < 0 || queue.slots[i].queued_at < queue.slots[q_old].queued_at)) q_old = i;
+            if (q_old >= 0 && vi_slot_drawn(q_old) && !vi_slot_cut(q_old)) not_drawn = 0;
+        }
         int oldest = not_drawn ? -1 : take_oldest_held(hold);
         u64 draw_mark = !fast && oldest >= 0 ? ready_mark[oldest] : 0;
         /* (rollback, fast and nothing queued: wait for the game's next frame - up to 2 ms, then a refresh
@@ -1001,6 +1024,7 @@ void vi_rb_load(const void *p) {
     vi_last_dq = s[SLOTS].state;   /* (the turn as at the save: the frames run again take the buffers they had) */
     vi_prev_dq = -1;
     vi_last_q = vi_blank = -1;
+    vi_giving = 0;
     /* (round 6) The slot on screen now. The catch-up needs every slot free, to give its frames the slots of their first
      * pass (rb_dequeue_pick), so the one on screen is let go below with the queued ones. But it stayed free after the
      * catch-up: the first real frame after a rollback found a buffer at once, did not wait for the display, and the
@@ -1098,7 +1122,14 @@ static void transact(u32 code, In *in, Out *out, Cpu *c) {
         int slot = -1;
         u64 freemask = 0;
         if (vi_reacq >= 0 && rb_fast <= 0) {   /* (the first real frame after a catch-up: see vi_rb_load) */
-            if (queue.slots[vi_reacq].has_buffer && queue.slots[vi_reacq].state == FREE) queue.slots[vi_reacq].state = ACQUIRED;
+            /* With SSBU_VI_DOUBLE (which paces at SAFE_POINT) or HiddenFrame (which queues no catch-up picture),
+             * re-acquiring the old on-screen slot here can block DEQUEUE_BUFFER on a slot whose QueueBuffer draw
+             * hasn't been submitted yet, deadlocking against vi_ready_skip() for its 50 ms timeout. */
+            int has_drawn_q = 0;
+            for (int i = 0; i < SLOTS; i++)
+                if (queue.slots[i].state == QUEUED && (ready_on <= 0 || ready_mark[i] != 0)) has_drawn_q = 1;
+            if (!double_now && has_drawn_q && queue.slots[vi_reacq].has_buffer && queue.slots[vi_reacq].state == FREE)
+                queue.slots[vi_reacq].state = ACQUIRED;
             vi_reacq = -1;
         }
         for (int i = 0; i < SLOTS; i++)
