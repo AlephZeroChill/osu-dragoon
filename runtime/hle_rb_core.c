@@ -1753,6 +1753,20 @@ static u64 now_us(void) { return (u64)(now_ms() * 1000.0); }
  * menu (tests). */
 static int net_own_delay = 2, net_own_fixed, net_own_gen;   /* (this fight's; 1: a number set by hand; online_delay_gen seen) */
 static int net_own_auto = -1;                               /* (this fight's by the round trip; -1: the agreed one) */
+/* Observed actual input delay of each remote player (last_pad - m.frame on incoming PADS packets),
+ * tracked over a short sliding-max window so post-rollback safe-point resends (d_p - 1) never flicker it.
+ * Used to set GGPO's exact per-peer simulation-frame offset (d_peer - d_own) instead of guessing net_delay. */
+enum { PEER_DELAY_WIN = 8 };
+static int net_peer_delay[RBN_PLAYERS];
+static int net_peer_delay_ring[RBN_PLAYERS][PEER_DELAY_WIN];
+static int net_peer_delay_n[RBN_PLAYERS], net_peer_delay_pos[RBN_PLAYERS];
+static void net_sync_leads_refresh(void) {
+    int own_d = rbn_delay();
+    for (int p = 0; p < net_n && p < RBN_PLAYERS; p++) {
+        if (p == net_local) continue;
+        if (net_peer_delay[p] >= 0) rbn_sync_lead_for(p, (double)(net_peer_delay[p] - own_d));
+    }
+}
 static int own_auto_pick(double *trip) {
     int p = net_local == 0, n = p < RBN_PLAYERS && hs_rtt_ring_n[p] < RBAD_V3_WINDOW ? hs_rtt_ring_n[p] : RBAD_V3_WINDOW;
     long p50 = rbad_p50_us(hs_rtt_ring[p], n);
@@ -2515,6 +2529,26 @@ static void net_receive(u32 key) {
             path_trip(p, rtt);
         }
         if (ack > net_acked_by[p]) net_acked_by[p] = ack;
+        if (m.count > 0 && m.count < RBN_MAX_PADS && m.frame >= net_key0 && m.frame >= net_heard[p]) {
+            u32 last_pad = m.first + (u32)m.count - 1;
+            int obs = (int)(last_pad - m.frame);
+            if (obs == -1) obs = 0;   /* (d_p == 0 on a safe-point resend before early_send) */
+            if (obs >= 0 && obs <= 15) {
+                net_peer_delay_ring[p][net_peer_delay_pos[p]] = obs;
+                net_peer_delay_pos[p] = (net_peer_delay_pos[p] + 1) % PEER_DELAY_WIN;
+                if (net_peer_delay_n[p] < PEER_DELAY_WIN) net_peer_delay_n[p]++;
+                int best = 0;
+                for (int k = 0; k < net_peer_delay_n[p]; k++)
+                    if (net_peer_delay_ring[p][k] > best) best = net_peer_delay_ring[p][k];
+                if (best != net_peer_delay[p]) {
+                    int prev = net_peer_delay[p], own_d = rbn_delay();
+                    net_peer_delay[p] = best;
+                    rbn_sync_lead_for(p, (double)(best - own_d));
+                    fprintf(stderr, "[rb] net mode: player %d actual input delay %d%s%d (ours %d -> target sim lead %+d)\n",
+                            p + 1, prev < 0 ? best : prev, prev < 0 ? "" : " -> ", best, own_d, best - own_d);
+                }
+            }
+        }
         if (m.frame > net_heard[p]) net_heard[p] = m.frame;
         if (m.check_frame >= net_key0 && m.check_frame - net_key0 < 1u << 20 && net_peer_check[p]) {
             u32 i = m.check_frame - net_key0;
@@ -3533,6 +3567,10 @@ static void net_step(Cpu *c, u64 frame) {
             }
         }
         rbn_sync_reset(); display_tick_stretch_reset();
+        for (int p = 0; p < RBN_PLAYERS; p++) net_peer_delay[p] = -1;
+        memset(net_peer_delay_ring, 0, sizeof net_peer_delay_ring);
+        memset(net_peer_delay_n, 0, sizeof net_peer_delay_n);
+        memset(net_peer_delay_pos, 0, sizeof net_peer_delay_pos);
         /* (the first frame's local pad is taken before this fight's first read: without this it was the last fight's last
          * controls, a press nobody made - a lone up + B at the start sent Steve off the stage) */
         net_live_pad = (RbnPad){0};
@@ -3938,13 +3976,7 @@ static void net_step(Cpu *c, u64 frame) {
                 if (want != was_d || net_own_fixed != was_f) {
                     net_own_delay = want;
                     rbn_set_delay(want);
-                    if (net_own_delay >= net_delay) rbn_sync_lead(0);
-                    else {
-                        double trip = net_rtt_n > 30 ? net_rtt_sum / net_rtt_n : 0;
-                        for (int p = 0; p < net_n; p++) if (p != net_local && hs_rtt_n[p] > 0 && hs_rtt_min[p] > trip) trip = hs_rtt_min[p];
-                        double lead = trip / 2 / (1000.0 / 60) + 1 - net_own_delay, most = net_delay - net_own_delay;
-                        rbn_sync_lead(lead < 0 ? 0 : lead > most ? most : lead);
-                    }
+                    net_sync_leads_refresh();
                     InterlockedIncrement(&rb_ping_gen);
                     fprintf(stderr, "[rb] net mode: frame %u: this game's own input delay %d -> %d (%s; agreed: %d)\n",
                             key, was_d, net_own_delay, net_own_fixed ? "the setting" : "auto", net_delay);
@@ -3958,12 +3990,7 @@ static void net_step(Cpu *c, u64 frame) {
                     if (net_hold_sleep) Sleep(16); else InterlockedIncrement(&rb_vsync_skip);
                 }
             } else {
-                if (net_own_delay < net_delay && S.frames % 30 == 1) {   /* (own_delay_pick: this player's pads in time there all the same) */
-                    double trip = net_rtt_n > 30 ? net_rtt_sum / net_rtt_n : 0;
-                    for (int p = 0; p < net_n; p++) if (p != net_local && hs_rtt_n[p] > 0 && hs_rtt_min[p] > trip) trip = hs_rtt_min[p];
-                    double lead = trip / 2 / (1000.0 / 60) + 1 - net_own_delay, most = net_delay - net_own_delay;
-                    rbn_sync_lead(lead < 0 ? 0 : lead > most ? most : lead);
-                }
+                if (S.frames % 30 == 1) net_sync_leads_refresh();
                 double ex = rbn_sync_extra_ms(key + 1, 1000.0 / 60);
                 if (ex < 0) { pace_excused = 1; display_tick_stretch(ex); }
                 if (ex > 0) { pace_excused = 1; net_ts_n++; net_ts_ms += ex; if (display_tick_stretch(ex)) InterlockedIncrement(&rb_vsync_skip); }

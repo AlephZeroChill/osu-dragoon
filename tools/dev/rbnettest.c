@@ -356,15 +356,28 @@ int main(int argc, char **argv) {
             }
         }
         printf("time sync: a game ahead slowed by fractions of a frame, one behind or level not at all\n");
-        /* (rbn_sync_lead: a game with an input delay of its own keeps ahead by the lead: behind it, sooner by RBN_TS_FAST_MS a
-         * frame at most and by RBN_TS_FAST_FRAMES frames in all - the other may mean to lead too; at it, nothing; past it, slower) */
-        static const struct { int32_t diff; double lead, want; } leads[] = {{4, 2, 0}, {0, 2, -2 * 1000.0 / 60 / 2 / RBN_TS_EVERY}, {-20, 2, -RBN_TS_FAST_MS},
-                                                                            {8, 2, 2 * 1000.0 / 60 / 2 / RBN_TS_EVERY}, {0, 0, 0}, {-4, -1, 0}};
+        /* (rbn_sync_lead: GGPO target sim-frame offset d_peer - d_own: > 0 when our delay is lower,
+         * 0 when equal, < 0 when our delay is higher so we brake until F_me - F_p == d_peer - d_own) */
+        static const struct { int32_t diff; double lead, want; } leads[] = {
+            {4, 2, 0}, {0, 2, -2 * 1000.0 / 60 / 2 / RBN_TS_EVERY}, {-20, 2, -RBN_TS_FAST_MS},
+            {8, 2, 2 * 1000.0 / 60 / 2 / RBN_TS_EVERY}, {0, 0, 0}, {-4, -1, 0},
+            {0, -2, 2 * 1000.0 / 60 / 2 / RBN_TS_EVERY}, {-4, -2, 0}};
         for (size_t k = 0; k < sizeof leads / sizeof leads[0]; k++) {
             rbn_reset(2, 0, 2); rbn_sync_reset(); rbn_sync_lead(leads[k].lead);
             for (int i = 0; i < 30; i++) rbn_sync_sample(1, leads[k].diff, 0);
             double got = rbn_sync_extra_ms(RBN_TS_EVERY, 1000.0 / 60);
             if (got < leads[k].want - 1e-6 || got > leads[k].want + 1e-6) { fprintf(stderr, "FAIL: a lead of %.0f, case %zu: %.4f ms a frame, not %.4f\n", leads[k].lead, k, got, leads[k].want); return 1; }
+        }
+        /* per-peer lead (3 players with mixed delays: peer 1 same delay -> 0, peer 2 higher delay -> +2) */
+        rbn_reset(3, 0, 3); rbn_sync_reset();
+        rbn_sync_lead_for(1, 0); rbn_sync_lead_for(2, 2);
+        for (int i = 0; i < 30; i++) { rbn_sync_sample(1, 0, 0); rbn_sync_sample(2, 4, 0); }
+        if (rbn_sync_extra_ms(RBN_TS_EVERY, 1000.0 / 60) != 0) { fprintf(stderr, "FAIL: 3p per-peer GGPO equilibrium should be 0\n"); return 1; }
+        for (int i = 0; i < 30; i++) { rbn_sync_sample(1, 4, 0); rbn_sync_sample(2, 4, 0); }
+        {
+            double got3 = rbn_sync_extra_ms(2 * RBN_TS_EVERY, 1000.0 / 60);
+            double want3 = 2 * 1000.0 / 60 / 2 / RBN_TS_EVERY;
+            if (got3 < want3 - 1e-6 || got3 > want3 + 1e-6) { fprintf(stderr, "FAIL: 3p peer 1 ahead gave %.4f, want %.4f\n", got3, want3); return 1; }
         }
         rbn_reset(2, 0, 2); rbn_sync_reset(); rbn_sync_lead(2);
         double gained = 0;

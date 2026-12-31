@@ -28,6 +28,7 @@ static struct Net {
     int32_t diff[RBN_PLAYERS][SAMPLES];   /* (frame advantage over each player: local - remote, the newest SAMPLES) */
     int ndiff[RBN_PLAYERS], next_diff[RBN_PLAYERS], owed;
     double ts_extra, ts_gap, ts_lead, ts_gained; int ts_left, ts_step;   /* (rbn_sync_extra_ms; ts_lead: rbn_sync_lead) */
+    double ts_lead_p[RBN_PLAYERS]; int ts_lead_set[RBN_PLAYERS];       /* (per-peer GGPO target sim offset: d_peer - d_own) */
     int16_t hyst[4];                        /* (rbn_local: the sticks' last values sent) */
 } N;
 void *rbn_state(size_t *size) { *size = sizeof N; return &N; }
@@ -488,8 +489,14 @@ int rbn_gen_draws(const uint32_t from[4], const uint32_t to[4], int most) {
 
 /* ---- frame advantage ---- */
 static void sync_clear(void) { memset(ndiff, 0, sizeof ndiff); memset(next_diff, 0, sizeof next_diff); }
-void rbn_sync_reset(void) { sync_clear(); owed = 0; N.ts_extra = N.ts_gap = N.ts_lead = N.ts_gained = 0; N.ts_left = N.ts_step = 0; }
-void rbn_sync_lead(double frames) { N.ts_lead = frames > 0 ? frames : 0; }
+void rbn_sync_reset(void) {
+    sync_clear(); owed = 0; N.ts_extra = N.ts_gap = N.ts_lead = N.ts_gained = 0; N.ts_left = N.ts_step = 0;
+    memset(N.ts_lead_p, 0, sizeof N.ts_lead_p); memset(N.ts_lead_set, 0, sizeof N.ts_lead_set);
+}
+void rbn_sync_lead(double frames) { N.ts_lead = frames; }
+void rbn_sync_lead_for(int p, double frames) {
+    if (p >= 0 && p < RBN_PLAYERS) { N.ts_lead_p[p] = frames; N.ts_lead_set[p] = 1; }
+}
 static int cmp_i32(const void *a, const void *b) { int32_t x = *(const int32_t *)a, y = *(const int32_t *)b; return (x > y) - (x < y); }
 /* Ported from SSBU Arena's runtime/rb_timesync.c and rb_net.c rbn_pace_extra (GPL-3.0-or-later; the robust mean, half the
  * lead given back over 30 frames, at most 4 ms a frame) on GGPO's frame advantage (timesync.cpp, MIT: each side's
@@ -499,7 +506,7 @@ double rbn_sync_extra_ms(uint32_t frame, double frame_ms) {
     int half = !full && (frame % RBN_TS_STEP_EVERY == 0);
     if (full || half) {
         int ready = 1, any = 0;
-        double gap = 0;
+        double excess = 0, want_lead = 0;
         for (int p = 0; p < nplayers; p++) {
             if (p == local_player || remote[p].gone) continue;
             if (ndiff[p] < 8) { ready = 0; break; }
@@ -509,15 +516,16 @@ double rbn_sync_extra_ms(uint32_t frame, double frame_ms) {
             int lo = ndiff[p] / 3, hi = ndiff[p] - ndiff[p] / 3;
             double sum = 0;
             for (int i = lo; i < hi; i++) sum += v[i];
-            double gp = sum / (hi - lo) / 2 * frame_ms;   /* (the samples are twice the gap: GGPO's split of the difference) */
-            if (!any || gp > gap) gap = gp;
+            double gp = sum / (hi - lo) / 2 * frame_ms;   /* (the samples are twice the sim-frame gap: GGPO's split of the difference) */
+            double lp = N.ts_lead_set[p] ? N.ts_lead_p[p] : N.ts_lead;
+            double ex = gp - lp * frame_ms;               /* GGPO excess in input-frame time: (F_me + d_me) - (F_p + d_p) */
+            if (!any || ex > excess) { excess = ex; want_lead = lp; }
             any = 1;
         }
         if (ready && any) {
-            double excess = gap - N.ts_lead * frame_ms;
             int step = excess > RBN_TS_STEP_FRAMES * frame_ms;
             if (full || step || N.ts_step) {
-                N.ts_gap = gap;
+                N.ts_gap = excess;
                 if (step) {
                     /* Sudden peer stall (e.g. a vanilla peer's 30 s status dump): recover faster at
                      * half-window cadence without exceeding RBN_TS_MAX_MS, and re-evaluate at the next
@@ -530,7 +538,7 @@ double rbn_sync_extra_ms(uint32_t frame, double frame_ms) {
                 } else {
                     N.ts_step = 0;
                     if (excess > 2.0) { N.ts_extra = excess / 2 / RBN_TS_EVERY; if (N.ts_extra > RBN_TS_MAX_MS) N.ts_extra = RBN_TS_MAX_MS; N.ts_left = RBN_TS_EVERY; }
-                    else if (N.ts_lead > 0 && excess < -2.0 && N.ts_gained < RBN_TS_FAST_FRAMES * frame_ms) { N.ts_extra = excess / 2 / RBN_TS_EVERY; if (N.ts_extra < -RBN_TS_FAST_MS) N.ts_extra = -RBN_TS_FAST_MS; N.ts_left = RBN_TS_EVERY; }
+                    else if (want_lead > 0 && excess < -2.0 && N.ts_gained < RBN_TS_FAST_FRAMES * frame_ms) { N.ts_extra = excess / 2 / RBN_TS_EVERY; if (N.ts_extra < -RBN_TS_FAST_MS) N.ts_extra = -RBN_TS_FAST_MS; N.ts_left = RBN_TS_EVERY; }
                     else N.ts_left = 0;
                 }
                 sync_clear();   /* (the next decision on samples taken after this one) */
@@ -561,7 +569,8 @@ int rbn_sync_wait(uint32_t frame) {
             if (ndiff[p] < 4) { ready = 0; break; }
             int64_t sum = 0;
             for (int i = 0; i < ndiff[p]; i++) sum += diff[p][i];
-            int wp = (int)(sum / ndiff[p] / 2);
+            double lp = N.ts_lead_set[p] ? N.ts_lead_p[p] : N.ts_lead;
+            int wp = (int)((double)sum / ndiff[p] / 2.0 - lp);
             if (!any || wp > w) w = wp;
             any = 1;
         }
