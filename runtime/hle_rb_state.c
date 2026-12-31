@@ -5020,6 +5020,7 @@ void rb_load_age(Cpu *c, u64 frame, int age) {
     u32 n;
     load_t0 = now_ms();
     CRASH_NOTE(load_on = 1);
+    const int was_held = held;
     if (held) { held = 0; n = held_n; }   /* (straight after a save that kept them held) */
     else {   /* (a hold of its own: the threads ran since any save - memory_untouched no longer holds, e.g. after a load refused with them kept) */
         memory_untouched = 0;
@@ -5064,15 +5065,16 @@ void rb_load_age(Cpu *c, u64 frame, int age) {
         }
     }
     if (why) { refused++; fprintf(stderr, "[rb] LOAD refused: %s\n", why); release(); return; }
-    /* (the load goes ahead: the newest save's part the GPU thread still owes is waited for now - the load waits for that
-     * work anyway, see below. Not in its hold: a save that kept the threads held comes straight here.) */
+    /* (the load goes ahead: cut the thrown-away frame's queued GPU work before settling gdef, so gdef_settle
+     * does not wait for the frame that is about to be discarded to finish drawing; keep it when reloading the
+     * save just taken in this frame, age == 0 && was_held) */
+    {   static int cut = -1; int rb_vi_catchup(void);
+        if (cut < 0) { const char *e = getenv("SSBU_RB_CUT"); cut = !(e && *e == '0'); }
+        if (cut && (age > 0 || !was_held) && rb_vi_catchup() && rb_fast <= 0) gpu_queue_cut(); }   /* (the last frame's picture goes, and the frame runs again and is drawn. SSBU_RB_CUT=0: drawn to its end first) */
     if (gdef.on) { gdef_settle(); if (age >= ring_count) { refused++; release(); return; } }   /* (settling may drop the states) */
 #ifdef SSBU_STORE_MARKS
     rb_look_end(); lk_undo = NULL;   /* (what the looks put into the newest state's record goes with this load) */
 #endif
-    {   static int cut = -1; int rb_vi_catchup(void);
-        if (cut < 0) { const char *e = getenv("SSBU_RB_CUT"); cut = !(e && *e == '0'); }
-        if (cut && rb_vi_catchup() && rb_fast <= 0) gpu_queue_cut(); }   /* (the last frame's picture goes, and the frame runs again and is drawn. SSBU_RB_CUT=0: drawn to its end first) */
     /* every other thread onto its scratch stack, if it isn't there already (rb_sleep) */
     u32 movers = n;
 #ifdef SSBU_DRAGOON
