@@ -1292,13 +1292,18 @@ void display_wait_tick(void) {
         } }
     long long due = base.QuadPart + ticks * freq.QuadPart / rate;
     __atomic_store_n(&tick_last_due_qpc, due, __ATOMIC_RELEASE);
+#ifdef _WIN32
+    const long long spin_thresh = 700, spin_pad = 500;
+#else
+    const long long spin_thresh = 200, spin_pad = 150;
+#endif
     for (;;) {
         QueryPerformanceCounter(&now);
         long long left = due - now.QuadPart;
         if (left <= 0) break;
         long long us = left * 1000000 / freq.QuadPart;
-        if (us > 700 && timer) {
-            LARGE_INTEGER wait = {.QuadPart = -(us - 500) * 10};   /* to half a millisecond before */
+        if (us > spin_thresh && timer) {
+            LARGE_INTEGER wait = {.QuadPart = -(us - spin_pad) * 10};
             if (SetWaitableTimer(timer, &wait, 0, NULL, NULL, FALSE)) { WaitForSingleObject(timer, 100); continue; }
         }
         YieldProcessor();

@@ -832,11 +832,30 @@ static void fe_wait_past(u64 gen) {   /* vsync thread, right after the release *
 }
 
 static void ll_wait_until(LONG64 at) {
+    static HANDLE timer;
+    static int timer_init;
+    if (!timer_init) {
+        timer_init = 1;
+        timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (!timer) timer = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS);
+    }
+#ifdef _WIN32
+    const LONG64 spin_thresh = 700, spin_pad = 500;
+#else
+    const LONG64 spin_thresh = 200, spin_pad = 150;
+#endif
     for (;;) {
         LONG64 left = at - qpc_now();
         if (left <= 0) return;
-        LONG64 ms = left * 1000 / ll_freq;
-        if (ms >= 2) Sleep((DWORD)(ms - 1)); else SwitchToThread();
+        LONG64 us = left * 1000000 / ll_freq;
+        if (us > spin_thresh && timer) {
+            LARGE_INTEGER wait = {.QuadPart = -(us - spin_pad) * 10};
+            if (SetWaitableTimer(timer, &wait, 0, NULL, NULL, FALSE)) { WaitForSingleObject(timer, 100); continue; }
+        } else if (us >= 2000) {
+            Sleep((DWORD)(us / 1000 - 1));
+            continue;
+        }
+        YieldProcessor();
     }
 }
 
