@@ -189,6 +189,18 @@ int gpu_rb_written_at(u64 i, u64 *lo, u64 *hi) {
     return 1;
 }
 
+static u32 gpu_progress_ev;
+static volatile LONG gpu_progress_waiters;
+static u32 gpu_progress_event(void) {
+    u32 ev = __atomic_load_n(&gpu_progress_ev, __ATOMIC_ACQUIRE);
+    if (!ev) {
+        u32 made = kernel_create_event();
+        if (!__atomic_compare_exchange_n(&gpu_progress_ev, &ev, made, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) ev = made;
+        else ev = made;
+    }
+    return ev;
+}
+
 static DWORD WINAPI gpu_thread(LPVOID unused) {
     (void)unused;
     SetThreadDescription(GetCurrentThread(), L"gpu");
@@ -246,6 +258,8 @@ static DWORD WINAPI gpu_thread(LPVOID unused) {
         int drained = done == queued && !j->hide;
         WakeAllConditionVariable(&progress);
         ReleaseSRWLockExclusive(&lock);
+        u32 pev = __atomic_load_n(&gpu_progress_ev, __ATOMIC_ACQUIRE);
+        if (pev && __atomic_exchange_n(&gpu_progress_waiters, 0, __ATOMIC_ACQ_REL)) kernel_signal_event(pev);
         /* (Vulkan early-submit: kick recorded GPU work to the card as soon as the queue drains rather
          * than leaving the GPU idle until vsync_thread calls present at the next refresh) */
         if (drained) { extern void gfx_flush_hook(void); gfx_flush_hook(); }
@@ -345,6 +359,34 @@ int gpu_syncpt_wait(u32 id, u32 threshold, u32 timeout_ms) {
     }
     ReleaseSRWLockExclusive(&lock);
     return reached;
+}
+
+int gpu_syncpt_wait_or_yield(Cpu *c, u32 id, u32 threshold, u32 timeout_ms) {
+    if (id >= SYNCPT_MAX) return 1;
+    if (!c) return gpu_syncpt_wait(id, threshold, timeout_ms);
+    u32 ev = gpu_progress_event();
+    u64 init_dl = timeout_ms == ~0u ? ~0ull : rt_clock_ns() + (u64)timeout_ms * 1000000ull;
+    u64 until = kernel_yield_deadline(c, init_dl);
+    int timed_out = kernel_yield_timed_out(c);
+    for (;;) {
+        __atomic_store_n(&gpu_progress_waiters, 1, __ATOMIC_SEQ_CST);
+        u64 seq = kernel_event_seq(ev);
+        if (gpu_syncpt_reached(gpu_syncpt_read(id), threshold)) {
+            kernel_yield_clear(c);
+            return 1;
+        }
+        u64 now = rt_clock_ns();
+        if (timed_out || now >= until) {
+            if (now >= until) {
+                kernel_yield_clear(c);
+                return 0;
+            }
+            timed_out = 0;   /* (4 ms periodic recheck expired; keep waiting until `until`) */
+        }
+        u64 step_dl = (until == ~0ull || until - now > 4000000ull) ? now + 4000000ull : until;
+        if (kernel_yield_retry_seq(c, ev, seq, step_dl)) return -1;
+        timed_out = kernel_yield_timed_out(c);
+    }
 }
 
 u64 gpu_queue_done_count(void) {

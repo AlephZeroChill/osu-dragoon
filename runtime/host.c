@@ -2871,7 +2871,9 @@ static DWORD WINAPI guest_main(LPVOID unused) {
     phase = "SDK initialisation (nn::init::Start)";
     printf("[boot] nn::init::Start\n");
     fflush(stdout);
-    rt_call(c, start);
+    c->pc = start;
+    c->x[30] = 0;
+    kernel_start_cores();
     return 0;
 }
 

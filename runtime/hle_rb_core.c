@@ -276,7 +276,7 @@ static int fight_on(void) {
 static struct {
     long long points, fights, frames;   /* safe points seen, fights started, fight frames */
     int in_fight;
-    DWORD thread;                       /* the host thread the safe point runs on */
+    u64 thread;                         /* the guest thread id the safe point runs on */
     int thread_changed;
     uintptr_t sp_ref;                   /* the fight's first frame's SP */
     long long sp_same, sp_other;
@@ -423,7 +423,7 @@ static void safe_point(Cpu *c, uintptr_t sp) {
     if (!S.in_fight) {
         if (sd_holding) sd_hold_fight();
         tape_clear();
-        S.in_fight = 1; S.fights++; S.frames = 0; S.thread = GetCurrentThreadId(); S.thread_changed = 0;
+        S.in_fight = 1; S.fights++; S.frames = 0; S.thread = kernel_current_thread_id(); S.thread_changed = 0;
         S.sp_ref = sp; S.last_t = 0;
         /* (run-ahead off in the settings menu and no rollback: this fight needs no savestates, so no state map, no wait
          * for the other threads at each frame - the cost a player saw after turning run-ahead off, until a restart) */
@@ -447,7 +447,7 @@ static void safe_point(Cpu *c, uintptr_t sp) {
     S.frames++;
     pr_sp_lf = ld32(0x71052c5184ull);   /* (LOGIC_FRAME, defined below) */
     ms_sample();
-    if (GetCurrentThreadId() != S.thread) S.thread_changed = 1;
+    if (kernel_current_thread_id() != S.thread) S.thread_changed = 1;
     if (sp == S.sp_ref) S.sp_same++; else S.sp_other++;
     if (sp < S.sp_lo) S.sp_lo = sp;
     if (sp > S.sp_hi) S.sp_hi = sp;
@@ -675,7 +675,7 @@ void rb_pad(u32 id, u64 *buttons, i32 *lx, i32 *ly, i32 *rx, i32 *ry, i32 *lt, i
     }
     {   /* (#181) where the game reads the pads: which thread, the logic frame against the last safe point's, reads a frame */
         u32 lf = ld32(LOGIC_FRAME);
-        int other = GetCurrentThreadId() != S.thread, d = (int)(lf - pr_sp_lf);
+        int other = kernel_current_thread_id() != S.thread, d = (int)(lf - pr_sp_lf);
         int b = d < -1 || d > 2 ? 0 : d + 2;
         InterlockedIncrement64(&pr_hist[other][b]);
         if (id == 0) InterlockedIncrement64(&pr_reads_p0);
@@ -2625,7 +2625,7 @@ static int early_send_on(void) {
 }
 static void net_early_send(u32 key) {
     if (!early_send_on() || !S.in_fight || !net_armed || !net_got || net_done || rb_catchup || net_resync_pending) return;
-    if (GetCurrentThreadId() != S.thread || key != pr_sp_lf || key == early_key || key < net_key0) return;
+    if (kernel_current_thread_id() != S.thread || key != pr_sp_lf || key == early_key || key < net_key0) return;
     early_key = key;
     /* Queue for key + delay (not key + 1 + delay): live input read during frame key applies after
      * exactly `delay` frames, matching rbn_local()'s contract and solo rollback. */
@@ -2726,7 +2726,7 @@ static void bn_stage_name(int n, char *out, size_t size) {
 static void bn_tick_close(void);
 static int bn_waiting;
 static void bn_pace(int phase) {
-    if (GetCurrentThreadId() != S.thread) return;
+    if (kernel_current_thread_id() != S.thread) return;
     if (phase == 2) { bn_rounds++; if (bn_waiting) return; bn_waiting = 1; phase = 0; }
     else if (phase == 3) { if (!bn_waiting) return; bn_waiting = 0; phase = 1; }
     else return;
@@ -3070,7 +3070,7 @@ static void io_said_silent(u32 key, const char *who) {
 static int rb_io_enter(void *kthread, const char *what) {
     if (!io_on || !io_fighting()) return 0;
     InterlockedIncrement64(&io_req);
-    if (GetCurrentThreadId() == S.thread) {   /* the main thread itself, mid-frame */
+    if (kernel_current_thread_id() == S.thread) {   /* the main thread itself, mid-frame */
         u32 sp = we_sp_key;
         double t0 = now_ms(), last = t0;
         io_inline++;
@@ -4197,7 +4197,7 @@ long long rb_we_n[4];    /* rollbacks from the buffer's arrival, from inside the
 void rb_wait_point(Cpu *c) {
     static int on = -1, inwait = -1; static double gap_ms = 0.25;
     LONG kind = InterlockedExchange(&rb_vi_point, 0);
-    if (perf_on > 0 && rb_fast <= 0 && GetCurrentThreadId() == S.thread) perf_frame_point();   /* (SSBU_RB_PERF: the frame's own work ends here) */
+    if (perf_on > 0 && rb_fast <= 0 && kernel_current_thread_id() == S.thread) perf_frame_point();   /* (SSBU_RB_PERF: the frame's own work ends here) */
     if (on < 0) {
         const char *e = getenv("SSBU_RB_WAITEND"), *w = getenv("SSBU_RB_WAITRB"), *u = getenv("SSBU_RB_WAITRB_US");
         on = e && *e ? atoi(e) : 1; inwait = w && *w ? atoi(w) : 0;   /* (on by default since v0.5.0, round 7) */
@@ -4205,7 +4205,7 @@ void rb_wait_point(Cpu *c) {
         if (getenv("SSBU_RB_TEST_IGNORE") || getenv("SSBU_RB_TEST_REFUSE") || getenv("SSBU_RB_TEST_DROP")) on = 0;   /* (those count safe points) */
     }
     if (!on || !rb_on || !S.in_fight || !net_mode || (net_mode == 2 && !net_armed && !solo_live) || rb_fast > 0 || rb_catchup || !we_sp_ok || !net_got || net_done) return;
-    if (GetCurrentThreadId() != S.thread || c->thread != rb_main_kthread || net_resync_pending) return;
+    if (kernel_current_thread_id() != S.thread || c->thread != rb_main_kthread || net_resync_pending) return;
     if (kind == 2) {
         static long long looked;
         if (looked != S.points) {   /* (the wait for the display begins) */

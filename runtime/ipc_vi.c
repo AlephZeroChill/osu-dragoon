@@ -359,28 +359,48 @@ static int double_on(void) {
     }
     return on;
 }
+static u32 vi_freed_ev;
+static u32 vi_freed_event(void) {
+    u32 ev = __atomic_load_n(&vi_freed_ev, __ATOMIC_ACQUIRE);
+    if (!ev) {
+        u32 made = kernel_create_event();
+        if (!__atomic_compare_exchange_n(&vi_freed_ev, &ev, made, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) ev = made;
+        else ev = made;
+    }
+    return ev;
+}
+static void vi_signal_freed(void) {
+    WakeAllConditionVariable(&queue.freed);
+    u32 ev = __atomic_load_n(&vi_freed_ev, __ATOMIC_ACQUIRE);
+    if (ev) kernel_signal_event(ev);
+}
 static void double_turn(void) {   /* (vsync thread: the game may go on with its next picture) */
     if (!double_now) return;
     queue_lock();
     if (double_drain) double_drain = 0; else double_turns = 1;
     queue_unlock();
-    WakeAllConditionVariable(&queue.freed);
+    vi_signal_freed();
 }
-/* (hle_rb_wraps.c, the game's main thread at its safe point, not in a frame run again) */
-void vi_double_wait(void) {
-    if (!double_now) return;
-    ULONGLONG until = GetTickCount64() + 100;
-    queue_lock();
-    while (double_now && double_turns <= 0) {
-        ULONGLONG now = GetTickCount64();
-        if (now >= until) break;   /* (never held for long) */
-        queue_holder = 0;   /* (asleep, not holding it) */
-        SleepConditionVariableSRW(&queue.freed, &queue.lock, (DWORD)(until - now), 0);
-        queue_held_since = GetTickCount64();
-        queue_holder = GetCurrentThreadId();
+/* (hle_rb_wraps.c, the game's main thread at its safe point, not in a frame run again)
+ * Returns 1 if the guest KThread yielded for retry (caller must return immediately), 0 when ready. */
+int vi_double_wait(Cpu *c) {
+    if (!double_now) { kernel_yield_clear(c); return 0; }
+    u32 ev = vi_freed_event();
+    u64 deadline = kernel_yield_deadline(c, rt_clock_ns() + 100000000ull);
+    int timed_out = kernel_yield_timed_out(c);
+    for (;;) {
+        u64 seq = kernel_event_seq(ev);
+        queue_lock();
+        if (!double_now || double_turns > 0 || timed_out) {
+            if (double_now && double_turns > 0) double_turns--;
+            queue_unlock();
+            kernel_yield_clear(c);
+            return 0;
+        }
+        queue_unlock();
+        if (kernel_yield_retry_seq(c, ev, seq, deadline)) return 1;
+        timed_out = kernel_yield_timed_out(c);
     }
-    if (double_now && double_turns > 0) double_turns--;
-    queue_unlock();
 }
 static void double_refresh(void) {   /* (vsync thread, at a refresh, before its picture is taken) */
     int game_fight_on(void);   /* (hle_fight_test.c) */
@@ -389,7 +409,7 @@ static void double_refresh(void) {   /* (vsync thread, at a refresh, before its 
     u64 now = GetTickCount64();
     int on = game_fight_on() && now >= double_rest_until && rt_refresh_mult <= 1;
     if (!on) {
-        if (double_now) { double_now = 0; WakeAllConditionVariable(&queue.freed); }
+        if (double_now) { double_now = 0; vi_signal_freed(); }
         double_prev_late = 0;
         return;
     }

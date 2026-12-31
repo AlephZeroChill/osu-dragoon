@@ -24,7 +24,7 @@ int draw_late_layer(Cpu *c);
 int draw_late_safe_point(void);
 void same_pass_safe_point(void);                                 /* (hle_latency.c: SSBU_SAME_PASS) */
 void draw_late_run(Cpu *c, u64 lr, void (*kick)(Cpu *));
-void vi_double_wait(void);                                       /* (ipc_vi.c: SSBU_VI_DOUBLE) */
+int vi_double_wait(Cpu *c);                                      /* (ipc_vi.c: SSBU_VI_DOUBLE) */
 extern volatile LONG rb_fast;
 
 static void same_pass_sp_post(Cpu *c, u64 user) { (void)c; (void)user; same_pass_safe_point(); }
@@ -35,7 +35,7 @@ static void same_pass_sp_post(Cpu *c, u64 user) { (void)c; (void)user; same_pass
 HLE_WRAP(7103549720) {
     int safe_point = c->x[30] == 0x710374a0d4ull;
     GuestFn *orig = f_7103549720_orig;
-    if (safe_point && rb_fast <= 0) vi_double_wait();
+    if (safe_point && rb_fast <= 0 && vi_double_wait(c)) return;
     if (safe_point && draw_late_safe_point()) orig = NULL;
     if (draw_late_kick(c)) return;
     if (!rb_on) {

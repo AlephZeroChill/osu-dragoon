@@ -75,6 +75,7 @@ int gpu_queue_after_done(void);                           /* whether it has */
 void gpu_memory_unmapping(u64 addr, u64 size);            /* guest memory about to be decommitted (hle_nv.c) */
 /* Until sync point `id` reaches `threshold` (or `timeout_ms` passes; ~0u: no limit): 1 reached. */
 int gpu_syncpt_wait(u32 id, u32 threshold, u32 timeout_ms);
+int gpu_syncpt_wait_or_yield(Cpu *c, u32 id, u32 threshold, u32 timeout_ms); /* 1 reached, 0 timeout, -1 yielded */
 
 /* The multimedia engines (gpu_host1x.c): an nvmap handle's address in their address space,
  * and a command buffer for the engine of class cls ({handle, byte offset, word count}). */

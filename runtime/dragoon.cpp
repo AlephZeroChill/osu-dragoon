@@ -582,8 +582,9 @@ static __attribute__((noinline)) void runs_here(Cpu *c) {
 #endif
 }
 
-#define GOES_ON 1     /* (in Cpu.called: with the original. No function is there) */
-#define TAIL_CALL 2   /* (in Cpu.called: continue at c->pc at depth 0, dragoon_tail_call) */
+#define GOES_ON 1      /* (in Cpu.called: with the original. No function is there) */
+#define TAIL_CALL 2    /* (in Cpu.called: continue at c->pc at depth 0, dragoon_tail_call) */
+#define RETRY_CALL 3   /* (in Cpu.called: yield slice and re-enter same HLE call on wake) */
 
 /* Whether the native function that has just come back ended with dragoon_last. */
 static bool went_on(Cpu *c) { return __builtin_expect(c->called == GOES_ON, 0) ? (c->called = 0, true) : (c->called = 0, false); }
@@ -697,10 +698,8 @@ static void system_instruction(Cpu *c, u64 pc) {
     switch (s.kind) {
     case DRAGOON_ARM64_DONE: return;
     case DRAGOON_ARM64_SYSTEM: {
-        u64 next = c->pc;
         rt_svc(c, s.number);
         runs_here(c);
-        c->pc = next;
         return;
     }
     case DRAGOON_ARM64_CHANGED: dragoon_changed(s.line, 64); return;
@@ -724,8 +723,9 @@ static void system_instruction(Cpu *c, u64 pc) {
     rt_trap(c, pc, why);
 }
 
-static void go_on(Cpu *c, const u64 back, const u64 bottom, bool original) {
+static bool go_on(Cpu *c, const u64 back, const u64 bottom, bool original, bool slice) {
     for (;;) {
+        if (slice && __atomic_load_n(&c->stop, __ATOMIC_ACQUIRE)) return false;
         if (c->pc == DRAGOON_HOOK_RETURN) {
             while (c->pc == DRAGOON_HOOK_RETURN) {
                 /* Match the topmost hook for the current stack pointer (fiber-safe), pruning any
@@ -749,7 +749,8 @@ static void go_on(Cpu *c, const u64 back, const u64 bottom, bool original) {
                 c->called = 0;
                 if (h.post) h.post(c, h.user);
                 runs_here(c);
-                if (c->pc == back && c->sp == bottom) return;
+                if (c->pc == back && c->sp == bottom) return true;
+                if (slice && __atomic_load_n(&c->stop, __ATOMIC_ACQUIRE)) return false;
             }
             continue;
         }
@@ -764,8 +765,12 @@ static void go_on(Cpu *c, const u64 back, const u64 bottom, bool original) {
         if (marks) kernel_rb_passed(c->thread);   /* (compiled code has written all that it has marked) */
         const u64 pc = c->pc;
         if (pc == DRAGOON_HOOK_RETURN) continue;
-        if (pc == back && c->sp == bottom) return;
-        if (e.kind == DRAGOON_STOPPED || e.kind == DRAGOON_DEADLINE) continue;
+        if (pc == back && c->sp == bottom) return true;
+        if (e.kind == DRAGOON_STOPPED) {
+            if (slice) return false;
+            continue;
+        }
+        if (e.kind == DRAGOON_DEADLINE) continue;
         if (e.kind == DRAGOON_INTERPRET && is_code(pc)) {
             system_instruction(c, pc);
             continue;
@@ -795,8 +800,13 @@ static void go_on(Cpu *c, const u64 back, const u64 bottom, bool original) {
             original = (c->pc == pc);
             continue;
         }
+        if (__builtin_expect(how == RETRY_CALL, 0)) {
+            c->pc = pc;
+            if (slice) return false;
+            continue;
+        }
         c->pc = (c->x[30] == DRAGOON_HOOK_RETURN) ? DRAGOON_HOOK_RETURN : next;
-        if (c->pc == back && c->sp == bottom) return;
+        if (c->pc == back && c->sp == bottom) return true;
     }
 }
 
@@ -817,18 +827,18 @@ static int in_this_run(EXCEPTION_POINTERS *e, u64 bottom, u64 *at) {
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
-static bool finish(Cpu *c, u64 back, u64 bottom, bool original, u64 *at) {
+static bool finish(Cpu *c, u64 back, u64 bottom, bool original, bool slice, bool *returned, u64 *at) {
     __try {
-        go_on(c, back, bottom, original);
+        *returned = go_on(c, back, bottom, original, slice);
     } __except (in_this_run(GetExceptionInformation(), bottom, at)) {
         return false;
     }
     return true;
 }
 #else
-static bool finish(Cpu *c, u64 back, u64 bottom, bool original, u64 *at) {
+static bool finish(Cpu *c, u64 back, u64 bottom, bool original, bool slice, bool *returned, u64 *at) {
     try {
-        go_on(c, back, bottom, original);
+        *returned = go_on(c, back, bottom, original, slice);
         return true;
     } catch (const RtEhSignal &e) {
         if (e.sp >= bottom) throw;
@@ -850,12 +860,13 @@ static void run(Cpu *c, u64 at, bool original) {
     hold(back);
     runs_here(c);
     c->pc = at;
+    bool returned = false;
     for (;;) {
         c->back = back;
         c->bottom = bottom;
         c->depth = depth;
         c->called = 0;
-        if (finish(c, back, bottom, original, &at)) break;
+        if (finish(c, back, bottom, original, false, &returned, &at)) break;
         runs_here(c);
         c->pc = at;
         original = false;
@@ -864,6 +875,31 @@ static void run(Cpu *c, u64 at, bool original) {
     c->back = outer_back;
     c->bottom = outer_bottom;
     c->depth = depth - 1;
+}
+
+int dragoon_run_slice(Cpu *c, u64 back, u64 bottom) {
+    const u32 depth = c->depth + 1;
+    if (!c->table) prepare(c);
+    if (depth > __atomic_load_n(&deepest, __ATOMIC_RELAXED)) __atomic_store_n(&deepest, depth, __ATOMIC_RELAXED);
+    hold(back);
+    runs_here(c);
+    bool returned = false;
+    u64 at = c->pc;
+    for (;;) {
+        c->back = back;
+        c->bottom = bottom;
+        c->depth = depth;
+        c->called = 0;
+        if (finish(c, back, bottom, false, true, &returned, &at)) break;
+        runs_here(c);
+        c->pc = at;
+    }
+    c->depth = depth - 1;
+    return returned ? 1 : 0;
+}
+
+void dragoon_retry_call(Cpu *c) {
+    if (c->called) c->called = RETRY_CALL;
 }
 
 static void enter(Cpu *c, u64 at) { run(c, at, false); }

@@ -1963,8 +1963,9 @@ static void system_save_language(u64 total, i64 offset, u8 *buf, u64 size) {
     *at = (u8)want;
 }
 
-/* Read up to `size` bytes at `offset`; returns the count, or ~0 on a host error. */
-static u64 read_at(const Cpu *c, Handle *h, i64 offset, void *buf, u64 size) {
+/* Read up to `size` bytes at `offset`; returns the count, ~0 on host error, or READ_YIELDED if yielded. */
+#define READ_YIELDED (~0ull - 1)
+static u64 read_at(Cpu *c, Handle *h, i64 offset, void *buf, u64 size) {
     u64 total = file_size(h);
     if (offset < 0 || (u64)offset > total) return ~0ull;
     if (size > total - (u64)offset) size = total - (u64)offset;
@@ -1978,8 +1979,10 @@ static u64 read_at(const Cpu *c, Handle *h, i64 offset, void *buf, u64 size) {
     }
     const u64 first = h->host ? 0 : h->offset;   /* (of the RomFS image) */
     int ok;
-    if (fr_wanted(c, h)) ok = fr_read(c->thread, h->host, first + (u64)offset, buf, size, first + total);   /* (it marks what it writes) */
-    else {
+    if (fr_wanted(c, h)) {
+        ok = fr_read(c, h->host, first + (u64)offset, buf, size, first + total);
+        if (ok == FR_PENDING) return READ_YIELDED;
+    } else {
         ok = fr_source(h->host, first + (u64)offset, buf, size);
         rt_wrote(H2G(buf), size);   /* (after it: a save may come while this reads) */
     }
@@ -1999,6 +2002,7 @@ HLE(_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm) {   /* (handle, offset, buffer, si
         return;
     }
     u64 n = read_at(c, h, (i64)c->x[1], G2W(c->x[2], c->x[3]), c->x[3]);
+    if (n == READ_YIELDED) return;
     c->x[0] = n == c->x[3] ? 0 : R_OUT_OF_RANGE;
 }
 HLE(_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm) {  /* (read*, handle, offset, buffer, size) */
@@ -2009,6 +2013,7 @@ HLE(_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm) {  /* (read*, handle, offset, bu
         return;
     }
     u64 n = read_at(c, h, (i64)c->x[2], G2W(c->x[3], c->x[4]), c->x[4]);
+    if (n == READ_YIELDED) return;
     if (n == ~0ull) { c->x[0] = R_OUT_OF_RANGE; return; }
     st64(c->x[0], n);
     c->x[0] = 0;

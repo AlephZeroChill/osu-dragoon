@@ -98,10 +98,18 @@ void kernel_add_region(u64 base, u64 size, u32 state, u32 perm);   /* for svcQue
 int kernel_read64(u64 addr, u64 *out);                  /* 0 if no mapped memory holds addr */
 void kernel_map_status(void);                           /* the status line of svcMapMemory's mappings */
 Cpu *kernel_main_thread(u32 *handle);                  /* context + handle for the initial thread */
+void kernel_start_cores(void);                         /* starts Cores 1..2 and enters Core 0's scheduler loop */
+void *kernel_current_thread(void);                     /* KThread* currently running on this KCore (NULL on host threads) */
+u64 kernel_current_thread_id(void);                    /* guest thread id on this KCore, or host tid on non-core threads */
 u32 kernel_new_session(void *session);                 /* a handle for a native IPC session */
 void *kernel_session_of(u32 handle);
 u32 kernel_create_event(void);                         /* a kernel event handle, for native code */
 void kernel_copy_handle(u32 handle);                   /* native code hands the guest that handle again */
+u64 kernel_event_seq(u32 handle);                      /* monotonic signal sequence number (lost-wakeup-free waits) */
+int kernel_yield_retry_seq(Cpu *c, u32 handle, u64 seq, u64 deadline_ns); /* park on event if seq unchanged; 1 = yielded */
+int kernel_yield_timed_out(Cpu *c);                    /* 1 once if the prior yield on this KThread timed out */
+u64 kernel_yield_deadline(Cpu *c, u64 init_deadline_ns); /* preserve initial deadline across retries */
+void kernel_yield_clear(Cpu *c);                       /* clear saved yield deadline/timeout on completion */
 
 /* ---- native system services (ipc.c) ----------------------------------------------- */
 void *ipc_connect(const char *port);                   /* a session on a named port, or NULL */

@@ -34,12 +34,16 @@ extern void (*kernel_rb_wake_hook_fs)(void);
 
 /* A thread of the game that reads, and its helper, which it keeps for good (under fr_lock) */
 enum { FR_NOTHING, FR_ASKED, FR_READING, FR_READ };
+#define FR_PENDING (-1)
 typedef struct FrHelper {
     void *owner;                   /* NULL: free */
     int state, ok;
     int old;                       /* it reads for a time that a load has undone */
     HANDLE host; u64 at; u32 size; /* what it reads: of a host file, or (host NULL) of the RomFS image */
     u8 *data;                      /* FR_PIECE */
+    u32 done_ev;                   /* kernel event signaled when a piece finishes (non-blocking KThread yield) */
+    /* Multi-piece retry resume cursor for non-blocking ReadFile retry */
+    HANDLE cur_host; u64 cur_at, cur_size, cur_done; u8 *cur_buf;
     CONDITION_VARIABLE asked, done;
 } FrHelper;
 static FrHelper fr_helpers[FR_HELPERS];
@@ -72,7 +76,7 @@ static double fr_ms(void) {
 static void fr_saved(void) { fr_saved_ms = fr_ms(); }
 static int fr_fight(void) { return fr_saved_ms > 0 && fr_ms() - fr_saved_ms < 1000; }   /* (one is made every few frames) */
 static int fr_switch(const char *name) { const char *e = getenv(name); return !(e && *e == '0'); }
-static int fr_on(void) { static int on = -1; if (on < 0) on = rb_fs_on() && fr_switch("SSBU_RB_READS"); return on; }
+static int fr_on(void) { static int on = -1; if (on < 0) on = fr_switch("SSBU_RB_READS"); return on; }
 static int fr_ahead_on(void) { static int on = -1; if (on < 0) on = fr_switch("SSBU_RB_READ_AHEAD"); return on; }
 
 /* (SSBU_RB_TEST_SLOW_READS) Whether a read is to be slow: in a fight, and not one of the last 256 again. */
@@ -115,7 +119,9 @@ static DWORD WINAPI fr_helper_main(LPVOID p) {
         if (fr_fight()) { fr_sum.disk++; fr_sum.slow += slow; if (t > fr_sum.worst) fr_sum.worst = t; }
         r->ok = ok;
         r->state = FR_READ;
+        u32 ev = r->done_ev;
         WakeAllConditionVariable(&r->done);
+        if (ev) { ReleaseSRWLockExclusive(&fr_lock); kernel_signal_event(ev); AcquireSRWLockExclusive(&fr_lock); }
     }
 }
 
@@ -127,6 +133,7 @@ static FrHelper *fr_helper(void *kthread) {
     FrHelper *r = &fr_helpers[i];
     if (r->owner) return r;
     if (!r->data && !(r->data = malloc(FR_PIECE))) return NULL;
+    if (!r->done_ev) r->done_ev = kernel_create_event();
     HANDLE t = CreateThread(NULL, 0, fr_helper_main, r, 0, NULL);
     if (!t) return NULL;
     CloseHandle(t);
@@ -166,18 +173,28 @@ static void fr_loaded(void) {
     ReleaseSRWLockExclusive(&fr_lock);
 }
 
-/* Guest memory [buf, buf + size) from the disk, through this thread's helper. */
-static int fr_fetch(void *kthread, HANDLE host, u64 at, u8 *buf, u32 size) {
+/* Guest memory [buf, buf + size) from the disk, through this thread's helper.
+ * Returns 1 on success, 0 on error, or FR_PENDING if the KThread yielded for retry. */
+static int fr_fetch(Cpu *c, HANDLE host, u64 at, u8 *buf, u32 size) {
+    void *kthread = c ? c->thread : NULL;
     AcquireSRWLockExclusive(&fr_lock);
     FrHelper *r = fr_helper(kthread);
     if (!r) { ReleaseSRWLockExclusive(&fr_lock); return fr_source(host, at, buf, size); }
     for (;;) {
+        u64 seq = r->done_ev ? kernel_event_seq(r->done_ev) : 0;
         int same = r->host == host && r->at == at && r->size == size;
         if (r->state == FR_READ && same && !r->old) break;
         if (r->state != FR_READING && !(r->state == FR_ASKED && same)) {   /* (at first, or after a load: what it was asked for isn't wanted any more) */
             r->host = host; r->at = at; r->size = size;
             r->state = FR_ASKED; r->old = 0;
             WakeConditionVariable(&r->asked);
+        }
+        u32 ev = r->done_ev;
+        if (c && ev) {
+            ReleaseSRWLockExclusive(&fr_lock);
+            if (kernel_yield_retry_seq(c, ev, seq, ~0ull)) return FR_PENDING;
+            AcquireSRWLockExclusive(&fr_lock);
+            continue;
         }
         fr_wait(kthread, &r->done);
     }
@@ -267,24 +284,36 @@ static int fr_wanted(const Cpu *c, const Handle *h) {
     return kind == M_ROM || (kind == M_HOST && h->host);
 }
 
-/* Reads [at, at + size) of a file that ends at `end` into guest memory. */
-static int fr_read(void *kthread, HANDLE host, u64 at, u8 *buf, u64 size, u64 end) {
-    if (!kernel_rb_wake_hook_fs) kernel_rb_wake_hook_fs = fr_wake;
+/* Reads [at, at + size) of a file that ends at `end` into guest memory.
+ * Returns 1 on success, 0 on error, FR_PENDING if the KThread yielded for retry. */
+static int fr_read(Cpu *c, HANDLE host, u64 at, u8 *buf, u64 size, u64 end) {
+    void *kthread = c ? c->thread : NULL;
     long long memory = 0;
     int ok = 1;
-    fr_note(host, at, size, end);
-    for (u64 done = 0; done < size && ok;) {
-        u32 n = size - done < FR_PIECE ? (u32)(size - done) : FR_PIECE;
-        if (kernel_rb_park_guest(NULL)) {
-            kernel_rb_pass(kthread);
-            kernel_rb_park_guest(kthread);
-            kernel_rb_pass(kthread);
-        }
-        if (fr_memory(host, at + done, buf + done, n)) memory++;
-        else ok = fr_fetch(kthread, host, at + done, buf + done, n);
-        rt_wrote(H2G(buf + done), n);   /* (now: a save may come before the next piece) */
-        done += n;
+    u64 done = 0;
+    AcquireSRWLockExclusive(&fr_lock);
+    FrHelper *r = fr_helper(kthread);
+    if (r && r->cur_host == host && r->cur_at == at && r->cur_buf == buf && r->cur_size == size && r->cur_done <= size) {
+        done = r->cur_done;
+    } else if (r) {
+        r->cur_host = host; r->cur_at = at; r->cur_buf = buf; r->cur_size = size; r->cur_done = 0;
     }
+    ReleaseSRWLockExclusive(&fr_lock);
+    if (done == 0) fr_note(host, at, size, end);
+    while (done < size && ok == 1) {
+        u32 n = size - done < FR_PIECE ? (u32)(size - done) : FR_PIECE;
+        if (fr_memory(host, at + done, buf + done, n)) memory++;
+        else {
+            ok = fr_fetch(c, host, at + done, buf + done, n);
+            if (ok == FR_PENDING) return FR_PENDING;
+        }
+        if (ok == 1) {
+            rt_wrote(H2G(buf + done), n);   /* (now: a save may come before the next piece) */
+            done += n;
+            if (r) { AcquireSRWLockExclusive(&fr_lock); r->cur_done = done; ReleaseSRWLockExclusive(&fr_lock); }
+        }
+    }
+    if (r) { AcquireSRWLockExclusive(&fr_lock); r->cur_size = 0; r->cur_done = 0; ReleaseSRWLockExclusive(&fr_lock); }
     if (fr_fight()) {
         AcquireSRWLockExclusive(&fr_lock);
         if (!fr_sum.reads++ || size < fr_sum.least) fr_sum.least = size;

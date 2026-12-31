@@ -209,7 +209,8 @@ static void warn_once(const char *dev, u32 request) {
 }
 
 /* ---- devices --------------------------------------------------------------------- */
-static u32 ctrl(u32 nr, u64 a, u32 request) {
+#define NV_YIELDED 0xFFFFFFFEu
+static u32 ctrl(Cpu *c, u32 nr, u64 a, u32 request) {
     switch (nr) {
     case 0x1B: return NV_CONFIG_NOT_FOUND;                       /* GetConfig */
     case 0x1D: case 0x1E: {                                      /* EventWait / EventWaitAsync */
@@ -219,7 +220,9 @@ static u32 ctrl(u32 nr, u64 a, u32 request) {
          * form too - it then has nothing to wait for). A timeout past a few seconds is taken
          * as none being meant: whatever is wrong, the game goes on rather than hanging. */
         if (gpu_threaded() && gpu_syncpt_reached(gpu_syncpt_load(&gpu_syncpt_max[id]), value) && !gpu_syncpt_reached(gpu_syncpt_read(id), value)) {
-            if (!gpu_syncpt_wait(id, value, timeout && timeout < 5000 ? timeout : 5000)) {
+            int r = gpu_syncpt_wait_or_yield(c, id, value, timeout && timeout < 5000 ? timeout : 5000);
+            if (r < 0) return NV_YIELDED;
+            if (!r) {
                 if (timeout && timeout < 5000) return NV_TIMEOUT;
                 static int warned;
                 if (warned++ < 4) fprintf(stderr, "[nvdrv] sync point %u: still short of %u after 5 s - going on\n", id, value);
@@ -523,12 +526,12 @@ static u32 host1x(u32 fd, u32 group, u32 nr, u64 a, u32 request) {
     return NV_OK;
 }
 
-static u32 ioctl(u32 fd, u32 request, u64 a, u64 in, u64 in_size, u64 out, u64 out_size) {
+static u32 ioctl(Cpu *c, u32 fd, u32 request, u64 a, u64 in, u64 in_size, u64 out, u64 out_size) {
     u32 group = (request >> 8) & 0xFF, nr = request & 0xFF, r;
     if (fd >= 256 || !files[fd].kind) return NV_BAD_PARAMETER;
     EnterCriticalSection(&lock);
     switch (files[fd].kind) {
-    case DEV_CTRL: LeaveCriticalSection(&lock); return ctrl(nr, a, request);   /* may wait */
+    case DEV_CTRL: LeaveCriticalSection(&lock); return ctrl(c, nr, a, request);   /* may yield */
     case DEV_CTRL_GPU: r = ctrl_gpu(nr, a, request, out, out_size); break;
     case DEV_AS: r = address_space(nr, a, request); break;
     case DEV_NVMAP: r = nvmap(nr, a, request); break;
@@ -625,9 +628,9 @@ HLE(NvOsDrvClose) {
     }
     c->x[0] = NV_OK;
 }
-HLE(NvOsDrvIoctl) { c->x[0] = ioctl((u32)c->x[0], (u32)c->x[1], c->x[2], 0, 0, 0, 0); }
-HLE(NvOsDrvIoctl2) { c->x[0] = ioctl((u32)c->x[0], (u32)c->x[1], c->x[2], c->x[4], c->x[5], 0, 0); }
-HLE(NvOsDrvIoctl3) { c->x[0] = ioctl((u32)c->x[0], (u32)c->x[1], c->x[2], 0, 0, c->x[4], c->x[5]); }
+HLE(NvOsDrvIoctl) { u32 r = ioctl(c, (u32)c->x[0], (u32)c->x[1], c->x[2], 0, 0, 0, 0); if (r != NV_YIELDED) c->x[0] = r; }
+HLE(NvOsDrvIoctl2) { u32 r = ioctl(c, (u32)c->x[0], (u32)c->x[1], c->x[2], c->x[4], c->x[5], 0, 0); if (r != NV_YIELDED) c->x[0] = r; }
+HLE(NvOsDrvIoctl3) { u32 r = ioctl(c, (u32)c->x[0], (u32)c->x[1], c->x[2], 0, 0, c->x[4], c->x[5]); if (r != NV_YIELDED) c->x[0] = r; }
 HLE(NvOsDrvMapSharedMem) { c->x[0] = NV_OK; }
 
 /* NvOsDrvQueryEvent(fd, event id, SystemEventType*): a kernel event the driver waits on for

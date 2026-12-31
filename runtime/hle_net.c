@@ -847,10 +847,25 @@ static int is_stream(i32 fd) {
     ReleaseSRWLockShared(&lock);
     return r;
 }
+static u32 net_activity_ev;
+static u32 net_activity_event(void) {
+    u32 ev = __atomic_load_n(&net_activity_ev, __ATOMIC_ACQUIRE);
+    if (!ev) {
+        u32 made = kernel_create_event();
+        if (!__atomic_compare_exchange_n(&net_activity_ev, &ev, made, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) ev = made;
+        else ev = made;
+    }
+    return ev;
+}
+static void net_signal_activity(void) {
+    WakeAllConditionVariable(&activity);
+    u32 ev = __atomic_load_n(&net_activity_ev, __ATOMIC_ACQUIRE);
+    if (ev) kernel_signal_event(ev);
+}
 void net_wake(void) {
     AcquireSRWLockExclusive(&lock);
     ReleaseSRWLockExclusive(&lock);
-    WakeAllConditionVariable(&activity);
+    net_signal_activity();
 }
 
 static void set_errno(Cpu *c, int e) {
@@ -972,7 +987,7 @@ void net_rb_load(const void *p) {
         }
     ReleaseSRWLockExclusive(&lock);
     online_rb_load(&r->online);
-    if (any) WakeAllConditionVariable(&activity);
+    if (any) net_signal_activity();
 }
 void net_rb_counts_report(void) {
     long long back, left_out, differ;
@@ -992,7 +1007,7 @@ static void backend_socket_reset(void) {
     AcquireSRWLockExclusive(&lock);
     for (int i=0;i<VSOCKS;i++) drop_queue(&socks[i]);
     ReleaseSRWLockExclusive(&lock);
-    WakeAllConditionVariable(&activity);
+    net_signal_activity();
 }
 
 /* (the opponent-quit notice, hle_rb_core.c quit_watch) when each address last sent this game anything - the game's own
@@ -1047,7 +1062,7 @@ void vsock_deliver(u32 src_ip, u16 src_port, u32 dst_ip, u16 dst_port, const voi
         if (!broadcast && !s->reuse && s->open == 1) break;
     }
     ReleaseSRWLockExclusive(&lock);
-    if (delivered) WakeAllConditionVariable(&activity);
+    if (delivered) net_signal_activity();
     static volatile LONG backend_deliveries;
     if(net_backend && net_log() && InterlockedIncrement(&backend_deliveries)<=128)
         fprintf(stderr,"[yuzu] udp socket delivery src=%08x:%u dst=%08x:%u bytes=%u result=%s\n",
@@ -1112,23 +1127,7 @@ static void do_connect(Cpu *c, i32 fd, u64 addr, u32 len) {
     if (err) fail(c, err); else c->x[0] = 0;
 }
 
-int kernel_rb_park_guest(void *kthread);
-void kernel_rb_pass(void *kthread);
-extern void (*kernel_rb_wake_hook)(void);
-/* (rollback, SSBU_RB) Park on entry to socket calls too, before taking `lock`: after a load in one-sided rollback
- * net_rb_load() puts back every datagram received since the save, so recvfrom()/poll() can return immediately for
- * dozens of datagrams without hitting wait_activity(), holding up the next save's hold() for 10-50 ms. */
-static void net_park_if_held(Cpu *c) {
-    if (!kernel_rb_wake_hook) kernel_rb_wake_hook = net_wake;
-    if (c && kernel_rb_park_guest(NULL)) {
-        kernel_rb_pass(c->thread);
-        kernel_rb_park_guest(c->thread);
-        kernel_rb_pass(c->thread);
-    }
-}
-
 static void do_sendto(Cpu *c, i32 fd, u64 buf, u64 len, i32 flags, u64 addr, u32 alen) {
-    net_park_if_held(c);
     u32 dst = 0;
     u16 dport = 0;
     char t[16];
@@ -1171,36 +1170,8 @@ static void do_sendto(Cpu *c, i32 fd, u64 buf, u64 len, i32 flags, u64 addr, u32
     c->x[0] = len;
 }
 
-/* Wait for the activity condition until the deadline (ms since boot; ~0: for ever). Returns
- * 0 once it has passed. Called holding the lock. */
-/* (rollback, SSBU_RB) A guest thread waiting here parks during a savestate's hold as in the kernel's own waits
- * (kernel_rb_park_guest): Online mode's NEX thread waits in poll() nearly always, and a hold that waited for its
- * poll's timeout took ~95 ms a save. Its callers look at their wait again after any return. */
-static int wait_activity(Cpu *c, u64 deadline) {
-    if (!kernel_rb_wake_hook) kernel_rb_wake_hook = net_wake;
-    if (c && kernel_rb_park_guest(NULL)) {   /* (a hold now: park, without the lock) */
-        ReleaseSRWLockExclusive(&lock);
-        kernel_rb_pass(c->thread);
-        kernel_rb_park_guest(c->thread);
-        kernel_rb_pass(c->thread);
-        AcquireSRWLockExclusive(&lock);
-        return 1;
-    }
-    DWORD ms = INFINITE;
-    if (deadline != ~0ull) {
-        u64 now = rt_now_ns() / 1000000;
-        if (now >= deadline) return 0;
-        ms = (DWORD)(deadline - now);
-    }
-    if (c) kernel_rb_pass(c->thread);
-    SleepConditionVariableSRW(&activity, &lock, ms, 0);
-    if (c) kernel_rb_pass(c->thread);
-    return 1;
-}
-
 void rb_guest_writing(void *p, u64 n);   /* (hle_rb_state.c) */
 static void do_recvfrom(Cpu *c, i32 fd, u64 buf, u64 len, i32 flags, u64 addr, u64 alen_p) {
-    net_park_if_held(c);
     rb_guest_writing(G2V(buf), len);
     if (is_stream(fd)) {
         AcquireSRWLockShared(&lock);
@@ -1216,20 +1187,27 @@ static void do_recvfrom(Cpu *c, i32 fd, u64 buf, u64 len, i32 flags, u64 addr, u
         c->x[0] = (u64)r;
         return;
     }
+    u32 ev = net_activity_event();
     AcquireSRWLockExclusive(&lock);
     VSock *s = sock_of(fd);
-    u64 deadline = s && s->rcvtimeo_ms ? rt_now_ns() / 1000000 + s->rcvtimeo_ms : ~0ull;
+    u64 init_dl = s && s->rcvtimeo_ms ? rt_clock_ns() + (u64)s->rcvtimeo_ms * 1000000ull : ~0ull;
+    u64 deadline = kernel_yield_deadline(c, init_dl);
+    int timed_out = kernel_yield_timed_out(c);
     int err = 0;
     for (;;) {
+        u64 seq = kernel_event_seq(ev);
         s = sock_of(fd);
         if (!s) { err = E_BADF; break; }
         if (s->head) break;
         if (s->type != SOCK_DGRAM_ && !s->peer_port && !s->port) { err = E_NOTCONN; break; }
-        if (s->shut_rd) { ReleaseSRWLockExclusive(&lock); c->x[0] = 0; return; }
-        if (s->nonblock || (flags & MSG_DONTWAIT_)) { err = E_AGAIN; break; }
-        if (!wait_activity(c, deadline)) { err = E_AGAIN; break; }
+        if (s->shut_rd) { ReleaseSRWLockExclusive(&lock); kernel_yield_clear(c); c->x[0] = 0; return; }
+        if (s->nonblock || (flags & MSG_DONTWAIT_) || timed_out) { err = E_AGAIN; break; }
+        ReleaseSRWLockExclusive(&lock);
+        if (kernel_yield_retry_seq(c, ev, seq, deadline)) return;
+        timed_out = kernel_yield_timed_out(c);
+        AcquireSRWLockExclusive(&lock);
     }
-    if (err) { ReleaseSRWLockExclusive(&lock); fail(c, err); return; }
+    if (err) { ReleaseSRWLockExclusive(&lock); kernel_yield_clear(c); fail(c, err); return; }
     Datagram *d = s->head;
     u32 n = d->len < len ? d->len : (u32)len;
     memcpy(G2W(buf, n), d->data, n);
@@ -1244,17 +1222,21 @@ static void do_recvfrom(Cpu *c, i32 fd, u64 buf, u64 len, i32 flags, u64 addr, u
         else free(d);
     }
     ReleaseSRWLockExclusive(&lock);
+    kernel_yield_clear(c);
     write_addr(addr, alen_p, ip, port);
     if (net_log() > 1) { char t[16]; fprintf(stderr, "[net] recvfrom(%d) = %u bytes from %s:%u\n", fd, n, ip_text(ip, t), port); }
     c->x[0] = n;
 }
 
 static void do_poll(Cpu *c, u64 fds, u64 nfds, i32 timeout) {
-    net_park_if_held(c);
-    u64 deadline = timeout < 0 ? ~0ull : rt_now_ns() / 1000000 + (u64)timeout;
+    u32 ev = net_activity_event();
+    u64 init_dl = timeout < 0 ? ~0ull : rt_clock_ns() + (u64)timeout * 1000000ull;
+    u64 deadline = kernel_yield_deadline(c, init_dl);
+    int timed_out = kernel_yield_timed_out(c);
     u32 ready;
     AcquireSRWLockExclusive(&lock);
     for (;;) {
+        u64 seq = kernel_event_seq(ev);
         ready = 0;
         for (u64 i = 0; i < nfds; i++) {
             u64 p = fds + 8 * i;
@@ -1272,9 +1254,14 @@ static void do_poll(Cpu *c, u64 fds, u64 nfds, i32 timeout) {
             st16(p + 6, revents);
             ready += revents != 0;
         }
-        if (ready || timeout == 0 || !wait_activity(c, deadline)) break;
+        if (ready || timeout == 0 || timed_out) break;
+        ReleaseSRWLockExclusive(&lock);
+        if (kernel_yield_retry_seq(c, ev, seq, deadline)) return;
+        timed_out = kernel_yield_timed_out(c);
+        AcquireSRWLockExclusive(&lock);
     }
     ReleaseSRWLockExclusive(&lock);
+    kernel_yield_clear(c);
     if (net_log() > 2) fprintf(stderr, "[net] poll(%llu fds, %d ms) = %u\n", nfds, timeout, ready);
     c->x[0] = ready;
 }
@@ -1348,7 +1335,7 @@ static void do_shutdown(Cpu *c, i32 fd, i32 how) {
     VSock *s = sock_of(fd);
     if (s) { if (how != 1) s->shut_rd = 1; if (how != 0) s->shut_wr = 1; }
     ReleaseSRWLockExclusive(&lock);
-    WakeAllConditionVariable(&activity);
+    net_signal_activity();
     if (!s) fail(c, E_BADF); else c->x[0] = 0;
 }
 
@@ -1359,7 +1346,7 @@ static void do_close(Cpu *c, i32 fd) {
     if (s && rb_keep && s->type == SOCK_DGRAM_) { s->open = 2; s->closed_n = ++closed_n; s->closed_ms = now_ms_(); }   /* (kept for a load: above) */
     else if (s) { drop_queue(s); memset(s, 0, sizeof *s); }
     ReleaseSRWLockExclusive(&lock);
-    WakeAllConditionVariable(&activity);
+    net_signal_activity();
     if (net_log()) fprintf(stderr, "[net] close(%d)%s\n", fd, s ? "" : ": not a socket");
     if (!s) fail(c, E_BADF); else c->x[0] = 0;
 }
@@ -1371,11 +1358,15 @@ static void do_listen(Cpu *c, i32 fd) {
 }
 
 static void do_accept(Cpu *c, i32 fd) {   /* no stream ever connects: wait until the socket goes */
+    u32 ev = net_activity_event();
     AcquireSRWLockExclusive(&lock);
     VSock *s = sock_of(fd);
     int err = !s ? E_BADF : s->nonblock ? E_AGAIN : 0;
     while (!err) {
-        wait_activity(c, ~0ull);
+        u64 seq = kernel_event_seq(ev);
+        ReleaseSRWLockExclusive(&lock);
+        if (kernel_yield_retry_seq(c, ev, seq, ~0ull)) return;
+        AcquireSRWLockExclusive(&lock);
         if (!(s = sock_of(fd)) || s->shut_rd) err = E_BADF;
     }
     ReleaseSRWLockExclusive(&lock);

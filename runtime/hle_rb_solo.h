@@ -1058,7 +1058,7 @@ int rb_solo_handler(Cpu *c) {
         if (SO.hle) solo_hle_drain(0);
         int go = !SO.hold_end && !SO.hold_io && solo_known_own(solo_done + 1) && rbn_can_run(solo_done + 1);
         u32 bad = rbn_peek_mismatch();
-        if (bad && bad <= solo_done && we_sp_ok && GetCurrentThreadId() == S.thread && c->thread == rb_main_kthread) {
+        if (bad && bad <= solo_done && we_sp_ok && kernel_current_thread_id() == S.thread && c->thread == rb_main_kthread) {
             rbn_take_mismatch();
             SO.rolled_same = 1;
             rb_load_anyframe = 1;
