@@ -36,10 +36,80 @@ static struct { u32 marked, changed; } mk_last;
  * Nothing but compiled code and rt_wrote writes to the marks, never the system. */
 #define MK_TABLE_PAGES ((u32)(RT_MARKED_SIZE >> RT_MARK_SHIFT >> 12))
 static u32 mk_hot[MK_TABLE_PAGES], mk_place[MK_TABLE_PAGES];   /* those pages, and where each is in the list, + 1 (0: it isn't) */
-static volatile LONG mk_nhot;
+static u8 mk_mat[MK_TABLE_PAGES];                              /* (SSBU_RB_LAZY_SHADOW) 1: that 1 MB half of c->copy is committed & copied */
+static volatile LONG mk_nhot, mk_mat_slabs;
+static volatile int mk_lazy_active;
+static int mk_lazy_want = -1;
 static SRWLOCK mk_hot_lock = SRWLOCK_INIT;
 static int mk_cool_wanted;
-static long long mk_faults;
+static long long mk_faults, mk_mat_faults;
+
+static Chunk *mk_chunk(u32 at);
+static int mk_slab_has_spill(u32 page);
+static int mk_lazy_on(void) {
+    if (mk_lazy_want < 0) { const char *e = getenv("SSBU_RB_LAZY_SHADOW"); mk_lazy_want = !(e && *e == '0'); }
+    return rt_marks && mk_lazy_want;
+}
+/* (mk_hot_lock held) Commits the 1 MB half of c->copy covering `page` and copies its present guest pages into it. */
+static void mk_materialize_slab_locked(u32 page) {
+    if (!mk_lazy_on() || page >= MK_TABLE_PAGES || mk_mat[page]) return;
+    Chunk *c = mk_chunk(page << 12);
+    if (!c) return;
+    const u32 half = (page & 1u) << 20;
+    if (!VirtualAlloc(c->copy + half, 1u << 20, MEM_COMMIT, PAGE_READWRITE))
+        rt_fatal("rollback: cannot commit 1 MB shadow slab (error %lu)", (unsigned long)GetLastError());
+    const u32 k0 = (page & 1u) * 256u, k1 = k0 + 256u;
+    for (u32 k = k0; k < k1;) {
+        if (!is_present(c, k)) { k++; continue; }
+        u32 e = k + 1;
+        while (e < k1 && is_present(c, e)) e++;
+        memcpy(c->copy + ((size_t)k << 12), c->base + ((size_t)k << 12), (size_t)(e - k) << 12);
+        k = e;
+    }
+    __atomic_store_n(&mk_mat[page], 1, __ATOMIC_RELEASE);
+    InterlockedIncrement(&mk_mat_slabs);
+}
+/* (mk_hot_lock held) Materializes `page` and, if a mark on its last block could spill RT_MARK_BEYOND into `page + 1`,
+ * also materializes `page + 1` while its first page is still untouched. */
+static void mk_materialize_with_beyond_locked(u32 page) {
+    mk_materialize_slab_locked(page);
+    if (page + 1 < MK_TABLE_PAGES && !mk_mat[page + 1]) {
+        Chunk *cn = mk_chunk((page + 1) << 12);
+        if (cn && is_present(cn, ((page + 1) & 1u) * 256u)) mk_materialize_slab_locked(page + 1);
+    }
+}
+static void mk_ensure_slab(u64 guest_addr) {
+    if (!mk_lazy_on()) return;
+    const u64 at = guest_addr - RT_MARKED;
+    if (at >= RT_MARKED_SIZE) return;
+    const u32 page = (u32)(at >> (RT_MARK_SHIFT + 12));
+    if (__atomic_load_n(&mk_mat[page], __ATOMIC_ACQUIRE)) return;
+    AcquireSRWLockExclusive(&mk_hot_lock);
+    mk_materialize_slab_locked(page);
+    ReleaseSRWLockExclusive(&mk_hot_lock);
+}
+static void mk_shadow_note_range(u64 at, u64 size) {
+    if (!__atomic_load_n(&mk_lazy_active, __ATOMIC_ACQUIRE) || !size) return;
+    u64 lo = at & ~0xFFFull, hi = (at + size + 0xFFF) & ~0xFFFull;
+    if (hi <= RT_MARKED || lo >= RT_MARKED + RT_MARKED_SIZE) return;
+    if (lo < RT_MARKED) lo = RT_MARKED;
+    if (hi > RT_MARKED + RT_MARKED_SIZE) hi = RT_MARKED + RT_MARKED_SIZE;
+    const u32 p0 = (u32)((lo - RT_MARKED) >> (RT_MARK_SHIFT + 12));
+    const u32 p1 = (u32)((hi - 1 - RT_MARKED) >> (RT_MARK_SHIFT + 12));
+    for (u32 pg = p0; pg <= p1; pg++) {
+        if (!__atomic_load_n(&mk_mat[pg], __ATOMIC_ACQUIRE)) {
+            AcquireSRWLockExclusive(&mk_hot_lock);
+            mk_materialize_slab_locked(pg);
+            ReleaseSRWLockExclusive(&mk_hot_lock);
+        }
+    }
+}
+static int mk_slab_is_lazy(u64 guest_addr) {
+    if (!__atomic_load_n(&mk_lazy_active, __ATOMIC_ACQUIRE)) return 0;
+    const u64 at = guest_addr - RT_MARKED;
+    if (at >= RT_MARKED_SIZE) return 0;
+    return !__atomic_load_n(&mk_mat[at >> (RT_MARK_SHIFT + 12)], __ATOMIC_ACQUIRE);
+}
 
 /* (host.c, on a fault) Whether it was a mark, which can be set now. */
 int rb_marks_fault(const void *address) {
@@ -51,6 +121,11 @@ int rb_marks_fault(const void *address) {
     if (!mk_place[page]) {
         DWORD old;
         u8 *p = rt_marks + ((size_t)page << 12);
+        if (mk_lazy_active) {
+            int was = mk_mat[page];
+            mk_materialize_with_beyond_locked(page);
+            if (!was && mk_mat[page]) mk_mat_faults++;
+        }
         ok = VirtualAlloc(p, 0x1000, MEM_COMMIT, PAGE_READWRITE) && VirtualProtect(p, 0x1000, PAGE_READWRITE, &old);
         if (ok) {
             mk_hot[mk_nhot] = page;
@@ -75,17 +150,38 @@ static void mk_cool(int all) {
         for (e = i + 1; e < n && mk_hot[e] == mk_hot[e - 1] + 1; e++) {}
         VirtualProtect(rt_marks + ((size_t)mk_hot[i] << 12), (size_t)(e - i) << 12, PAGE_READONLY, &old);
     }
+    if (all && mk_lazy_on()) __atomic_store_n(&mk_lazy_active, 1, __ATOMIC_RELEASE);
     u32 keep = 0;
+    u32 *cooled = NULL, ncooled = 0;
+    if (!all && mk_lazy_active && n) cooled = malloc(n * sizeof *cooled);
     for (u32 i = 0; i < n; i++) {
         const u32 page = mk_hot[i];
         const u64 *m = (const u64 *)(rt_marks + ((size_t)page << 12));
         u64 any = 0;
         for (u32 k = 0; k < 512; k++) any |= m[k];   /* (the GPU's thread writes on: set before the protection) */
+        if (any && mk_lazy_active) mk_materialize_with_beyond_locked(page);
         if (any && !VirtualProtect((void *)m, 0x1000, PAGE_READWRITE, &old)) rt_fatal("rollback: a page of marks can't be written again");
         mk_place[page] = any ? keep + 1 : 0;
         if (any) mk_hot[keep++] = page;
+        else if (cooled && mk_mat[page]) cooled[ncooled++] = page;
     }
     mk_nhot = (LONG)keep;
+    /* Reclaim shadow slabs written only during menu/stage loading that are now cold and identical to guest RAM. */
+    for (u32 i = 0; i < ncooled; i++) {
+        const u32 page = cooled[i];
+        if (!mk_mat[page] || mk_place[page] || (page > 0 && mk_place[page - 1])) continue;
+        Chunk *c = mk_chunk(page << 12);
+        if (!c) continue;
+        const u32 w0 = (page & 1u) * (MK_BLOCKS / 128u), w1 = w0 + (MK_BLOCKS / 128u);
+        u64 dirty = 0;
+        for (u32 w = w0; w < w1; w++) dirty |= c->taken[w];
+        if (dirty || mk_slab_has_spill(page)) continue;
+        if (VirtualFree(c->copy + ((page & 1u) << 20), 1u << 20, MEM_DECOMMIT)) {
+            __atomic_store_n(&mk_mat[page], 0, __ATOMIC_RELEASE);
+            InterlockedDecrement(&mk_mat_slabs);
+        }
+    }
+    free(cooled);
     ReleaseSRWLockExclusive(&mk_hot_lock);
 }
 
@@ -249,6 +345,10 @@ typedef struct MkPiece {
     u8 unused[7];
 } MkPiece;
 static MkPiece mk_piece[MK_TABLE_PAGES * MK_PIECES];
+static int mk_slab_has_spill(u32 page) {
+    for (u32 q = 0; q < MK_PIECES; q++) if (mk_piece[page * MK_PIECES + q].spill) return 1;
+    return 0;
+}
 static u32 mk_epoch;
 static int mk_new = 1;      /* the record is full (a save) or used up (a load): what comes now is another one's */
 static const Undo *mk_noted_in;   /* it, once there is something in it */
@@ -290,7 +390,7 @@ static void mk_note_end(Undo *u, u32 from, u32 end) { for (; from < end; from++)
 /* ---- the marks, taken ----
  * They go to their chunk's `taken`, and stay there until the block has been dealt with, whatever happens in between. The pieces
  * with any, and those with a `spill`, are on the list of the thread that took them. */
-static Chunk *mk_chunk(u32 at) { return chunk_map[(RT_MARKED >> CH_SHIFT) + at / MK_BLOCKS]; }
+static Chunk *mk_chunk(u32 at) { return chunk_map ? chunk_map[(RT_MARKED >> CH_SHIFT) + at / MK_BLOCKS] : NULL; }
 static u32 mk_seen;                      /* pages on the hot list, for this pass */
 static u32 mk_bound[18], mk_bound_n;     /* where on it each thread's share begins */
 static LONG mk_pass;
@@ -324,6 +424,7 @@ static void mk_take_page(u32 i, Mk *w) {
         if (n || mk_piece[piece].spill) mk_list(piece, w);
         /* (the next piece may be another thread's, or not on the hot list) */
         if (t[(q + 1) * (MK_PIECE / 64) - 1] >> 63 && piece + 1 < MK_TABLE_PAGES * MK_PIECES && mk_chunk((piece + 1) * MK_PIECE)) {
+            mk_ensure_slab(RT_MARKED + ((u64)((piece + 1) * MK_PIECE) << RT_MARK_SHIFT));
             mk_piece[piece + 1].spill = 1;
             mk_list(piece + 1, w);
         }
@@ -565,6 +666,7 @@ static inline __attribute__((always_inline)) void mk_do_page(u32 i, Mk *w, int l
     _mm_mfence();   /* (the GPU's thread writes, then marks: what it writes after its mark was taken back has one again) */
     if (before && at + 4096 < MK_TABLE_PAGES * 4096u) {
         Chunk *next = mk_chunk(at + 4096);
+        if (next) mk_ensure_slab(RT_MARKED + ((u64)(at + 4096) << RT_MARK_SHIFT));
         if (next && load) { if (!mk_noted(next, at + 4096)) mk_back_block(next, (at + 4096) % MK_BLOCKS, RT_MARK_BEYOND, w); }
         else if (next) { mk_piece[at / MK_PIECE + MK_PIECES].spill = 1; mk_list(at / MK_PIECE + MK_PIECES, w); }
     }
@@ -650,6 +752,7 @@ static void mk_record_part(u32 item, Mk *w) {
         const u8 *was = u->bdata + ((size_t)i << RT_MARK_SHIFT);
         u8 *now = c->base + ((size_t)b << RT_MARK_SHIFT);
         if (mk_several && __atomic_fetch_or(&c->bnoted[b >> 6], bit, __ATOMIC_RELAXED) & bit) continue;
+        mk_ensure_slab(RT_MARKED + ((u64)at << RT_MARK_SHIFT));
         memcpy(c->copy + ((size_t)b << RT_MARK_SHIFT), was, RT_MARK_BLOCK);
         if (mk_direct && is_present(c, b / MK_PER_PAGE) && !(mk_later && is_gpu_page(now))) memcpy(now, was, RT_MARK_BLOCK);
         else __atomic_store_n(&rt_marks[at], 1, __ATOMIC_RELEASE);
@@ -799,6 +902,7 @@ static int mk_gpu_bytes(Undo *u, u64 a, u64 n, Mk *w) {
         const u64 next = (a | (RT_MARK_BLOCK - 1)) + 1, e = next < to ? next : to;
         Chunk *c = chunk_of(G2V(a), 0);
         if (c && is_present(c, (u32)((a - (u64)(uintptr_t)c->base) >> 12))) {
+            mk_ensure_slab(a);
             const u64 at = a - (u64)(uintptr_t)c->base;
             ok &= mk_note(u, c, (u32)(at >> RT_MARK_SHIFT), w);
             memcpy(c->copy + at, G2H(a), (size_t)(e - a));

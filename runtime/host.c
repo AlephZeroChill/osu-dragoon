@@ -66,7 +66,87 @@ static const RtModule *modules[MAX_MODULES] = {&rt_module_main, &rt_module_subsd
 static u32 module_count = BOOT_MODULES;
 static u8 *boot_image[BOOT_MODULES];   /* (of the game's program, until they are mapped) */
 static u64 boot_image_size[BOOT_MODULES];
-static GuestFn **code[MAX_MODULES];               /* per module, indexed by (address - base) / 4 */
+typedef struct CodeEntry { u32 off; GuestFn **slot; } CodeEntry;
+typedef struct CodeMap { u32 mask, count; CodeEntry entries[]; } CodeMap;
+static CodeMap *code[MAX_MODULES];                /* per module, open-addressed map: (addr - base) -> stable GuestFn** slot */
+static SRWLOCK code_lock = SRWLOCK_INIT;
+#define CODE_SLAB_LEN 512u
+typedef struct CodeSlab { struct CodeSlab *next; u32 used; GuestFn *slots[CODE_SLAB_LEN]; } CodeSlab;
+static CodeSlab *code_slabs;
+
+static GuestFn **code_slot_alloc(GuestFn *init) {
+    if (!code_slabs || code_slabs->used == CODE_SLAB_LEN) {
+        CodeSlab *s = calloc(1, sizeof *s);
+        if (!s) rt_fatal("out of memory for module dispatch slots");
+        s->next = code_slabs;
+        code_slabs = s;
+    }
+    GuestFn **p = &code_slabs->slots[code_slabs->used++];
+    *p = init;
+    return p;
+}
+
+static CodeMap *code_map_new(u32 cap) {
+    CodeMap *m = calloc(1, sizeof *m + (size_t)cap * sizeof(CodeEntry));
+    if (!m) rt_fatal("out of memory for module dispatch table");
+    m->mask = cap - 1;
+    return m;
+}
+
+static GuestFn *code_get(u32 m, u64 off) {
+    if (off & 3) return NULL;
+    const CodeMap *map = __atomic_load_n(&code[m], __ATOMIC_ACQUIRE);
+    if (!map) return NULL;
+    const u32 o = (u32)off;
+    for (u32 idx = ((o >> 2) * 0x9E3779B1u) & map->mask;; idx = (idx + 1) & map->mask) {
+        GuestFn **slot = __atomic_load_n(&map->entries[idx].slot, __ATOMIC_ACQUIRE);
+        if (!slot) return NULL;
+        if (map->entries[idx].off == o) return __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    }
+}
+
+/* Returns a permanently stable GuestFn** slot for (m, off), creating one if needed. */
+static GuestFn **code_slot(u32 m, u64 off, GuestFn *init, int create) {
+    if (off & 3) return NULL;
+    const u32 o = (u32)off;
+    AcquireSRWLockExclusive(&code_lock);
+    CodeMap *map = code[m];
+    if (map) {
+        for (u32 idx = ((o >> 2) * 0x9E3779B1u) & map->mask;; idx = (idx + 1) & map->mask) {
+            if (!map->entries[idx].slot) break;
+            if (map->entries[idx].off == o) {
+                GuestFn **s = map->entries[idx].slot;
+                if (init) __atomic_store_n(s, init, __ATOMIC_RELEASE);
+                ReleaseSRWLockExclusive(&code_lock);
+                return s;
+            }
+        }
+    }
+    if (!create) { ReleaseSRWLockExclusive(&code_lock); return NULL; }
+    if (!map || (map->count + 1) * 2 > map->mask + 1) {
+        u32 cap = map ? (map->mask + 1) * 2 : 16;
+        CodeMap *next = code_map_new(cap);
+        if (map) {
+            for (u32 i = 0; i <= map->mask; i++) {
+                if (!map->entries[i].slot) continue;
+                u32 idx = ((map->entries[i].off >> 2) * 0x9E3779B1u) & next->mask;
+                while (next->entries[idx].slot) idx = (idx + 1) & next->mask;
+                next->entries[idx] = map->entries[i];
+                next->count++;
+            }
+        }
+        map = next;
+        __atomic_store_n(&code[m], map, __ATOMIC_RELEASE);
+    }
+    GuestFn **s = code_slot_alloc(init);
+    u32 idx = ((o >> 2) * 0x9E3779B1u) & map->mask;
+    while (map->entries[idx].slot) idx = (idx + 1) & map->mask;
+    map->entries[idx].off = o;
+    __atomic_store_n(&map->entries[idx].slot, s, __ATOMIC_RELEASE);
+    map->count++;
+    ReleaseSRWLockExclusive(&code_lock);
+    return s;
+}
 
 /* Dispatch: which module covers each 16 MB of the module area (module index + 1). */
 #define SLOT_BASE 0x7000000000ull
@@ -2008,14 +2088,14 @@ GuestFn *rt_lookup(u64 addr) {
         u32 m = slot_m - 1u;
         u64 off = addr - modules[m]->base;
         if (off < modules[m]->text_size) {
-            GuestFn *fn = off & 3 ? NULL : code[m][off >> 2];
+            GuestFn *fn = code_get(m, off);
             /* A moveset built for 13.0.4 calls a main address that moved in 13.0.5. The cache key
              * stays the address it asked for. */
             if (!fn && !rt_is_function(addr) && !strcmp(modules[m]->name, "main")) {
                 u64 slid = rt_moved_in_13_0_5(addr);
                 if (slid != addr) {
                     off = slid - modules[m]->base;
-                    fn = (off & 3) || off >= modules[m]->text_size ? NULL : code[m][off >> 2];
+                    fn = off >= modules[m]->text_size ? NULL : code_get(m, off);
                 }
             }
             if (!fn && !(off & 3)) fn = dragoon_enter(modules[m]->base + off);
@@ -2042,7 +2122,7 @@ GuestFn *rt_native_at(u64 addr) {
     u16 slot_m = slot < SLOT_COUNT ? __atomic_load_n(&slot_module[slot], __ATOMIC_ACQUIRE) : 0;
     if (slot_m && !(slot_m & CLONE_FLAG)) {
         const RtModule *mod = modules[slot_m - 1u];
-        return addr - mod->base < mod->text_size && !(addr & 3) ? __atomic_load_n(&code[slot_m - 1u][(addr - mod->base) >> 2], __ATOMIC_ACQUIRE) : NULL;
+        return addr - mod->base < mod->text_size ? code_get(slot_m - 1u, addr - mod->base) : NULL;
     }
     if (off >= (u64)__atomic_load_n(&native_count, __ATOMIC_ACQUIRE) * 16 || (off & 15)) return NULL;
     last_native = (u32)(off >> 4);
@@ -2295,13 +2375,29 @@ static void map_module(u32 m, const char *dir, const u8 *src_image, u64 src_size
         if (slot >= SLOT_COUNT || (slot_module[slot] && slot_module[slot] != m + 1))
             rt_fatal("%s at %#llx overlaps another module's dispatch slot", mod->name, mod->base);
     }
-    code[m] = VirtualAlloc(NULL, mod->text_size * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (mod->func_count) {
+        u32 cap = 16;
+        while (cap < mod->func_count * 2) cap *= 2;
+        CodeMap *map = code_map_new(cap);
+        AcquireSRWLockExclusive(&code_lock);
+        for (u32 i = 0; i < mod->func_count; i++) {
+            if (!mod->funcs[i].fn) continue;
+            u32 o = (u32)(mod->funcs[i].addr - mod->base);
+            u32 idx = ((o >> 2) * 0x9E3779B1u) & map->mask;
+            while (map->entries[idx].slot && map->entries[idx].off != o) idx = (idx + 1) & map->mask;
+            if (map->entries[idx].slot) *map->entries[idx].slot = mod->funcs[i].fn;
+            else {
+                map->entries[idx].off = o;
+                map->entries[idx].slot = code_slot_alloc(mod->funcs[i].fn);
+                map->count++;
+            }
+        }
+        __atomic_store_n(&code[m], map, __ATOMIC_RELEASE);
+        ReleaseSRWLockExclusive(&code_lock);
+    }
     if (by_host_count + mod->func_count > by_host_cap) {
         by_host_cap = (by_host_count + mod->func_count) * 2;
         by_host = realloc(by_host, sizeof *by_host * by_host_cap);
-    }
-    for (u32 i = 0; i < mod->func_count; i++) {
-        code[m][(mod->funcs[i].addr - mod->base) >> 2] = mod->funcs[i].fn;
     }
     const int games = !strcmp(mod->name, "main") || !strcmp(mod->name, "subsdk0") || !strcmp(mod->name, "sdk") || !strncmp(mod->name, "lua2cpp_", 8);
     dragoon_code(mod->base, mod->text_size, !games);
@@ -2735,7 +2831,13 @@ u64 rt_module_clone(const char *donor, const char *name, GuestFn ***code_out, Gu
     u64 words = (d->text_size + 3) / 4;
     k->code = calloc(words, sizeof *k->code);
     k->odd = calloc(words, sizeof *k->odd);
-    memcpy(k->code, code[dm], words * sizeof *k->code);
+    {
+        const CodeMap *dmap = __atomic_load_n(&code[dm], __ATOMIC_ACQUIRE);
+        if (dmap)
+            for (u32 i = 0; i <= dmap->mask; i++)
+                if (dmap->entries[i].slot && (dmap->entries[i].off >> 2) < words)
+                    k->code[dmap->entries[i].off >> 2] = __atomic_load_n(dmap->entries[i].slot, __ATOMIC_ACQUIRE);
+    }
     clone_count++;
     for (u64 a = base; a < base + size; a += slot_size)
         __atomic_store_n(&slot_module[(a - SLOT_BASE) >> SLOT_SHIFT], (u16)(CLONE_FLAG | clone_count), __ATOMIC_RELEASE);
@@ -2779,7 +2881,6 @@ int rt_is_function(u64 addr) {
         if (mod->entries[mid] < off) lo = mid + 1; else hi = mid;
     }
     return lo < mod->entry_count && mod->entries[lo] == off;
-    return slot_m && off < modules[slot_m - 1]->text_size && !(off & 3) && code[slot_m - 1][off >> 2] != NULL;
 }
 
 /* Skyline's A64HookFunction. Indirect calls go through the dispatch table. Direct calls the
@@ -2796,9 +2897,11 @@ u64 rt_hook_function(u64 target, u64 replace) {
     u16 slot_m = slot < SLOT_COUNT ? slot_module[slot] : 0;
     if (slot_m & CLONE_FLAG) slot_m = 0;   /* (a script module without an NRO: not hooked this way) */
     u64 off = slot_m ? target - modules[slot_m - 1]->base : ~0ull;
-    GuestFn **at = slot_m && off < modules[slot_m - 1]->text_size && !(off & 3) ? &code[slot_m - 1][off >> 2] : NULL;
-    if (!at || (!*at && !rt_is_function(target))) { ReleaseSRWLockExclusive(&lock); return 0; }
-    GuestFn *original_fn = *at ? *at : dragoon_original(target), **hook_slot = NULL;
+    if (!slot_m || off >= modules[slot_m - 1]->text_size || (off & 3)) { ReleaseSRWLockExclusive(&lock); return 0; }
+    GuestFn *cur = code_get(slot_m - 1, off);
+    if (!cur && !rt_is_function(target)) { ReleaseSRWLockExclusive(&lock); return 0; }
+    GuestFn **at = code_slot(slot_m - 1, off, NULL, 1);
+    GuestFn *original_fn = cur ? cur : dragoon_original(target), **hook_slot = NULL;
     if (hook_slot) {
         GuestFn *next = NULL;
         rt_hook_install(hook_slot, with, &next);

@@ -201,10 +201,12 @@ static u32 splice_span(u8 *base, size_t n, const u8 *oldb, u32 old_size, const u
         size_t room = n - pos;
         if (pos + old_size <= n && memcmp(hit, sig, sl) == 0 && memcmp(base + pos, oldb, old_size) == 0) {
             if (write && new_size <= room) {
-                memcpy(base + pos, neu, new_size);
                 size_t zto = capacity < room ? capacity : room;
+                size_t span = zto > new_size ? zto : new_size;
+                rt_wrote(H2G(base + pos), span);
+                memcpy(base + pos, neu, new_size);
                 if (zto > new_size) memset(base + pos + new_size, 0, zto - new_size);
-                rt_wrote(H2G(base + pos), zto > new_size ? zto : new_size);
+                rt_wrote(H2G(base + pos), span);
                 hits++;
             } else if (!write) {
                 hits++;

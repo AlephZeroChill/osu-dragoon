@@ -17,6 +17,9 @@
 #include <utility>
 #include <vector>
 #ifndef _WIN32
+#ifdef __linux__
+#include <malloc.h>
+#endif
 #include <sys/resource.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -492,6 +495,8 @@ static void order_by_c3(const RtModule *mod, u64 *pcs, size_t count) {
             for (u64 m : groups[node].members) pcs[out_i++] = m;
 }
 
+static volatile u32 ahead_gen, ahead_trimmed;
+
 void dragoon_ahead(const RtModule *mod) {
     for (u64 at = mod->base; at < mod->base + mod->image_size; at += PART)
         __atomic_store_n(&image_end[(at - DRAGOON_CODE) / PART], mod->base + mod->image_size, __ATOMIC_RELEASE);
@@ -530,6 +535,19 @@ void dragoon_ahead(const RtModule *mod) {
     if (want_c3 && weights && ran_n >= 2) order_by_c3(mod, pcs, ran_n);
     dragoon_precompile(engine, pcs, n, NULL);
     free(pcs);
+    __atomic_add_fetch(&ahead_gen, 1, __ATOMIC_RELEASE);
+}
+
+void dragoon_trim_if_idle(void) {
+#ifdef __linux__
+    u32 g = __atomic_load_n(&ahead_gen, __ATOMIC_ACQUIRE);
+    if (!engine || g == __atomic_load_n(&ahead_trimmed, __ATOMIC_RELAXED)) return;
+    static u32 ticks;
+    if ((++ticks & 31) != 0) return;
+    if (dragoon_get_stats(engine).waiting == 0) {
+        if (__atomic_exchange_n(&ahead_trimmed, g, __ATOMIC_ACQ_REL) != g) malloc_trim(0);
+    }
+#endif
 }
 
 void dragoon_changed(u64 start, u64 size) { dragoon_invalidate(engine, start, size); }
@@ -538,12 +556,28 @@ void dragoon_changed(u64 start, u64 size) { dragoon_invalidate(engine, start, si
 /* Host functions made as they are needed: `target(cpu, argument)`. */
 #define STUB 32
 #define STUBS (1u << 20)
+#define STUB_CHUNK (64u << 10)
 static u8 *stubs;
-static u32 stub_count;
+static u32 stub_count, stubs_committed;
+static SRWLOCK stubs_lock = SRWLOCK_INIT;
+
+static void stubs_ensure(u32 need) {
+    if (need <= __atomic_load_n(&stubs_committed, __ATOMIC_ACQUIRE)) return;
+    AcquireSRWLockExclusive(&stubs_lock);
+    while (stubs_committed < need) {
+        u32 chunk = STUB_CHUNK;
+        if (stubs_committed + chunk > STUBS * STUB) chunk = STUBS * STUB - stubs_committed;
+        if (!VirtualAlloc(stubs + stubs_committed, chunk, MEM_COMMIT, PAGE_EXECUTE_READWRITE))
+            rt_fatal("no executable memory for stubs");
+        __atomic_store_n(&stubs_committed, stubs_committed + chunk, __ATOMIC_RELEASE);
+    }
+    ReleaseSRWLockExclusive(&stubs_lock);
+}
 
 static GuestFn *stub(void (*target)(Cpu *, u64), u64 argument) {
     u32 i = __atomic_fetch_add(&stub_count, 1, __ATOMIC_RELAXED);
     if (i >= STUBS) rt_fatal("too many stubs for guest functions");
+    stubs_ensure((i + 1) * STUB);
     u8 *p = stubs + (size_t)i * STUB;
     memset(p, 0xCC, STUB);
 #ifdef _WIN32
@@ -975,7 +1009,7 @@ static void call_orig_with_hooks(Cpu *c, GuestFn *orig) {
 
 void dragoon_last(Cpu *c, GuestFn *orig) {
     const u8 *p = (const u8 *)orig;
-    if (p - stubs >= 0 && p - stubs < (ptrdiff_t)STUBS * STUB && c->called) {
+    if (p - stubs >= 0 && p - stubs < (ptrdiff_t)__atomic_load_n(&stubs_committed, __ATOMIC_ACQUIRE) && c->called) {
         u64 at;
         void (*target)(Cpu *, u64);
         memcpy(&at, p + 2, 8);
@@ -1117,7 +1151,7 @@ void dragoon_start(const char *dir) {
     if (!has_avx2()) rt_fatal("Dragoon needs a processor with AVX2. The recompiled game doesn't (--no-dragoon)");
     held = table_space(BITS(DRAGOON_CODE_SIZE));
     inlined = table_space(BITS(DRAGOON_CODE_SIZE));
-    stubs = (u8 *)VirtualAlloc(NULL, (size_t)STUBS * STUB, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    stubs = (u8 *)VirtualAlloc(NULL, (size_t)STUBS * STUB, MEM_RESERVE, PAGE_NOACCESS);
     if (!stubs) rt_fatal("no executable memory");
 
     const char *threads = getenv("SSBU_DRAGOON_AHEAD");   /* 0: everything is compiled when it is first run */

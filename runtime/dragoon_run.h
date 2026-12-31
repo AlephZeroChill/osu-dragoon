@@ -61,6 +61,8 @@ int dragoon_frames(u32 thread, u64 *pcs, int max);
 /* The guest code that this host address was compiled from, or 0. */
 u64 dragoon_guest_of(u64 host);
 void dragoon_status(void);
+/* Return freed precompile heap memory to the OS once the background queue drains (Linux). */
+void dragoon_trim_if_idle(void);
 /* The program ends well: notes what was compiled for the next start. Only the first call does anything. */
 void dragoon_end(void);
 /* With SSBU_DRAGOON_PROFILE: counting how often code runs begins anew. */

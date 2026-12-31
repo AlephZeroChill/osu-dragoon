@@ -37,14 +37,16 @@ static inline void rt_marks_refuse(const char *why, const char *what) { (void)wh
 /* Guest memory that the caller writes to now, before it waits for anything or calls guest code. */
 static inline void *rt_writing(u64 addr, u64 bytes) { rt_holding(addr, bytes); rt_wrote(addr, bytes); return RT_HOST(addr); }
 
-/* recomp.h's stores, for native code. (Generated code has those as they are.) */
+/* recomp.h's stores, for native code. (Generated code has those as they are.)
+ * Mark before writing so a lazy copy-on-first-mark shadow fault observes pre-write guest bytes,
+ * and after writing so async threads (GPU/audio/net) remain marked if a save takes marks mid-store. */
 #define RT_NOTED(T, N) \
-    static inline void rt_st##N(u64 a, T v) { st##N(a, v); rt_wrote(a, sizeof v); } \
-    static inline void rt_sta##N(u64 a, T v) { sta##N(a, v); rt_wrote(a, sizeof v); } \
-    static inline u32 rt_cas##N(u64 a, u64 expect, u64 val) { u32 r = cas##N(a, expect, val); rt_wrote(a, sizeof(T)); return r; }
+    static inline void rt_st##N(u64 a, T v) { rt_wrote(a, sizeof v); st##N(a, v); rt_wrote(a, sizeof v); } \
+    static inline void rt_sta##N(u64 a, T v) { rt_wrote(a, sizeof v); sta##N(a, v); rt_wrote(a, sizeof v); } \
+    static inline u32 rt_cas##N(u64 a, u64 expect, u64 val) { rt_wrote(a, sizeof(T)); u32 r = cas##N(a, expect, val); rt_wrote(a, sizeof(T)); return r; }
 RT_NOTED(u8, 8) RT_NOTED(u16, 16) RT_NOTED(u32, 32) RT_NOTED(u64, 64)
-static inline u32 rt_cas128(u64 a, u64 expect_lo, u64 expect_hi, u64 lo, u64 hi) { u32 r = cas128(a, expect_lo, expect_hi, lo, hi); rt_wrote(a, 16); return r; }
-static inline void rt_zva_(u64 a) { rt_zva(a); rt_wrote(a & ~63ull, 64); }
+static inline u32 rt_cas128(u64 a, u64 expect_lo, u64 expect_hi, u64 lo, u64 hi) { rt_wrote(a, 16); u32 r = cas128(a, expect_lo, expect_hi, lo, hi); rt_wrote(a, 16); return r; }
+static inline void rt_zva_(u64 a) { rt_wrote(a & ~63ull, 64); rt_zva(a); rt_wrote(a & ~63ull, 64); }
 static inline void rt_stv(Cpu *c, int n, u64 a, u64 bytes) { memcpy(rt_writing(a, bytes), &c->v[n], bytes); }
 #define st8  rt_st8
 #define st16 rt_st16

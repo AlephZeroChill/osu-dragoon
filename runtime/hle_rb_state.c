@@ -11,6 +11,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __linux__
+#include <malloc.h>
+#endif
 #include <windows.h>
 #include <immintrin.h>
 
@@ -176,6 +179,10 @@ static int kind_of(u64 g) {
 
 static int id_cmp(const void *a, const void *b) { u32 x = *(const u32 *)a, y = *(const u32 *)b; return (x > y) - (x < y); }
 
+static int mk_lazy_on(void);
+static void mk_ensure_slab(u64 guest_addr);
+static void mk_shadow_note_range(u64 at, u64 size);
+static int mk_slab_is_lazy(u64 guest_addr);
 static Chunk *chunk_of(const u8 *p, int make) {
     u64 id = (u64)(uintptr_t)p >> CH_SHIFT;
     if (id >= CH_COUNT) return NULL;
@@ -187,7 +194,9 @@ static Chunk *chunk_of(const u8 *p, int make) {
     c->base = (u8 *)(uintptr_t)(id << CH_SHIFT);
     if (rt_marks && ((u64)(uintptr_t)c->base - RT_MARKED) >= RT_MARKED_SIZE) rt_fatal("rollback: guest memory at %p, outside what the marks cover", (void *)c->base);
     c->kind = kind_of(id << CH_SHIFT);
-    c->copy = VirtualAlloc(NULL, 1ull << CH_SHIFT, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE);
+    c->copy = VirtualAlloc(NULL, 1ull << CH_SHIFT,
+                           mk_lazy_on() ? (MEM_RESERVE | MEM_TOP_DOWN) : (MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN),
+                           mk_lazy_on() ? PAGE_NOACCESS : PAGE_READWRITE);
     if (!c->copy) { free(c); return NULL; }
     chunk_map[id] = c;
     if (nchunks == chunks_cap) chunk_ids = realloc(chunk_ids, sizeof *chunk_ids * (chunks_cap = chunks_cap ? chunks_cap * 2 : 1024));
@@ -203,7 +212,8 @@ static volatile LONG64 lazy_pages;
 static int sm_ap_lazy(const u8 *p);
 /* A page's copy in the shadow (committed, and its content there, if it was the page's own: see sm_lazy). */
 static u8 *shadow_page(Chunk *c, const u8 *p) {
-    if (sm_unc && sm_ap_lazy(p)) shadow_ensure(c, p);
+    if (mk_lazy_on()) mk_ensure_slab((u64)(uintptr_t)p);
+    else if (sm_unc && sm_ap_lazy(p)) shadow_ensure(c, p);
     return c->copy + (p - c->base);
 }
 
@@ -307,6 +317,7 @@ static void shadow_ensure(Chunk *c, const u8 *p) {
 /* (kernel.c, rb_mem_note: guest memory [at, at + size) is about to be committed, decommitted or unmapped) The lazy
  * pages there get their copy now, while memory still has it. */
 void rb_shadow_note(u64 at, u64 size) {
+    mk_shadow_note_range(at, size);
     if (!lazy_pages || !size) return;
     u64 lo = at, hi = at + size;
     if (hi <= ALIAS_BASE || lo >= ALIAS_BASE + ALIAS_SIZE) return;
@@ -806,8 +817,14 @@ static void settle_page(u8 *p, int now, int to_shadow) {
     if (to_shadow) {
         if (now) {
             if (rt_marks && shadow_ok) {   /* (written, as far as anyone knows: the copy threads compare it) */
+                mk_ensure_slab((u64)(uintptr_t)p);
                 if (!was) { undo_push(c, k, p, U_ABSENT); set_present(c, k, 1); }
                 mk_page(c, k);
+                mstat.whole_pages++;
+                return;
+            }
+            if (mk_lazy_on() && !shadow_ok) {
+                set_present(c, k, 1);
                 mstat.whole_pages++;
                 return;
             }
@@ -821,7 +838,7 @@ static void settle_page(u8 *p, int now, int to_shadow) {
     } else {
         if (was) {
             if (!now) { ld_ev_note(1, p); VirtualAlloc(p, 0x1000, MEM_COMMIT, PAGE_READWRITE); sm_present(p); }
-            if (rt_marks) mk_page(c, k); else
+            if (rt_marks) { mk_ensure_slab((u64)(uintptr_t)p); mk_page(c, k); } else
             memcpy(p, shadow_page(c, p), 0x1000);
         } else if (now) {
             gpu_memory_unmapping((u64)(uintptr_t)p, 0x1000);
@@ -864,7 +881,10 @@ static void settle_run(u8 *p, u8 *end, int now) {
                 VirtualAlloc(p, (size_t)(e - p), MEM_COMMIT, PAGE_READWRITE);
                 for (u8 *q = p; q < e; q += 0x1000) sm_present(q);
             }
-            for (u32 i = 0; i < (u32)((e - p) >> 12); i++) mk_page(c, k + i);
+            for (u32 i = 0; i < (u32)((e - p) >> 12); i++) {
+                mk_ensure_slab((u64)(uintptr_t)(p + ((u64)i << 12)));
+                mk_page(c, k + i);
+            }
             continue;
         }
         pages_gone(p, e);
@@ -1741,6 +1761,12 @@ static u64 shadow_mismatches(u64 *first, u64 *layout_bad) {
                 if (!n) *first = (u64)(uintptr_t)p;   /* (writable: it may have changed, and its copy is gone - a desync) */
                 n++; continue;
             }
+            if (was && mk_slab_is_lazy((u64)(uintptr_t)p)) {
+                u32 at_ = (u32)(((u64)(uintptr_t)p - RT_MARKED) >> RT_MARK_SHIFT);
+                if (!mk_is_hot(at_)) continue;
+                if (!n) *first = (u64)(uintptr_t)p;
+                n++; continue;
+            }
             if (was && memcmp(p, shadow_page(c, p), 0x1000)) {
                 if (!n) *first = (u64)(uintptr_t)p;
                 n++;
@@ -1979,8 +2005,13 @@ static int memory_save(int *lost, void *host) {
         undo_to = NULL;
         mstat.whole_pages = 0;
         ph_forget_all();
-        if (MARKED) mk_cool(1);   /* (before the copies: the GPU's thread writes on) */
-        settle_all(1);
+        if (mk_lazy_on()) {
+            settle_all(1);
+            mk_cool(1);   /* (activates lazy shadow under mk_hot_lock; materializes any page written meanwhile) */
+        } else {
+            if (MARKED) mk_cool(1);   /* (before the copies: the GPU's thread writes on) */
+            settle_all(1);
+        }
         undo_to = keep;
         if (!MARKED) watches_reset();
         rb_mem_nchanged = 0;
@@ -1988,6 +2019,9 @@ static int memory_save(int *lost, void *host) {
         mstat.whole = 1; mstat.pages = mstat.whole_pages;
         undo_lost = 1;
         shadow_ok = 1;
+#ifdef __linux__
+        malloc_trim(0);
+#endif
     }
     else if (MARKED) mk_save(0, host_state, HOST_STATE, host);
     else {
@@ -2331,11 +2365,13 @@ void rb_ring_memory(char *buf, size_t size) {
         const double n = mk_sum.saves ? (double)mk_sum.saves : 1;
         if (mk_sum.looks) fprintf(stderr, "[rb] looks at the marks while the game waits for the display: %lld, %.2f ms each, %.0f marked, %.0f of them as they were\n",
                                   mk_sum.looks, mk_sum.look_ms / mk_sum.looks, (double)mk_sum.look_marked / mk_sum.looks, (double)mk_sum.look_same / mk_sum.looks);
-        snprintf(buf, size, "shadow %llu MB (%llu MB of pages present); %d states: records %llu MB in use, %llu MB committed, host stacks %llu MB; "
-                 "a save: %.0f blocks of %u bytes marked, %.0f changed, %.3f ms; before it %.0f and %.0f (%lld early passes, %.3f ms each, %.3f of it for the game's threads; %lld too late); marks looked at for %d MB of memory, %lld faults", (unsigned long long)nchunks * CH_PAGES >> 8, present >> 8, ring_count,
+        const u64 shadow_mb = mk_lazy_on() ? (u64)__atomic_load_n(&mk_mat_slabs, __ATOMIC_RELAXED) : ((u64)nchunks * CH_PAGES >> 8);
+        snprintf(buf, size, "shadow %llu MB committed (%llu MB reserved, %llu MB of pages present); %d states: records %llu MB in use, %llu MB committed, host stacks %llu MB; "
+                 "a save: %.0f blocks of %u bytes marked, %.0f changed, %.3f ms; before it %.0f and %.0f (%lld early passes, %.3f ms each, %.3f of it for the game's threads; %lld too late); marks looked at for %d MB of memory, %lld faults (%lld lazy slabs)",
+                 (unsigned long long)shadow_mb, (unsigned long long)nchunks * CH_PAGES >> 8, present >> 8, ring_count,
                  (blocks << RT_MARK_SHIFT >> 20) + (used >> 8), (room << RT_MARK_SHIFT >> 20) + ((u64)undo_committed >> 8), stacks >> 20,
                  mk_sum.marked / n, RT_MARK_BLOCK, mk_sum.changed / n, mk_sum.save_ms / n, mk_sum.early_marked / n, mk_sum.early_changed / n,
-                 mk_sum.early, mk_sum.early ? mk_sum.early_ms / mk_sum.early : 0, mk_sum.early ? mk_sum.passes_ms / mk_sum.early : 0, mk_sum.early_late, (int)mk_nhot, mk_faults);
+                 mk_sum.early, mk_sum.early ? mk_sum.early_ms / mk_sum.early : 0, mk_sum.early ? mk_sum.passes_ms / mk_sum.early : 0, mk_sum.early_late, (int)mk_nhot, mk_faults, mk_mat_faults);
         return;
     }
     snprintf(buf, size, "shadow %llu MB committed (%u chunks of 2 MB; %llu MB of pages present, %llu MB of them shared with memory: %lld copies made "
@@ -2439,7 +2475,7 @@ int rb_save(Cpu *c, u64 frame) {
     if (quick <= 0) save_fails = 0;
     static int drain_first = -1;
     if (drain_first < 0) { const char *e = getenv("SSBU_RB_SAVE_DRAIN"); drain_first = e && *e == '1'; }
-    int drain_now = drain_first || !gpu_threaded() || !shadow_ok || (sm_wanted_fight && !sm_on && sm_want > 0);
+    int drain_now = drain_first || !gpu_threaded() || !shadow_ok || (sm_wanted_fight && !sm_on && sm_want > 0) || (MARKED && mk_cool_wanted);
     double tp = now_ms();
     u64 gpu_mark = gpu_queue_mark(), gpu_log = gpu_rb_written_count();
     u64 gpu_bytes = gpu_rb_bytes_cut();

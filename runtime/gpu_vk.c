@@ -36,6 +36,7 @@
 #include "linux/include/vk_compat.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
@@ -2690,7 +2691,11 @@ static void write_gpu(u64 va, const u8 *src, u64 n) {
         u64 k = 0x1000 - ((va + done) & 0xFFF);
         if (k > n - done) k = n - done;
         u64 g = gpu_va_to_guest(va + done);
+<<<<<<< HEAD
         if (g && !GPU_PUT(g, src + done, k)) { memcpy(G2W(g, k), src + done, k); gpu_rb_wrote(g, k); }
+=======
+        if (g) { memcpy(G2W(g, k), src + done, k); gpu_rb_wrote(g, k); }
+>>>>>>> bb48d250 (Memory: lazy copy-on-mark rollback shadow, sparse code table, lazy stubs, heap trim)
         done += k;
     }
 }
@@ -7027,6 +7032,9 @@ again:
                 "instead), %ld over the memory budget, %ld with the pipeline table full, %ld whose program the game was still making; %ld the game "
                 "drew with first; %lld pipelines the driver could not make\n", (long)(warm_left - warm_left_budget - warm_left_full), (long)warm_left_file,
                 (long)warm_left_budget, (long)warm_left_full, (long)warm_left_busy, (long)warm_found, (long long)vk_stat_pipeline_failures);
+#ifdef __linux__
+        malloc_trim(0);
+#endif
     }
     return 0;
 }

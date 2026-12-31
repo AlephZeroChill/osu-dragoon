@@ -1223,13 +1223,13 @@ void kernel_map_status(void) {
 u64 rb_mem_changed[RB_CHANGES][2];
 volatile LONG rb_mem_nchanged;
 static int rb_switch = -1;   /* kernel_rb_switch(), once */
-#ifdef _WIN32   /* (hle_rb_state.c is Windows-only, as rollback is) */
+#if defined(_WIN32) || defined(__linux__)
 void rb_shadow_note(u64 at, u64 size);   /* (hle_rb_state.c: the shadow's copies of pages it shares with memory, made now) */
 #endif
 void rb_mem_note(u64 at, u64 size) {   /* (host.c too: modules loaded) */
     if (rb_switch < 0) rb_switch = kernel_rb_switch();
     if (!rb_switch) return;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     rb_shadow_note(at, size);
 #endif
     rb_marks_away(at, size);
