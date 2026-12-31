@@ -14,6 +14,9 @@
 #include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
+#if defined(__x86_64__)
+#include <cpuid.h>
+#endif
 #ifdef __linux__
 #include <malloc.h>
 #endif
@@ -1233,13 +1236,33 @@ static DWORD WINAPI flush_again(void *) {
 static bool has_avx2(void) {
 #ifdef _WIN32
     return IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE);
+#elif defined(__x86_64__)
+    /* Check x86-64-v3 (AVX2, BMI1, BMI2, FMA, LZCNT, MOVBE + OS YMM save) directly via CPUID/XGETBV.
+     * Avoid __builtin_cpu_supports("x86-64-v3"): Clang emits a read of __cpu_features2[2], which is past
+     * the single-word __cpu_features2 in Ubuntu 22.04's libgcc-11-dev sysroot and always reads 0 there. */
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    __cpuid_count(0, 0, a, b, c, d);
+    if (a < 7) return false;
+    __cpuid_count(1, 0, a, b, c, d);
+    const unsigned leaf1 = (1u << 12) | (1u << 22) | (1u << 27) | (1u << 28); /* FMA, MOVBE, OSXSAVE, AVX */
+    if ((c & leaf1) != leaf1) return false;
+    unsigned lo = 0, hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    if ((lo & 6u) != 6u) return false;
+    __cpuid_count(7, 0, a, b, c, d);
+    const unsigned leaf7 = (1u << 3) | (1u << 5) | (1u << 8); /* BMI1, AVX2, BMI2 */
+    if ((b & leaf7) != leaf7) return false;
+    __cpuid_count(0x80000000u, 0, a, b, c, d);
+    if (a < 0x80000001u) return false;
+    __cpuid_count(0x80000001u, 0, a, b, c, d);
+    return (c & (1u << 5)) != 0; /* LZCNT */
 #else
-    return __builtin_cpu_supports("x86-64-v3");
+    return false;
 #endif
 }
 
 void dragoon_start(const char *dir) {
-    if (!has_avx2()) rt_fatal("Dragoon needs a processor with AVX2. The recompiled game doesn't (--no-dragoon)");
+    if (!has_avx2()) rt_fatal("Dragoon needs a processor with AVX2 (x86-64-v3: AVX2, BMI1, BMI2, FMA, LZCNT, MOVBE).");
     held = table_space(BITS(DRAGOON_CODE_SIZE));
     inlined = table_space(BITS(DRAGOON_CODE_SIZE));
     stubs = (u8 *)VirtualAlloc(NULL, (size_t)STUBS * STUB, MEM_RESERVE, PAGE_NOACCESS);
