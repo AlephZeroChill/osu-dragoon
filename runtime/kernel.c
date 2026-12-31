@@ -21,6 +21,7 @@
 #include "dragoon_run.h"
 #include "one_cache.h"
 #include "gpu.h"   /* (gpu_memory_unmapping) */
+#include "fp_mode.h"   /* (fp_look) */
 #include "kernel_watch.h"   /* (the write watch shared with the rollback ring) */
 #include "fight_test.h"   /* (SSBU_FIXED_SEED) */
 #include "sleep.h"   /* (svcSleepThread) */
@@ -99,7 +100,9 @@ struct KThread {
     u64 tick_gen, tick_reads;   /* per-guest-thread fixed-clock counters */
     u64 wakes;          /* how often it was woken */
     RbPasses *passes;   /* (rollback) see rb_passes */
+    u32 fp_odd;         /* (fp_look) (SSBU_FP_GUARD=0) its last floating point mode that was not the usual one */
 };
+void fp_look(void *kthread, const char *where, u32 n);   /* (below, before rt_svc) */
 
 /* refs: handles open on it; waits: WaitSynchronization calls holding it; gen: how often its slot
  * was used, in the handle's upper bits (these three for recycling: see new_handle); first, last:
@@ -124,10 +127,11 @@ static CRITICAL_SECTION klock;
 static KCore cores[NCORES];
 static __declspec(thread) KCore *tls_core;
 static __declspec(thread) KThread *tls_kthread;
+__declspec(thread) Cpu *rt_thread_cpu;
 static volatile u64 sched_ready_cores;   /* bitmask of cores with ready_mask != 0 */
 static volatile u64 sched_ready_seq;     /* monotonic count bumped on every ready_push (for catch-up hot spin) */
 static KThread *main_kthread;
-static KThread *timer_heap[1024];
+static KThread *timer_heap[KERNEL_THREADS];
 static u32 timer_count;
 static CONDITION_VARIABLE timer_cv;
 static CONDITION_VARIABLE hold_cv;
@@ -135,9 +139,12 @@ static int cores_started;
 
 /* The threads running or named by a handle (an exited one stays while its handle is open: it may
  * still be waited on), or without recycling every thread the kernel made. */
-static KThread *threads[1024];
+static KThread *threads[KERNEL_THREADS];
 static u32 nthreads;
-static KObject objects[4096];
+static u32 thread_limit = KERNEL_THREADS;    /* (SSBU_THREAD_LIMIT, a test aid: fewer, to reach the end of the table soon) */
+static u32 threads_most;                     /* the most of the table ever in use at once */
+#define HANDLES 8192                         /* (a slot for every thread made, and as many again for what else is open at once) */
+static KObject objects[HANDLES];
 static u32 objects_top = 1;                  /* those from here on were never used */
 #define REGIONS 16384
 static Region regions[REGIONS];
@@ -146,6 +153,8 @@ volatile int kernel_rb_map_changed = 1;   /* (rollback: hle_rb_state.c clears it
 static struct { u64 dst, src, size; } maps[1024];
 static u64 heap_size, tlr_next = KERNEL_BASE, next_thread_id = 1;
 #define TLR_AREA 0x1000000ull                /* thread-local regions: a page each from KERNEL_BASE */
+_Static_assert(KERNEL_THREADS <= TLR_AREA / 0x1000, "a thread-local region a thread");
+_Static_assert(0xA000 + HANDLES <= 0x10000 && HANDLES <= 0x8000, "handles below the pseudo-handles, and slots within a recycled handle's bits");
 static int recycle;                          /* SSBU_THREAD_RECYCLING=1 (see "thread lifetime") */
 static u64 spare_tlrs[TLR_AREA / 0x1000];    /* (recycling) regions of freed threads, for the next ones */
 static u32 nspare_tlrs;
@@ -241,7 +250,7 @@ static void timer_add(KThread *t, u64 deadline) {
         timer_sift_up(i);
         timer_sift_down((u32)t->timer_idx);
     } else {
-        if (timer_count >= 1024) rt_fatal("kernel: timer heap full");
+        if (timer_count >= KERNEL_THREADS) rt_fatal("kernel: timer heap full");
         u32 i = timer_count++;
         timer_heap[i] = t;
         t->timer_idx = (int)i;
@@ -481,6 +490,7 @@ static void core_run_one(KCore *core, KThread *t) {
     core->need_resched = 0;
     core->switches++;
     tls_kthread = t;
+    rt_thread_cpu = t->cpu;
     if ((void *)t == rb_main_kthread) rb_main_wait_since = 0;
     pass(t, 1);
     LeaveCriticalSection(&klock);
@@ -598,6 +608,7 @@ static DWORD WINAPI core_main(LPVOID param) {
     one_cache_pin_thread();
 #endif
     rt_thread_hint_latency(0);
+    fp_look(NULL, "guest core start", (u32)core->id);
     EnterCriticalSection(&klock);
     for (;;) {
         if (rb_hold) {
@@ -784,14 +795,14 @@ static void notify(KObject *o) {
 static void say_half_full(void);
 
 static u32 new_handle(int type, KThread *t) {
-    for (u32 i = 1; i < 4096; i++)
+    for (u32 i = 1; i < HANDLES; i++)
         if (objects[i].type == OBJ_FREE) {
             u32 gen = objects[i].gen % 0x7FFF + 1;
             /* (the queue stays: without recycling a wait on a handle closed meanwhile waits on the
              * slot's next object, as when waits matched handle values) */
             objects[i] = (KObject){type, 0, t, NULL, gen, 1, 0, 0, objects[i].first, objects[i].last};
             if (i >= objects_top) objects_top = i + 1;
-            if (recycle && i >= 2048 && !said_half_full) say_half_full();
+            if (recycle && i >= HANDLES / 2 && !said_half_full) say_half_full();
             return recycle ? gen << 15 | i : 0xA000 + i;
         }
     rt_fatal("kernel: out of handles");
@@ -803,10 +814,10 @@ static u32 new_handle(int type, KThread *t) {
  * (without recycling an event's first CloseHandle frees it). */
 static void say_half_full(void) {
     u32 n[OBJ_MEMORY + 1] = {0};
-    for (u32 i = 1; i < 4096; i++) n[objects[i].type]++;
+    for (u32 i = 1; i < HANDLES; i++) n[objects[i].type]++;
     said_half_full = 1;
-    fprintf(stderr, "[kernel] half the handle table in use: %u threads, %u events, %u sessions, %u transfer memories (4095 stop the run)\n",
-            n[OBJ_THREAD], n[OBJ_EVENT], n[OBJ_SESSION], n[OBJ_MEMORY]);
+    fprintf(stderr, "[kernel] half the handle table in use: %u threads, %u events, %u sessions, %u transfer memories (%u stop the run)\n",
+            n[OBJ_THREAD], n[OBJ_EVENT], n[OBJ_SESSION], n[OBJ_MEMORY], HANDLES - 1);
 }
 
 static u32 index_of(u32 handle) { return recycle ? handle & 0x7FFF : handle - 0xA000; }
@@ -815,7 +826,7 @@ static u32 index_of(u32 handle) { return recycle ? handle & 0x7FFF : handle - 0x
  * handle names nothing, though its object may live on (a running thread, one a wait holds). */
 static u32 slot_of(u32 handle) {
     u32 i = index_of(handle);
-    if (i >= 4096 || objects[i].type == OBJ_FREE) return 0;
+    if (i >= HANDLES || objects[i].type == OBJ_FREE) return 0;
     return !recycle || (objects[i].refs && handle >> 15 == objects[i].gen) ? i : 0;
 }
 
@@ -1551,9 +1562,15 @@ static i32 processor_of(i32 core, u64 mask) { return core >= 0 && core < NCORES 
 
 /* ---- threads --------------------------------------------------------------------- */
 static KThread *new_thread(u64 entry, u64 arg, u64 stack_top, i32 priority, i32 core) {
+    if (nthreads >= thread_limit) {
+        fprintf(stderr, "[kernel] %llu guest threads made, %u in the table, which holds %u\n", (unsigned long long)next_thread_id - 1, nthreads, thread_limit);
+        rt_fatal("kernel: too many threads: this session has made %u, the most there is room for. Start the game again to go on", nthreads);
+    }
     KThread *t = calloc(1, sizeof *t);
-    if (nthreads == sizeof threads / sizeof *threads) rt_fatal("kernel: too many threads");
+    if (nthreads == thread_limit / 4 * 3)
+        fprintf(stderr, "[kernel] %u guest threads made in this session: %u more and the game has to be started again\n", nthreads, thread_limit - nthreads);
     threads[nthreads++] = t;
+    if (nthreads > threads_most) threads_most = nthreads;
     if (core == -2) core = 0;
     t->entry = entry; t->arg = arg; t->stack_top = stack_top; t->priority = priority; t->prio = clamp_prio(priority);
     t->core = core;
@@ -2011,8 +2028,8 @@ static void system_call(Cpu *c, u32 n) {
     case 0x16: {   /* CloseHandle(handle) */
         if (recycle) { x[0] = close_handle((u32)x[0]); break; }
         u32 k = (u32)x[0] - 0xA000;
-        if (k < 4096 && objects[k].type == OBJ_SESSION) { ipc_close(objects[k].session); objects[k].type = OBJ_FREE; }
-        if (k < 4096 && (objects[k].type == OBJ_EVENT || objects[k].type == OBJ_MEMORY)) objects[k].type = OBJ_FREE;
+        if (k < HANDLES && objects[k].type == OBJ_SESSION) { ipc_close(objects[k].session); objects[k].type = OBJ_FREE; }
+        if (k < HANDLES && (objects[k].type == OBJ_EVENT || objects[k].type == OBJ_MEMORY)) objects[k].type = OBJ_FREE;
         x[0] = R_OK;   /* thread objects stay: their thread may still be running */
         break;
     }
@@ -2190,12 +2207,43 @@ void kernel_rb_nap(void *kthread, u32 ms) {
 
 int (*kernel_rb_io_enter)(void *kthread, const char *what);
 void (*kernel_rb_io_leave)(int token);
+int (*kernel_rb_io_late)(void *kthread, int start);
+int (*kernel_rb_end_late)(void);
+static volatile LONG fp_odd_n;
+static u64 fp_odd_id;
+static u32 fp_odd_mode;
+static char fp_odd_where[64];
+static int fp_repair = -1;
+volatile u32 fp_test_mode;
+void fp_look(void *kthread, const char *where, u32 n) {
+    if (fp_repair < 0) { const char *e = getenv("SSBU_FP_GUARD"); fp_repair = !(e && *e == '0'); }
+    u32 v = fp_mode_check(fp_repair);
+    if (__builtin_expect(!v, 1)) return;
+    KThread *t = kthread;
+    if (!fp_repair && t) { if (t->fp_odd == v) return; t->fp_odd = v; }
+    LONG k = InterlockedIncrement(&fp_odd_n);
+    if (k == 1) { fp_odd_id = t ? t->id : 0; fp_odd_mode = v & ~FP_MODE_ODD; snprintf(fp_odd_where, sizeof fp_odd_where, "%s %x", where ? where : "?", n); }
+    if (k <= 8 || !(k & (k - 1)))
+        fprintf(stderr, "[kernel] floating point mode %08x, not %08x, on guest thread %llu (entry %llx) at %s %x, %s: a library in this process left it (%ld times so far)\n",
+                v & ~FP_MODE_ODD, FP_MODE_USUAL, (unsigned long long)(t ? t->id : 0), (unsigned long long)(t ? t->entry : 0), where ? where : "?", n,
+                fp_repair ? "put back" : "left as it is (SSBU_FP_GUARD=0)", (long)k);
+}
+int fp_odd_text(char *out, size_t cap) {
+    LONG n = fp_odd_n;
+    if (!n) snprintf(out, cap, "the usual one (%08x) before and after every system call of the game's threads since it started", FP_MODE_USUAL);
+    else snprintf(out, cap, "NOT THE USUAL ONE (%08x) %ld times, %s; the first: %08x on guest thread %llu at %s", FP_MODE_USUAL, (long)n,
+                  fp_repair ? "put back each time (what was computed just before may have been computed with it)" : "left as it was", fp_odd_mode, (unsigned long long)fp_odd_id, fp_odd_where);
+    return (int)n;
+}
 void rt_svc(Cpu *c, u32 n) {
+    fp_look(c->thread, "system call", n);
     static int start_on = -1;
     if (start_on < 0 && kernel_rb_io_enter) { const char *e = getenv("SSBU_RB_IO_START"); start_on = !(e && *e == '0'); }
     int io = (n == 0x08 || (n == 0x09 && start_on > 0)) && kernel_rb_io_enter ? kernel_rb_io_enter(c->thread, n == 0x08 ? "a guest thread made" : "a guest thread started") : 0;
     system_call(c, n);
     if (io && kernel_rb_io_leave) kernel_rb_io_leave(io);
+    if (__builtin_expect(fp_test_mode != 0, 0)) fp_mode_set((fp_mode_get() & ~FP_MODE_MASK) | fp_test_mode);
+    fp_look(c->thread, "the end of system call", n);
 }
 
 /* For diagnosis: where is every guest thread right now? */
@@ -2216,7 +2264,7 @@ void kernel_thread_states(void (*line)(const char *text)) {
         line(text);
         return;
     }
-    for (u32 i = 1; i < 4096; i++) {
+    for (u32 i = 1; i < HANDLES; i++) {
         KThread *t = objects[i].type == OBJ_THREAD ? objects[i].thread : NULL;
         if (!t || !t->started || t->exited) continue;
         snprintf(text, sizeof text, "  guest thread %llu (core %d, priority %d): %s\n", t->id, t->run_core, t->priority, wait_state(t));
@@ -2375,14 +2423,14 @@ typedef struct KSnap {
     struct KSnap *next_spare;
     KThread *saver;
     u32 nthreads, region_count, objects_top;
-    KThread *ptr[1024];
-    KThread th[1024];
-    Cpu cpu[1024];
+    KThread *ptr[KERNEL_THREADS];
+    KThread th[KERNEL_THREADS];
+    Cpu cpu[KERNEL_THREADS];
     KCoreSnap core_ready[NCORES];
     u64 sched_ready_cores;
-    KThread *timer_heap[1024];
+    KThread *timer_heap[KERNEL_THREADS];
     u32 timer_count;
-    KObject objects[4096];
+    KObject objects[HANDLES];
     Region regions[REGIONS];
     struct { u64 dst, src, size; } maps[1024];
     u32 maps_live;
@@ -2393,7 +2441,7 @@ typedef struct KSnap {
     u64 heap_size, tlr_next, next_thread_id;
     int clock_fixed; u64 vtick; i64 clock_off;   /* the fixed clock (the end of this file) */
     u64 gpu_base, vtick_base; i64 gpu_off;
-    u64 waitkey[1024];   /* (SSBU_RB_STRICT) what each thread waited on at the save: rb_wait_key */
+    u64 waitkey[KERNEL_THREADS];   /* (SSBU_RB_STRICT) what each thread waited on at the save: rb_wait_key */
 } KSnap;
 
 /* (SSBU_RB_STRICT=1) A thread's wait as one number: the first object of a WaitSynchronization, or
@@ -2525,7 +2573,7 @@ void kernel_rb_load(const void *p) {
 
 void kernel_dump_threads(void) {
     EnterCriticalSection(&klock);
-    for (u32 i = 1; i < 4096; i++) {
+    for (u32 i = 1; i < HANDLES; i++) {
         KThread *t = objects[i].type == OBJ_THREAD ? objects[i].thread : NULL;
         if (!t || !t->started || t->exited) continue;
         fprintf(stderr, "  thread %llu (core %d, priority %d): %s\n", t->id, t->run_core, t->priority, wait_state(t));
@@ -2594,6 +2642,13 @@ void kernel_init(void) {
     InitializeCriticalSection(&klock);
     recycle = getenv("SSBU_THREAD_RECYCLING") && !strcmp(getenv("SSBU_THREAD_RECYCLING"), "1");
     if (recycle) fprintf(stderr, "[kernel] exited threads and their handles recycled (SSBU_THREAD_RECYCLING=1)\n");
+    {   const char *e = getenv("SSBU_THREAD_LIMIT");
+        int n = e ? atoi(e) : 0;
+        if (n > 0 && n < (int)KERNEL_THREADS) {
+            thread_limit = (u32)n;
+            fprintf(stderr, "[kernel] SSBU_THREAD_LIMIT=%d: a table of %d guest threads (a test)\n", n, n);
+        }
+    }
     rt_clock_ns();   /* (the clock set up - and its line logged - before the game asks it) */
     /* Reserve the areas the guest maps into; pages are committed as they are used. The alias
      * area, where the game keeps its GPU memory, has its writes watched so that the renderer
@@ -2842,31 +2897,19 @@ int kernel_rb_movie_now(void) {
 }
 
 /* ---- 0.6.5 runtime compatibility exports (3-core emulated kernel) ------------------ */
-#include "fp_mode.h"
-static volatile LONG fp_odd_n;
-static u32 fp_odd_mode;
-static u64 fp_odd_id;
-static char fp_odd_where[64];
-void fp_look(void *kthread, const char *where, u32 n) {
-    u32 cur = fp_mode_read();
-    if (cur == FP_MODE_USUAL) return;
-    fp_mode_write(FP_MODE_USUAL);
-    if (InterlockedIncrement(&fp_odd_n) == 1) {
-        fp_odd_mode = cur;
-        fp_odd_id = kthread ? ((KThread *)kthread)->id : 0;
-        snprintf(fp_odd_where, sizeof fp_odd_where, "%s %u", where ? where : "?", n);
-    }
-}
-int fp_odd_text(char *out, size_t cap) {
-    LONG n = fp_odd_n;
-    if (!n) snprintf(out, cap, "the usual one (%08x)", FP_MODE_USUAL);
-    else snprintf(out, cap, "NOT THE USUAL ONE (%08x) %ld times; first %08x on guest thread %llu at %s",
-                  FP_MODE_USUAL, (long)n, fp_odd_mode, (unsigned long long)fp_odd_id, fp_odd_where);
-    return (int)n;
-}
 void kernel_thread_line(const char *tag) {
-    fprintf(stderr, "[kernel] %s: %u guest threads (3 emulated cores)\n", tag ? tag : "status", nthreads);
+    u32 alive = 0;
+    if (!TryEnterCriticalSection(&klock)) return;
+    for (u32 i = 0; i < nthreads; i++) alive += threads[i] && threads[i]->started && !threads[i]->exited;
+    unsigned long long made = next_thread_id - 1;
+    u32 kept = nthreads, most = threads_most;
+    LeaveCriticalSection(&klock);
+    fprintf(stderr, "[%s] guest threads: %llu made, %u running, %u of %u places taken (at most %u)\n",
+            tag ? tag : "status", made, alive, kept, thread_limit, most);
 }
+/* With the 3-core emulated scheduler, guest threads have no host OS threads or stacks:
+ * exiting threads remain in threads[] and kernel_rb_load() restores them directly, so
+ * 1:1 host-thread late-start/late-end parking is superseded. */
 int (*kernel_rb_late_wait)(int how, double ms);
 u32 kernel_rb_late(void) { return 0; }
 u32 kernel_rb_start_late(void) { return 0; }
@@ -2875,7 +2918,6 @@ u32 kernel_rb_dropped(void) { return 0; }
 u32 kernel_rb_leaving(void) { return 0; }
 void kernel_rb_leaving_said(long long out[6]) { if (out) memset(out, 0, sizeof(long long) * 6); }
 u32 kernel_rb_left(const void *state) { (void)state; return 0; }
-void kernel_rb_let_go(int all) { (void)all; }
+void kernel_rb_let_go(void *const *states, int n) { (void)states; (void)n; }
 int kernel_rb_state_has(const void *state, const void *kthread) { (void)state; (void)kthread; return 1; }
-void kernel_rb_free(void *p) { free(p); }
 void kernel_rb_wake_some(const void *self) { (void)self; }

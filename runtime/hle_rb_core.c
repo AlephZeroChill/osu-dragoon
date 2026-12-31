@@ -416,7 +416,7 @@ static void safe_point(Cpu *c, uintptr_t sp) {
             { void kernel_dcd_hold(int on); kernel_dcd_hold(0); }   /* (kernel.c SSBU_DCDEFER_ALL: kept outside a fight again from now on) */
             if (hold) sd_hold_arm(c);
         } else { if (sd_holding) sd_hold_frame(c); rb_shadow_drop_step(); }
-        { u32 fiber_rb_sweep(u32 most), fiber_rb_sweep_states(u32 most); fiber_rb_sweep(64); fiber_rb_sweep_states(8); }   /* (hle_fiber.c SSBU_RB_FIBER_FREE: the stacks kept for the states, once none is alive) */
+        /* hle_fiber removed in Phase 0 */
         return;
     }
     double t = now_ms();
@@ -3899,7 +3899,7 @@ static void net_step(Cpu *c, u64 frame) {
         gen_step(key);
         if (early_send_on() == 1 && early_key && early_key + 1 == key) { if (!was_sp_catch) early_skipped++; }   /* (SSBU_RB_EARLY_SEND: sent at the frame's first read) */
         else net_send(key);
-        { u32 fiber_rb_sweep_fight(int busy); fiber_rb_sweep_fight(caught_up || rbn_peek_mismatch()); }   /* (hle_fiber.c SSBU_RB_FIBER_FIGHT: stacks no state has any more; busy: a rollback's last frame, or one waiting) */
+        /* hle_fiber removed in Phase 0 */
         net_gone_check(key, 0);
         rb_io_gate(key);   /* (SSBU_RB_IO_BARRIER: a guest thread's irreversible event let go here) */
         if (!rbn_can_run(key + 1)) {
@@ -4113,8 +4113,8 @@ static int net_rollback(Cpu *c, u64 frame, u32 key, u32 m) {
             fprintf(stderr, "[rb] net mode: ROLLBACK IMPOSSIBLE: a wrong guess at logic frame %u (this game at %u, the newest state before it %u): refused for good, %s: given up at once; "
                     "%u frames stay as they ran on wrong pads (to %u), %s %u\n",
                     m, key, found, never, wrong, wrong ? last : m, again ? "the later ones run again from" : "the next state is", again ? again : from);
-        if (again) { net_rollback(c, frame, key, again); return; }
-        rb_release_held(); return;
+        if (again) return net_rollback(c, frame, key, again);
+        rb_release_held(); return 0;
     }
     if (age < 0) {   /* (#181: said, not left silently) */
         net_impossible++;

@@ -1431,8 +1431,7 @@ void rt_backtrace_thread(HANDLE thread, int max_frames) {
  * what ran out - and after a stack overflow, too little of it is left for writing a report (on
  * the graphics driver's threads, whose stacks are 64 KB, there is no room to keep for one). */
 static struct { HANDLE go; EXCEPTION_POINTERS *e; DWORD tid; Cpu *cpu; } fault;   /* cpu: the faulting thread's guest registers; NULL: not a thread of the game's */
-extern __thread Cpu *rt_thread_cpu;   /* kernel.c */
-Cpu *rt_fiber_cpu(void);              /* hle_fiber.c */
+extern __declspec(thread) Cpu *rt_thread_cpu;   /* kernel.c */
 void (*rt_crash_state_hook)(char *b, size_t n, const void *kthread);   /* hle_rb_state.c, once there is a savestate: how the rollback stood */
 
 int kernel_fault_report(void (*line)(const char *), u64 g);    /* (kernel.c) */
@@ -1670,8 +1669,7 @@ static LONG WINAPI on_fault(EXCEPTION_POINTERS *e) {
     }
     fault.e = e;
     fault.tid = GetCurrentThreadId();
-    fault.cpu = rt_thread_cpu;   /* (only the game's threads have it: a driver's own fiber is not asked) */
-    if (fault.cpu) { Cpu *f = rt_fiber_cpu(); if (f) fault.cpu = f; }
+    fault.cpu = rt_thread_cpu;   /* (only the game's threads have it) */
     if (fault.go && SetEvent(fault.go)) for (;;) Sleep(INFINITE);   /* (the reporter ends the process) */
     crash_report(e, fault.tid);
 }
@@ -1919,8 +1917,7 @@ void rt_backtrace_thread(HANDLE thread, int max_frames) {
 #include "crash_torn.h"
 #define GUEST_OUT out
 #include "crash_guest.h"
-extern __thread Cpu *rt_thread_cpu;   /* kernel.c */
-Cpu *rt_fiber_cpu(void);              /* hle_fiber.c */
+extern __declspec(thread) Cpu *rt_thread_cpu;   /* kernel.c */
 void (*rt_crash_state_hook)(char *b, size_t n, const void *kthread);   /* hle_rb_state.c, once there is a savestate: how the rollback stood */
 _Thread_local RtReadGuard rt_read_guard;
 #endif
@@ -2013,8 +2010,7 @@ static void on_fault(int sig, siginfo_t *si, void *ucv) {
     {   /* (last: should this fault too, what is above is written, and crash_torn.h says the rest) */
         static const int R[16] = {REG_RAX, REG_RBX, REG_RCX, REG_RDX, REG_RSI, REG_RDI, REG_RBP, REG_RSP, REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
         unsigned long long host[16], x[31];
-        Cpu *c = rt_fiber_cpu();
-        if (!c) c = rt_thread_cpu;
+        Cpu *c = rt_thread_cpu;
         for (int i = 0; i < 16; i++) host[i] = (unsigned long long)uc->uc_mcontext.gregs[R[i]];
         if (c) for (int i = 0; i < 31; i++) x[i] = c->x[i];
         if (c && rt_crash_state_hook) { char b[512]; rt_crash_state_hook(b, sizeof b, c->thread); out("%s\n", b); }
@@ -2173,23 +2169,8 @@ GuestFn *rt_native_at(u64 addr) {
 }
 
 GuestFn *rt_lookup_cached(u64 addr, RtCache *cache) {
-    u32 gen = __atomic_load_n(&ics_gen, __ATOMIC_SEQ_CST);
     GuestFn *fn = rt_lookup(addr);
-    /* (tests, round 6) SSBU_ICACHE_FILL=0: no call site's cache is filled (import stubs' and, in a game DLL built with
-     * tools/lift.py's SSBU_ICACHE, every blr's): each call looks its target up, as a DLL built without them does */
-    static int fill = -1;
-    if (fill < 0) fill = !(getenv("SSBU_ICACHE_FILL") && !strcmp(getenv("SSBU_ICACHE_FILL"), "0"));
-    if (fn != unresolved && addr && fill) {   /* (that one finds its symbol from the lookup itself) */
-        if (cache->key == RT_SITE_TAG && !cache->fn) {   /* (an SSBU_ICACHE site, not filled since the last flush) */
-            if (!ics_record(cache)) return fn;
-            __atomic_store_n(&cache->fn, fn, __ATOMIC_SEQ_CST);
-            __atomic_store_n(&cache->key, addr ^ RT_CACHE_MIX(fn), __ATOMIC_SEQ_CST);
-            if (__atomic_load_n(&ics_gen, __ATOMIC_SEQ_CST) != gen) {   /* (a flush ran meanwhile: fn may be the old one) */
-                __atomic_store_n(&cache->key, (u64)RT_SITE_TAG, __ATOMIC_SEQ_CST);
-                __atomic_store_n(&cache->fn, (GuestFn *)NULL, __ATOMIC_SEQ_CST);
-            }
-            return fn;
-        }
+    if (fn != unresolved && addr) {
         cache->fn = fn;
         cache->key = addr ^ RT_CACHE_MIX(fn);
     }
@@ -2885,7 +2866,7 @@ u64 rt_module_clone(const char *donor, const char *name, GuestFn ***code_out, Gu
     for (u64 a = base; a < base + size; a += slot_size)
         __atomic_store_n(&slot_module[(a - SLOT_BASE) >> SLOT_SHIFT], (u16)(CLONE_FLAG | clone_count), __ATOMIC_RELEASE);
     memset((void *)lookup_cache, 0, sizeof lookup_cache);
-    ics_flush();   /* (the SSBU_ICACHE call sites: rt_lookup_cached) */
+    /* SSBU_ICACHE removed with AOT */
     ReleaseSRWLockExclusive(&lock);
     *code_out = k->code; *odd_out = k->odd;
     return base;
@@ -2954,7 +2935,7 @@ u64 rt_hook_function(u64 target, u64 replace) {
     if (!rt_hook_route(target, replace, at, hook_slot, with)) rt_fatal("out of memory recording a Skyline hook");
     dragoon_watch(target, with);
     memset((void *)lookup_cache, 0, sizeof lookup_cache);
-    ics_flush();   /* (the SSBU_ICACHE call sites: rt_lookup_cached) */
+    /* SSBU_ICACHE removed with AOT */
     ReleaseSRWLockExclusive(&lock);
     return original;
 }

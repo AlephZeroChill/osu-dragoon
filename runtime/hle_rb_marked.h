@@ -787,20 +787,18 @@ static void mk_layout(int to_shadow) {
     if (!n && !kernel_rb_map_changed) return;
     kernel_rb_map_changed = 0;
     const u64 sig = kmap(guest, &ng);
-    if (n > RB_CHANGES) for (u32 i = 0; i < nchunks; i++) memset(chunk_map[chunk_ids[i]]->away, 0, sizeof chunk_map[0]->away);
-    if ((n > RB_CHANGES && (rb_mem_wide || !ovf_on())) || (sig != kmap_sig && !n)) {
+    if (n > RB_CHANGES || (sig != kmap_sig && !n)) {
         for (u32 i = 0; i < nchunks; i++) memset(chunk_map[chunk_ids[i]]->away, 0, sizeof chunk_map[0]->away);
         settle_all(to_shadow);
         mstat.whole = 1;
     }
     else {
-        if (n > RB_CHANGES) settle_overflow(to_shadow);
         for (LONG i = 0; i < n && i < RB_CHANGES; i++) mk_away(rb_mem_changed[i][0], rb_mem_changed[i][1], 0);
         for (LONG i = 0; i < n && i < RB_CHANGES; i++)
             settle_range((u8 *)(uintptr_t)(rb_mem_changed[i][0] & ~0xFFFull), (u8 *)(uintptr_t)((rb_mem_changed[i][0] + rb_mem_changed[i][1] + 0xFFF) & ~0xFFFull), to_shadow);
         if (to_shadow) kmap_sig = sig;
     }
-    mem_changes_clear();
+    InterlockedExchange(&rb_mem_nchanged, 0);
 }
 
 /* host: what else a state holds. */

@@ -56,6 +56,19 @@ static void ld_ev_flush(void) {
 int kernel_rb_keep_page(void *p);
 void *vi_rb_save(void);
 void vi_rb_load(const void *p);
+void nv_rb_closed_drop(void);   /* (hle_nv.c: device files closed in the fight, 82e00069) */
+void nv_rb_closed_save(u64 at[8]);
+void nv_rb_closed_load(const u64 at[8]);
+#ifndef __APPLE__
+static volatile int load_on;
+static long long load_seq;
+static void crash_state(char *b, size_t n, const void *kthread);
+extern void (*rt_crash_state_hook)(char *b, size_t n, const void *kthread);
+#define CRASH_NOTE(x) (x)
+#else
+#define CRASH_NOTE(x) ((void)0)
+#endif
+static volatile u64 rb_apart_saved;
 void *audio_rb_save(void);
 void *net_rb_save(void);            /* (hle_net.c: the sockets' datagrams and NEX's streams) */
 void net_rb_load(const void *p);
@@ -2263,6 +2276,7 @@ typedef struct Slot {
     long long seq;                   /* the save's number */
     u32 tag;                         /* the caller's name for it (hle_rb_core.c: the logic frame) */
     void *kernel, *vi, *audio, *ipc, *net, *map;
+    u64 nv_files[8];                 /* (hle_nv.c) device files closed in the fight */
     u64 fs_mark;                     /* (hle_fs.c) its count of file opens and closes at the save */
     void *fs;                        /* (hle_fs.c fs_rb_save) the RomFS handles open at the save, NULL: none */
     u32 threads;                     /* other guest threads in the save */
@@ -2408,7 +2422,7 @@ int rb_ring_find(u32 target, u32 *tag) {
 /* (the GO! freeze) every saved state let go; the copy of memory (the shadow) stays as at the last save, so the next save
  * copies only what changed since. A fight's states are of no use once it is over, and a state kept from before the
  * fight made the first save of the next one copy undo pages for all of memory (twopc14: 546 395 of them, 935 ms). */
-void rb_ring_drop(void) { while (ring_count) { Slot *z = slot_at(ring_count - 1); ring_count--; slot_free(z); } }
+void rb_ring_drop(void) { while (ring_count) { Slot *z = slot_at(ring_count - 1); ring_count--; slot_free(z); } nv_rb_closed_drop(); }
 /* (guest threads held, or nothing of the states touched yet) The deferred part of the last save done. */
 static void gdef_settle(void) {
     if (!gdef.on) return;
@@ -2452,6 +2466,7 @@ static void host_rest(void *p) {
     s->audio = audio_rb_save();
     s->net = net_rb_save();
     s->ipc = ipc_rb_save();
+    nv_rb_closed_save(s->nv_files);
     s->fs_mark = fs_rb_mark();
     s->fs = fs_rb_save();
 }
@@ -2461,6 +2476,9 @@ int rb_save(Cpu *c, u64 frame) {
     u32 n;
     double t0 = now_ms();
     { extern volatile int dcd_held_flag; if (!dcd_held_flag) { void kernel_dcd_hold(int on); kernel_dcd_hold(1); } }
+#ifndef __APPLE__
+    rt_crash_state_hook = crash_state;
+#endif
 #define SAVE_AGAIN_MS 30.0
     static u32 save_fails;
     double quick = rb_park_quick_ms;
@@ -2525,6 +2543,7 @@ int rb_save(Cpu *c, u64 frame) {
     s->map = rb_map_save(ring_count ? slot_at(ring_count - 1)->map : NULL);
     s->kmap_sig = kmap_sig;
     s->have = 1; s->seq = ++saves; s->tag = rb_save_tag;
+    __atomic_store_n(&rb_apart_saved, (u64)saves, __ATOMIC_RELEASE);
     ring_head = (int)(s - ring); ring_count++;
     if (keep) { held = 1; held_n = n; memory_untouched = 1; }
     else release();
@@ -2577,6 +2596,7 @@ static void host_load_kernel(void *p) {   /* (the signals of what is behind it n
     audio_rb_load(s->audio);
     net_rb_load(s->net);
     ipc_rb_load(s->ipc);
+    nv_rb_closed_load(s->nv_files);
     rb_map_load(s->map);
 }
 static void (*const host_load[HOST_LOAD])(void *) = {host_load_kernel};
@@ -2588,12 +2608,13 @@ int rb_load_age(Cpu *c, u64 frame, int age) {
     Slot *s = slot_at(age);
     u32 n;
     load_t0 = now_ms();
+    CRASH_NOTE((load_on = 1, load_seq = s->seq));
     const int was_held = held;
     if (held) { held = 0; n = held_n; }   /* (straight after a save that kept them held) */
-    else { gdef_hold_keeps = 1; int ok = hold(c->thread, &n); gdef_hold_keeps = 0; if (!ok) { refused++; return 0; } }
+    else { gdef_hold_keeps = 1; int ok = hold(c->thread, &n); gdef_hold_keeps = 0; if (!ok) { CRASH_NOTE(load_on = 0); refused++; return 0; } }
     double lt_hold = now_ms();
     const char *why = check(n, s);
-    if (why) { refused++; fprintf(stderr, "[rb] LOAD refused: %s\n", why); release(); return 0; }
+    if (why) { CRASH_NOTE(load_on = 0); refused++; fprintf(stderr, "[rb] LOAD refused: %s\n", why); release(); return 0; }
     /* (the load goes ahead: cut the thrown-away frame's queued GPU work before settling gdef, so gdef_settle
      * does not wait for the frame that is about to be discarded to finish drawing; keep it when reloading the
      * save just taken in this frame, age == 0 && was_held) */
@@ -2636,6 +2657,7 @@ int rb_load_age(Cpu *c, u64 frame, int age) {
     if (check_after == 3 && MARKED) mk_sums_check(s->sums);
     double lt_host = now_ms();
     loads++;
+    CRASH_NOTE(load_on = 0);
     release();
     double total = now_ms() - load_t0;
     rb_load_parts[0] += lt_hold - load_t0; rb_load_parts[1] += lt_check - lt_hold; rb_load_parts[2] += lt_drain - lt_check + late_drain;
@@ -2786,27 +2808,47 @@ void rb_ref_compare(Cpu *c, long long round) {
 
 #endif   /* _WIN32 */
 
-/* ---- 0.6.5 runtime compatibility exports (3-core Dragoon rollback) ----------------- */
+/* ---- 0.6.5 runtime exports (3-core Dragoon rollback) ------------------------------- */
+#ifndef __APPLE__
+extern volatile int rb_hold;
+static void crash_state(char *b, size_t n, const void *kthread) {
+    (void)kthread;
+    snprintf(b, n, "rollback: %lld saves and %lld loads done, the last load of save %lld, begun %.1f ms ago; hold %s%s (3-core)",
+             saves, loads, load_seq, load_seq ? now_ms() - load_t0 : 0.0, rb_hold ? "under way" : "over",
+             load_on ? ", a load under way" : "");
+}
+#endif
 const char *rb_ring_never(int age) {
     if (age < 0 || age >= ring_count) return "no state that far back";
-    return NULL;
+    return kernel_rb_check(slot_at(age)->kernel);
 }
-int rb_put_side(void) { return -1; }
-void rb_prof_report(const char *when) { (void)when; }
-void rb_prof_reset(void) {}
+int rb_apart_in_state(u64 g) {
+    const u8 *p = G2H(g);
+    Chunk *c = is_skip_page(p) ? NULL : chunk_of(p, 0);
+    return c && is_present(c, (u32)((p - c->base) >> 12));
+}
+const u8 *rb_apart_shadow(u64 page) {
+    const u8 *p = G2H(page);
+    Chunk *c = is_skip_page(p) ? NULL : chunk_of(p, 0);
+    if (!c || !is_present(c, (u32)((p - c->base) >> 12)) || !c->copy) return NULL;
+    if (mk_slab_is_lazy((u64)(uintptr_t)p)) return NULL;   /* lazy slab: untouched since SAVE 1, guest RAM equals shadow */
+    return c->copy + (p - c->base);
+}
+u64 rb_apart_saves(void) { return __atomic_load_n(&rb_apart_saved, __ATOMIC_ACQUIRE); }
+/* State-map-only / AOT-only hooks: Dragoon uses rt_marks + lazy copy-on-mark shadow (sm_on == 0). */
+u64 rb_cold_key(u64 lo, u64 hi) { (void)lo; (void)hi; return 0; }
+int rb_cold_all(u64 lo, u64 hi) { (void)lo; (void)hi; return 0; }
 int rb_shadow_drop_on(void) { return 0; }
 int rb_shadow_drop(void) { return 0; }
 void rb_shadow_drop_step(void) {}
 void rb_stacks_release(void) {}
 void rb_ring_let_go(void) {}
-int rb_apart_in_state(u64 guest) { (void)guest; return 0; }
-const u8 *rb_apart_shadow(u64 page) { (void)page; return NULL; }
-u64 rb_apart_saves(void) { return (u64)saves; }
-u64 rb_cold_key(u64 lo, u64 hi) { (void)lo; (void)hi; return 0; }
-int rb_cold_all(u64 lo, u64 hi) { (void)lo; (void)hi; return 0; }
+int rb_put_side(void) { return -1; }
+void rb_prof_report(const char *when) { (void)when; }
+void rb_prof_reset(void) {}
 void rb_upper_get(long long *used, long long *unmarked, char *where, size_t cap) {
-    if (used) *used = 0;
-    if (unmarked) *unmarked = 0;
+    if (used) *used = -1;
+    if (unmarked) *unmarked = -1;
     if (where && cap) where[0] = 0;
 }
 void rb_copy_wait_report(char *out, size_t cap) { if (out && cap) out[0] = 0; }

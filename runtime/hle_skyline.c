@@ -355,8 +355,7 @@ void skyline_note_sleep(unsigned long long ns) {   /* (kernel.c: SleepThread) - 
         u64 now = rt_now_ns();
         if (!mount_ns || (now > mount_ns ? now - mount_ns < 4000000000ull : 1)) {
             traced++;
-            fprintf(stderr, "[skyline] t=%.3f thread %llu: SleepThread %.3f ms (gate %d)
-", now / 1e9, (unsigned long long)me, ns / 1e6, mods_gate);
+            fprintf(stderr, "[skyline] t=%.3f thread %llu: SleepThread %.3f ms (gate %d)\n", now / 1e9, (unsigned long long)me, ns / 1e6, mods_gate);
         }
     }
     if (gate_fast() && ns == 20000000ull) {
