@@ -167,6 +167,7 @@ int rb_on, rb_log;
 /* A rollback's load and catch-up under way (set before the load, so vi_rb_load sees it; off when caught up,
  * refused or the fight over). Run-ahead's hidden frames set rb_fast too but never this. */
 static volatile int rb_catchup;
+static inline void set_rb_catchup(int on) { rb_catchup = on; kernel_rb_catchup_set(on); }
 static int clock_on = 1;   /* SSBU_RB_CLOCK=0: the real clock in fights too (kernel.c rt_ticks) */
 void rb_clock_frame(int fight, u64 gpu_now);   /* (kernel.c) */
 static double quiet_limit_ms = 4;
@@ -406,7 +407,7 @@ static void safe_point(Cpu *c, uintptr_t sp) {
                 fprintf(stderr, "[rb] the fight ended in the middle of a catch-up (%ld frames left): catch-up mode off\n", (long)rb_fast);
                 InterlockedExchange(&rb_fast, 0);
             }
-            rb_catchup = 0;
+            set_rb_catchup(0);
             { void rb_release_held(void); rb_release_held(); }
             if (net_mode == 2) { void rb_ring_drop(void); rb_ring_drop(); }   /* (the GO! freeze: no undo of the next loading at the next fight's first save) */
             if (net_mode == 2 && !hold) { int rb_shadow_drop(void); rb_shadow_drop(); }   /* (hle_rb_state.c SSBU_RB_SHADOW_DROP: the copy of memory given back, a little each frame from here) */
@@ -936,7 +937,7 @@ static void ring_test(Cpu *c, u64 frame) {
     if (fast_on < 0) { const char *e = getenv("SSBU_RB_FAST"); fast_on = !(e && *e == '0'); }
     if (ring_rotate < 0) { const char *e = getenv("SSBU_RB_RING_ROTATE"); ring_rotate = e && *e == '1'; }
     if (rb_fast > 0 && InterlockedDecrement(&rb_fast) == 0) {   /* caught up: the load and every frame since */
-        rb_catchup = 0;
+        set_rb_catchup(0);
         double ms = now_ms() - ring_load_t0;
         caught_up++; catchup_ms += ms; if (ms > catchup_max) catchup_max = ms;
         if (cur_depth > 0 && cur_depth <= 64) { depth_catch[cur_depth] += ms; depth_n[cur_depth]++; }
@@ -1028,7 +1029,7 @@ static void ring_test(Cpu *c, u64 frame) {
         {   static int profiled; const char *e = getenv("SSBU_RB_PROFILE");
             if (!profiled && e && atof(e) > 0) { profiled = 1; profile_start_gated(atof(e)); } }
         pending_fast = (LONG)(key - found);
-        rb_catchup = fast_on;
+        set_rb_catchup(fast_on);
         if (rb_load_age(c, frame, age)) {
             logic_frame_loaded();
             double ms = now_ms() - ring_load_t0;
@@ -1039,7 +1040,7 @@ static void ring_test(Cpu *c, u64 frame) {
             if (fast_on) rb_fast = pending_fast;   /* the frames back to where the game was: fast and unseen */
             return;
         }
-        rb_catchup = 0;
+        set_rb_catchup(0);
         rb_release_held();
         ring_loads--; ring_left++;
     }
@@ -3633,7 +3634,7 @@ static void net_step(Cpu *c, u64 frame) {
     }
     int was_sp_catch = 0;
     if (rb_fast > 0 && InterlockedDecrement(&rb_fast) == 0) {
-        rb_catchup = 0;
+        set_rb_catchup(0);
         if (catch_from_wait) {
             void vi_real_frame_gen_bump(void);
             catch_from_wait = 0;
@@ -4152,7 +4153,7 @@ static int net_rollback(Cpu *c, u64 frame, u32 key, u32 m) {
     {   static int profiled; const char *e = getenv("SSBU_RB_PROFILE");
         if (!profiled && e && atof(e) > 0) { profiled = 1; profile_start_gated(atof(e)); } }
     rb_hist_add(key, found, 0);
-    rb_catchup = 1;
+    set_rb_catchup(1);
     solo_loading = found;
     if (!first_load) { first_load = 1; fprintf(stderr, "[rb] the fight's first rollback: from logic frame %u back to %u\n", key, found); fflush(stderr); }
     if (rb_load_age(c, frame, age)) {
@@ -4174,7 +4175,7 @@ static int net_rollback(Cpu *c, u64 frame, u32 key, u32 m) {
         if (rb_load_age(c, frame, older)) { net_after_load(c, frame); return 1; }
         net_rollbacks--; net_rerun -= d; net_depth[d < 15 ? d : 15]--; net_older--;
     }
-    rb_catchup = 0;   /* (every load refused) */
+    set_rb_catchup(0);   /* (every load refused) */
     rb_release_held();
     rbn_put_mismatch(m);
     return 0;

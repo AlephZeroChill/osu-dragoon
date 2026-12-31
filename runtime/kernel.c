@@ -125,6 +125,7 @@ static KCore cores[NCORES];
 static __declspec(thread) KCore *tls_core;
 static __declspec(thread) KThread *tls_kthread;
 static volatile u64 sched_ready_cores;   /* bitmask of cores with ready_mask != 0 */
+static volatile u64 sched_ready_seq;     /* monotonic count bumped on every ready_push (for catch-up hot spin) */
 static KThread *main_kthread;
 static KThread *timer_heap[1024];
 static u32 timer_count;
@@ -168,6 +169,17 @@ static u64 deadline_of(i64 timeout_ns) { return timeout_ns < 0 ? ~0ull : now_ns(
 volatile int rb_hold;
 static KCore *rb_holder_core;
 static KThread *rb_holder_thread;
+static volatile int rb_catchup_on;
+/* Keep guest cores spinning hot during active rollback catch-ups to avoid futex wakeup spikes
+ * (SSBU_RB_CATCHUP_SPIN=0 or SSBU_RB_CATCHUP_CORES=3 disables). */
+static int catchup_spin_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *s = getenv("SSBU_RB_CATCHUP_SPIN"), *c = getenv("SSBU_RB_CATCHUP_CORES");
+        v = !((s && *s == '0') || (c && !strcmp(c, "3")));
+    }
+    return v;
+}
 RbPasses rb_passes[1024];
 volatile LONG rb_npasses;
 static void pass(KThread *t, u32 by) { if (t && t->passes) __atomic_store_n(&t->passes->n, t->passes->n + by, __ATOMIC_RELEASE); }
@@ -333,6 +345,7 @@ static void ready_push(KCore *core, KThread *t) {
     core->ready_tail[p] = t;
     core->ready_mask |= 1ull << p;
     __atomic_fetch_or(&sched_ready_cores, 1ull << core->id, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&sched_ready_seq, 1, __ATOMIC_RELEASE);
     t->state = KT_READY;
     t->run_core = core->id;
 }
@@ -530,13 +543,25 @@ static void sched_wait_nested(KCore *core, KThread *me) {
             core_run_one(core, other);
             continue;
         }
+        int spin_hot = catchup_spin_on() && __atomic_load_n(&rb_catchup_on, __ATOMIC_ACQUIRE);
+        u64 seq = __atomic_load_n(&sched_ready_seq, __ATOMIC_ACQUIRE);
         LeaveCriticalSection(&klock);
-        for (int spin = 0; spin < 256; spin++) {
-            if (__atomic_load_n(&sched_ready_cores, __ATOMIC_ACQUIRE) || __atomic_load_n(&rb_hold, __ATOMIC_ACQUIRE)) break;
-            YieldProcessor();
+        if (spin_hot) {
+            while (__atomic_load_n(&sched_ready_seq, __ATOMIC_ACQUIRE) == seq &&
+                   !__atomic_load_n(&rb_hold, __ATOMIC_ACQUIRE) &&
+                   __atomic_load_n(&rb_catchup_on, __ATOMIC_ACQUIRE)) {
+                YieldProcessor();
+            }
+        } else {
+            for (int spin = 0; spin < 256; spin++) {
+                if (__atomic_load_n(&sched_ready_cores, __ATOMIC_ACQUIRE) || __atomic_load_n(&rb_hold, __ATOMIC_ACQUIRE)) break;
+                YieldProcessor();
+            }
         }
         EnterCriticalSection(&klock);
-        if (!rb_hold && me->state != KT_READY && !__atomic_load_n(&sched_ready_cores, __ATOMIC_ACQUIRE)) {
+        if (rb_hold || me->state == KT_READY) continue;
+        if (catchup_spin_on() && __atomic_load_n(&rb_catchup_on, __ATOMIC_ACQUIRE)) continue;
+        if (!__atomic_load_n(&sched_ready_cores, __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&core->paused, 1, __ATOMIC_RELEASE);
             SleepConditionVariableCS(&core->wake_cv, &klock, INFINITE);
             if (rb_hold) continue;
@@ -582,10 +607,20 @@ static DWORD WINAPI core_main(LPVOID param) {
             core_run_one(core, t);
             continue;
         }
+        int spin_hot = catchup_spin_on() && __atomic_load_n(&rb_catchup_on, __ATOMIC_ACQUIRE);
+        u64 seq = __atomic_load_n(&sched_ready_seq, __ATOMIC_ACQUIRE);
         LeaveCriticalSection(&klock);
-        for (int spin = 0; spin < 256; spin++) {
-            if (__atomic_load_n(&sched_ready_cores, __ATOMIC_ACQUIRE) || __atomic_load_n(&rb_hold, __ATOMIC_ACQUIRE)) break;
-            YieldProcessor();
+        if (spin_hot) {
+            while (__atomic_load_n(&sched_ready_seq, __ATOMIC_ACQUIRE) == seq &&
+                   !__atomic_load_n(&rb_hold, __ATOMIC_ACQUIRE) &&
+                   __atomic_load_n(&rb_catchup_on, __ATOMIC_ACQUIRE)) {
+                YieldProcessor();
+            }
+        } else {
+            for (int spin = 0; spin < 256; spin++) {
+                if (__atomic_load_n(&sched_ready_cores, __ATOMIC_ACQUIRE) || __atomic_load_n(&rb_hold, __ATOMIC_ACQUIRE)) break;
+                YieldProcessor();
+            }
         }
         EnterCriticalSection(&klock);
         if (rb_hold) continue;
@@ -594,6 +629,7 @@ static DWORD WINAPI core_main(LPVOID param) {
             core_run_one(core, t);
             continue;
         }
+        if (catchup_spin_on() && __atomic_load_n(&rb_catchup_on, __ATOMIC_ACQUIRE)) continue;
         __atomic_store_n(&core->paused, 1, __ATOMIC_RELEASE);
         SleepConditionVariableCS(&core->wake_cv, &klock, INFINITE);
         if (rb_hold) continue;
@@ -2303,7 +2339,20 @@ void kernel_rb_release_cores(void) {
     rb_holder_thread = NULL;
     WakeAllConditionVariable(&hold_cv);
     WakeConditionVariable(&timer_cv);
-    if (__atomic_load_n(&sched_ready_cores, __ATOMIC_ACQUIRE)) {
+    __atomic_fetch_add(&sched_ready_seq, 1, __ATOMIC_RELEASE);
+    int spin_hot = catchup_spin_on() && __atomic_load_n(&rb_catchup_on, __ATOMIC_ACQUIRE);
+    if (spin_hot || __atomic_load_n(&sched_ready_cores, __ATOMIC_ACQUIRE)) {
+        for (int i = 0; i < NCORES; i++)
+            if (!cores[i].current) WakeConditionVariable(&cores[i].wake_cv);
+    }
+    LeaveCriticalSection(&klock);
+}
+
+void kernel_rb_catchup_set(int on) {
+    if (!catchup_spin_on()) return;
+    EnterCriticalSection(&klock);
+    __atomic_store_n(&rb_catchup_on, on ? 1 : 0, __ATOMIC_RELEASE);
+    if (on) {
         for (int i = 0; i < NCORES; i++)
             if (!cores[i].current) WakeConditionVariable(&cores[i].wake_cv);
     }

@@ -112,6 +112,7 @@ u64 kernel_yield_deadline(Cpu *c, u64 init_deadline_ns); /* preserve initial dea
 void kernel_yield_clear(Cpu *c);                       /* clear saved yield deadline/timeout on completion */
 int kernel_rb_hold_cores(double limit_ms);             /* pause the other 2 guest cores for a rollback save/load */
 void kernel_rb_release_cores(void);                    /* resume the paused guest cores */
+void kernel_rb_catchup_set(int on);                    /* notify scheduler of rollback catch-up start/end */
 
 /* ---- native system services (ipc.c) ----------------------------------------------- */
 void *ipc_connect(const char *port);                   /* a session on a named port, or NULL */
