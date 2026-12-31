@@ -462,11 +462,15 @@ static int take_oldest_held(int hold) {
         if (queue.slots[i].state == QUEUED && (oldest < 0 || queue.slots[i].queued_at < queue.slots[oldest].queued_at)) oldest = i;
     if (oldest >= 0) {
         vi_reacq = -1;   /* (another picture is on screen now) */
+        int freed = 0;
         for (int i = 0; i < SLOTS; i++)
-            if (queue.slots[i].state == ACQUIRED) { if (hold) ll_held |= 1ull << i; else queue.slots[i].state = FREE; }
+            if (queue.slots[i].state == ACQUIRED) { if (hold) ll_held |= 1ull << i; else { queue.slots[i].state = FREE; freed = 1; } }
         ll_held &= ~(1ull << oldest);
         queue.slots[oldest].state = ACQUIRED;
-        if (!hold) WakeAllConditionVariable(&queue.freed);   /* (a buffer came free: DEQUEUE_BUFFER's wait, SSBU_VI_DEQUEUE_WAIT_MS) */
+        if (!hold) {
+            WakeAllConditionVariable(&queue.freed);   /* (a buffer came free: DEQUEUE_BUFFER's wait, SSBU_VI_DEQUEUE_WAIT_MS) */
+            if (freed) kernel_signal_event(queue.buffer_event);
+        }
         if (queue.slots[oldest].keep) { queue.slots[oldest].keep = 0; keep_pending = 0; }
         queue.frames++;
         if (vi_blank == oldest) vi_blank = -1;   /* (vi_picture_given: the picture before it once more) */
@@ -1106,6 +1110,12 @@ static void transact(u32 code, In *in, Out *out, Cpu *c) {
         {   extern volatile LONG rb_vi_point; extern volatile LONG rb_fast;   /* (hle_rb_core.c rb_wait_point, called once this request is answered) */
             if (rb_fast <= 0) rb_vi_point = slot < 0 ? 2 : 1; }
         if (slot < 0) {
+            /* Clear buffer_event under queue.lock so the guest blocks on svcWaitSynchronization
+             * until a buffer is freed instead of busy-polling DEQUEUE_BUFFER every few microseconds.
+             * Keep it signaled only if SSBU_RB_WAITRB explicitly asks to poll during the wait. */
+            static int waitrb = -1;
+            if (waitrb < 0) { const char *e = getenv("SSBU_RB_WAITRB"); waitrb = e && *e ? atoi(e) : 0; }
+            if (!waitrb) kernel_clear_event(queue.buffer_event);
             w32(out, 0xFFFFFFFF);
             w32(out, 0);
             w32(out, (u32)-11);

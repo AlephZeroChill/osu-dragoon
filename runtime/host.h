@@ -122,5 +122,6 @@ void *ipc_connect(const char *port);                   /* a session on a named p
 u32 ipc_request(Cpu *c, void *session, u64 message, u64 size);   /* handle one request in place */
 void ipc_close(void *session);
 void kernel_signal_event(u32 handle);
+void kernel_clear_event(u32 handle);
 /* Point a guest nn::os::SystemEventType at a new kernel event; returns the event's handle. */
 u32 rt_attach_system_event(Cpu *c, u64 system_event, int auto_clear);

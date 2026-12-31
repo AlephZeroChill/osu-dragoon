@@ -497,8 +497,9 @@ static void core_run_one(KCore *core, KThread *t) {
         /* Preempted, yielded, or paused for rb_hold: re-enqueue on allowed core */
         int cid = (t->nested_core >= 0) ? t->nested_core : core->id;
         if (t->nested_core < 0 && (t->mask & 7ull) && !(t->mask >> cid & 1)) cid = sched_select_core(t);
+        int had_other = __atomic_load_n(&sched_ready_cores, __ATOMIC_RELAXED) != 0;
         ready_push(&cores[cid], t);
-        wake_idle_for(t);
+        if (!rb_hold && (cid != core->id || had_other)) wake_idle_for(t);
     } else if (t->wake_pending) {
         t->wake_pending = 0;
         sched_make_ready(t);
@@ -2569,6 +2570,13 @@ void kernel_signal_event(u32 handle) {
         objects[k].signaled = 1;
         notify(&objects[k]);
     }
+    LeaveCriticalSection(&klock);
+}
+
+void kernel_clear_event(u32 handle) {
+    EnterCriticalSection(&klock);
+    u32 k = slot_of(handle);
+    if (k && objects[k].type == OBJ_EVENT) objects[k].signaled = 0;
     LeaveCriticalSection(&klock);
 }
 
