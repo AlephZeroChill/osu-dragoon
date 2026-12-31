@@ -420,14 +420,18 @@ void draw_late_run(Cpu *c, u64 lr, void (*kick)(Cpu *)) {
  * Runs one unseen catch-up logic frame directly at the safe point (0x710374a0d4): waits for the pass's early
  * jobs, runs the picture-recording wait and the logic frame itself (0x710374c6d4..0x710374cbec), then runs the
  * post-logic state updates that subsequent frames depend on (effect aging, HUD jobs, posing, camera, effects
- * prepare) without recording or submitting any draw commands. */
-#define HIDE_STEPS_DONE   0x710593b460ull
-#define HIDE_PASSES       0x710593b4ccull
-#define HIDE_PIC_WAIT_END 0x710374a508ull
-#define HIDE_LOGIC_START  0x710374c6d4ull
-#define HIDE_LOGIC_END    0x710374cbecull
-#define HIDE_LOGIC_TASKS  0x260ull
-#define HIDE_LOGIC_X28    0x7105339860ull
+ * prepare, plus the non-drawing VFX frame step and dead-effect reap from 0x710374db00) without recording or
+ * submitting any draw commands. */
+#define HIDE_STEPS_DONE       0x710593b460ull
+#define HIDE_PASSES           0x710593b4ccull
+#define HIDE_PIC_WAIT_END     0x710374a508ull
+#define HIDE_LOGIC_START      0x710374c6d4ull
+#define HIDE_LOGIC_END        0x710374cbecull
+#define HIDE_LOGIC_TASKS      0x260ull
+#define HIDE_LOGIC_X28        0x7105339860ull
+#define HIDE_VFX_BEGIN        0x71000a58a0ull   /* nn::vfx::System::BeginFrame (flushes pending emitter kills/adds) */
+#define HIDE_EFFECTS_REAP     0x710374f178ull   /* dead-effect reap loop at end of 0x710374db00 (unlinks + KillEmitter) */
+#define HIDE_EFFECTS_REAP_END 0x710374f3e8ull
 
 void draw_late_hidden_frame(Cpu *c, void (*kick)(Cpu *)) {
     u64 keep[31];
@@ -455,6 +459,18 @@ void draw_late_hidden_frame(Cpu *c, void (*kick)(Cpu *)) {
     late_after_logic(c, kick);
     late_camera(c);
     late_prepare(c);
+    /* Mirror the non-GPU effect lifecycle from the skipped 0x710374db00 job: flush deferred emitter
+     * kills/adds (nn::vfx::System::BeginFrame), then unlink dead effects (e+0x2d8 != 0) and enqueue
+     * their KillEmitter calls so stopped effects (such as shields after rolling away) do not stay
+     * frozen on screen on the first visible frame after rollback. */
+    if (effects) {
+        c->x[0] = effects + 0x19498; rt_call(c, 0x71039c19c0ull);
+        u64 vfx = ld64(effects + 0x194d0);
+        if (vfx) { c->x[0] = vfx; rt_call(c, HIDE_VFX_BEGIN); }
+        c->x[19] = effects + 0x19400;
+        late_part(c, HIDE_EFFECTS_REAP, HIDE_EFFECTS_REAP_END);
+        c->x[0] = effects + 0x19498; rt_call(c, 0x71039c19d0ull);
+    }
     late_aged = 0;
     late_hud_moved = 0;
     late_running = 0;

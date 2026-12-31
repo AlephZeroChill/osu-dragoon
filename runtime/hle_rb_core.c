@@ -2544,8 +2544,12 @@ static void net_receive(u32 key) {
                     int prev = net_peer_delay[p], own_d = rbn_delay();
                     net_peer_delay[p] = best;
                     rbn_sync_lead_for(p, (double)(best - own_d));
-                    fprintf(stderr, "[rb] net mode: player %d actual input delay %d%s%d (ours %d -> target sim lead %+d)\n",
-                            p + 1, prev < 0 ? best : prev, prev < 0 ? "" : " -> ", best, own_d, best - own_d);
+                    if (prev < 0)
+                        fprintf(stderr, "[rb] net mode: player %d actual input delay %d (ours %d -> target sim lead %+d)\n",
+                                p + 1, best, own_d, best - own_d);
+                    else
+                        fprintf(stderr, "[rb] net mode: player %d actual input delay %d -> %d (ours %d -> target sim lead %+d)\n",
+                                p + 1, prev, best, own_d, best - own_d);
                 }
             }
         }

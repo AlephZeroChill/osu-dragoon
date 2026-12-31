@@ -154,7 +154,7 @@ void gpu_queue_after_wait(void) {
  * one are left out. (Both under the lock.)
  * Without Dragoon a load on Linux lets that frame go on apart instead (linux/gpu_apart.inc): never both. */
 extern volatile int gpu_cut;   /* (gpu.c) */
-static u64 round_from = ~0ull, cut_to;
+static u64 round_from = ~0ull, cut_from = ~0ull, cut_to;
 static volatile u64 gone_lo, gone_hi;   /* (the last cut's submissions that did not run whole: gone_lo .. gone_hi - 1) */
 static u64 kept_for = ~0ull;   /* (GPU thread) the round that the registers were kept for */
 long long gpu_q_cuts, gpu_q_cut_jobs;
@@ -176,9 +176,10 @@ void gpu_queue_cut(void) {
     AcquireSRWLockExclusive(&lock);
     if (done < queued && round_from < queued) {
         gpu_q_cuts++;
-        gone_lo = done > round_from ? done : round_from; gone_hi = queued;
+        if (!cut_to || done >= cut_to) cut_from = round_from;
+        gone_lo = done > cut_from ? done : cut_from; gone_hi = queued;
         cut_to = queued;
-        if (done >= round_from) gpu_cut = 1;   /* (the one that runs now) */
+        if (done >= cut_from) gpu_cut = 1;   /* (the one that runs now) */
     }
     ReleaseSRWLockExclusive(&lock);
 }
@@ -213,7 +214,7 @@ static DWORD WINAPI gpu_thread(LPVOID unused) {
         while (done == queued) SleepConditionVariableSRW(&work, &lock, INFINITE, 0);
         Job *j = &jobs[done % JOBS];
         u64 number = done;
-        if (number >= round_from && number < cut_to) gpu_cut = 1;
+        if (number >= cut_from && number < cut_to) gpu_cut = 1;
         const u64 round = number == round_from && !gpu_cut ? number : ~0ull;
         ReleaseSRWLockExclusive(&lock);
         if (round != ~0ull) { gpu_channels_keep(); kept_for = round; }
@@ -252,8 +253,8 @@ static DWORD WINAPI gpu_thread(LPVOID unused) {
         if (gpu_cut) {
             gpu_q_cut_jobs++;
             if (done + 1 >= cut_to) {   /* (the last of them) */
-                if (kept_for == round_from) gpu_channels_back();
-                gpu_cut = 0; cut_to = 0;
+                if (kept_for == cut_from) gpu_channels_back();
+                gpu_cut = 0; cut_from = ~0ull; cut_to = 0;
             }
         }
         __atomic_store_n(&done, done + 1, __ATOMIC_RELEASE);
