@@ -28,6 +28,9 @@ void rt_ww_prepare_write(void *p, size_t n);
 #ifdef ROLLBACK
 int rb_on = 1;
 #endif
+#ifdef MARKS
+int rt_marks_wanted(void) { return 1; }
+#endif
 
 #define AREA ((unsigned char *)0x4400000000ull)
 #define PAGES 12000   /* (23 blocks of 512 and a part of one) */
@@ -140,7 +143,7 @@ class WriteWatchTests(unittest.TestCase):
         source = os.path.join(cls.dir, 'watch.c')
         Path(source).write_text(SOURCE, encoding='utf-8')
         cls.programs = {}
-        for name, flags in ('plain', []), ('rollback', ['-DROLLBACK']):
+        for name, flags in ('plain', []), ('rollback', ['-DROLLBACK']), ('rollback_marks', ['-DROLLBACK', '-DMARKS']):
             cls.programs[name] = os.path.join(cls.dir, name)
             r = subprocess.run(['clang', '-O1', '-w', *flags, '-I', 'runtime/macos/include', '-I', 'runtime/linux/include', '-I', 'runtime', source,
                                 'runtime/linux/win32.c', '-lpthread', '-o', cls.programs[name]], cwd=ROOT, capture_output=True, text=True)
@@ -170,6 +173,12 @@ class WriteWatchTests(unittest.TestCase):
 
     def test_rollback(self):
         self.assertIn('; 0 KB in large pages', self.watch('exact', program='rollback'))
+
+    def test_rollback_with_marks(self):
+        said = self.watch(program='rollback_marks')
+        enabled = Path('/sys/kernel/mm/transparent_hugepage/enabled')
+        if said.startswith('kernel') and enabled.exists() and '[never]' not in enabled.read_text():
+            self.assertNotIn('; 0 KB in large pages', said)
 
     def test_page_protection(self):
         said = self.watch('exact', SSBU_WRITE_WATCH='protect')

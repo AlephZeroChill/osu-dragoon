@@ -1234,7 +1234,8 @@ int rt_ww_whole(void) { return !ww_lost; }
  * which asks about all of it.) */
 #define BLOCK (2ull << 20)
 extern int rb_on __attribute__((weak));   /* (hle_rb_core.c, decided before main; not in every program with this file) */
-#define ALL_WATCHED (&rb_on && rb_on)
+extern int rt_marks_wanted(void) __attribute__((weak));   /* (dragoon.cpp: when on, rollback uses marks, not the write watch) */
+#define ALL_WATCHED (&rb_on && rb_on && !(&rt_marks_wanted && rt_marks_wanted()))
 static pthread_mutex_t ww_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int ww_watch(u64 lo, u64 hi) {
@@ -1897,10 +1898,10 @@ errno_t rand_s(unsigned int *value) {
 #endif
 }
 
-void dragoon_end(void);   /* (dragoon.cpp) */
+extern void dragoon_end(void) __attribute__((weak));   /* (dragoon.cpp; not in standalone tests) */
 
 void ExitProcess(UINT code) {
-    if (!code) dragoon_end();   /* (the window was closed. _exit runs no exit handlers) */
+    if (!code && dragoon_end) dragoon_end();   /* (the window was closed. _exit runs no exit handlers) */
     fflush(NULL);
     _exit((int)code);
 }
