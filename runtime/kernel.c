@@ -711,7 +711,6 @@ static void watch_decommitting(u64 base, u64 size) {
     ReleaseSRWLockExclusive(&watch_lock);
 }
 
-int kernel_rb_wanted;   /* (hle_rb_core.c, before its first kernel_rb_switch: display.ini's runahead) */
 /* (hle_rb_core.c, before its first kernel_rb_switch: rollback netplay on by default, the game started online - --online
  * with a lobby or a room, net.h's net_rollback_default - and SSBU_RB not set; SSBU_RB=0 or online_rollback.txt "off"
  * leave it off. Offline nothing changes: no write watch, no savestates) */
@@ -731,11 +730,7 @@ int kernel_rb_auto_allowed(void) {
 #elif defined(__linux__)
     const char *l = getenv("SSBU_RB_LINUX");
     if (l && *l) return *l != '0';
-#ifdef SSBU_DRAGOON
     return 1;
-#endif
-    const char *rt_ww_mode(void);   /* (linux/win32.c: "kernel (...)", or "page protection (fallback)") */
-    return rt_ww_mode()[0] == 'k';
 #else
     return 0;
 #endif
@@ -747,9 +742,7 @@ int kernel_rb_switch(void) {
     if (!kernel_rb_auto_allowed()) return 0;   /* (Linux with SSBU_RB_LINUX=0, or a kernel before 6.7: the game's own netcode) */
     /* (Linux too: the launcher/Online setting and --online's rollback-by-default need the savestates and
      * the write watch, as run-ahead does) */
-    if (kernel_rb_wanted || kernel_rb_online) return 1;
-    v = getenv("SSBU_RUNAHEAD");   /* (run-ahead needs the savestates) */
-    return v && atoi(v) > 0;
+    return kernel_rb_online != 0;
 #else
     return kernel_rb_online;   /* (macOS: run-ahead, which nobody's settings turn on, was never tried there) */
 #endif
@@ -909,9 +902,7 @@ void rb_mem_note(u64 at, u64 size) {   /* (host.c too: modules loaded) */
 #if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
     rb_shadow_note(at, size);
 #endif
-#ifdef SSBU_DRAGOON
     rb_marks_away(at, size);
-#endif
     LONG i = InterlockedIncrement(&rb_mem_nchanged) - 1;
     if (i < RB_CHANGES) { rb_mem_changed[i][0] = at; rb_mem_changed[i][1] = size; }
     else rb_mem_ovf_mark(at, size);

@@ -8,7 +8,6 @@
 #include <string.h>
 
 #include "dragoon_run.h"
-#include "game_dll.h"
 #include "host.h"
 
 /* Must match tools/dragoon.py. Everything after the header follows in the order of the counts. */
@@ -58,7 +57,6 @@ static int for_pictures_too(u64 addr) {
 }
 
 static RtGameFn *native(const char *name) {
-    if (!strcmp(name, "rt_guest_setjmp")) return (RtGameFn *)rt_guest_setjmp;
     for (u32 k = 0; k < rt_game_func_count; k++)
         if (!strcmp(rt_game_funcs[k].name, name)) return rt_game_funcs[k].fn;
     for (u32 k = 0; k < hle_count && !strncmp(name, "hle_", 4); k++)
@@ -287,16 +285,14 @@ static u32 natives_mask;
 static int index_natives(void) {
     if (natives) return 1;
     u32 size = 1024;
-    while (size < 4 * (hle_count + rt_game_func_count + 4)) size *= 2;
+    while (size < 4 * (hle_count + rt_game_func_count + 1)) size *= 2;
     Native *t = calloc(size, sizeof *t);
     if (!t) return 0;
-    static const char *const SETJMP[] = {"setjmp", "_setjmp", "__setjmp", "sigsetjmp"};
-    for (u32 i = 0; i < 4 + hle_count + rt_game_func_count; i++) {
+    for (u32 i = 0; i < hle_count + rt_game_func_count; i++) {
         Native one;
-        if (i < 4) one = (Native){SETJMP[i], (RtGameFn *)rt_guest_setjmp, 0};
-        else if (i < 4 + hle_count) one = (Native){hle_table[i - 4].name, (RtGameFn *)hle_table[i - 4].fn, 0};
+        if (i < hle_count) one = (Native){hle_table[i].name, (RtGameFn *)hle_table[i].fn, 0};
         else {
-            const RtGameFunc *f = &rt_game_funcs[i - 4 - hle_count];
+            const RtGameFunc *f = &rt_game_funcs[i - hle_count];
             if (f->orig || strncmp(f->name, "hle_wrap_", 9)) continue;
             one = (Native){f->name + 9, f->fn, 1};
         }
@@ -927,10 +923,7 @@ static const RtModule *tables_of(const Image *im, const char *name, u64 base, co
         exp_tmp[exp_count++] = (Export){base + st_value, pool_add(&pool, sname, &ok), 0};
         if ((s[4] & 0xF) != 2 || !IN_TEXT(st_value)) continue;
         add_word(&named, (u32)st_value, &ok);
-        if (own_exports) {
-            if (!strcmp(sname, "setjmp") || !strcmp(sname, "_setjmp") || !strcmp(sname, "__setjmp") || !strcmp(sname, "sigsetjmp"))
-                add_func(&funcs, base + st_value, (GuestFn *)rt_guest_setjmp, &ok);
-        } else {
+        if (!own_exports) {
             const Native *has_native = native_of(sname);
             if (has_native && has_native->wraps) add_wrapper(&funcs, base + st_value, has_native->fn, &ok);
             else if (has_native) add_func(&funcs, base + st_value, (GuestFn *)has_native->fn, &ok);

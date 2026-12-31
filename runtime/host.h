@@ -12,11 +12,7 @@ void kernel_rb_passed(void *kthread);
 
 /* ---- guest address space ---------------------------------------------------------
  * Everything the guest can see lives below 2^39, as on the console. */
-#ifdef SSBU_DRAGOON
 #define NATIVE_BASE  0x71FF000000ull   /* (in the 4 GiB that Dragoon has code for, behind all modules: tools/dragoon.py) */
-#else
-#define NATIVE_BASE  0x7300000000ull   /* guest addresses standing for native functions */
-#endif
 #define HEAP_BASE    0x7400000000ull   /* svcSetHeapSize */
 #define HEAP_LIMIT   0x200000000ull
 #define ALIAS_BASE   0x6000000000ull   /* 64 GiB, as on the console: the game reserves 62 GiB of it */
@@ -42,15 +38,10 @@ void kernel_rb_passed(void *kthread);
  * module that defines it, wherever the module lies (a fighter module's); `orig(c)` runs it. */
 #define HLE_WRAP_EXPORT(sym) void hle_wrap_##sym(Cpu *c, GuestFn *orig)
 /* The original as the last thing that a wrapper does. For those that the game calls hundreds of times a frame. */
-#ifdef SSBU_DRAGOON
 void dragoon_last(Cpu *c, GuestFn *orig);
 #define ORIGINAL_LAST(c, orig) dragoon_last(c, orig)
 void dragoon_wrapped_last(Cpu *c, u64 addr, GuestFn *orig);
 #define WRAPPED_LAST(c, addr) dragoon_wrapped_last(c, 0x##addr##ull, f_##addr##_orig)   /* (in HLE_WRAP(addr)) */
-#else
-#define ORIGINAL_LAST(c, orig) (orig)(c)
-#define WRAPPED_LAST(c, addr) f_##addr##_orig(c)
-#endif
 /* Guest memory is mapped RT_MEMBASE above the guest's addresses (recomp.h: 0 but on macOS), so
  * a guest address handed to the host - as a pointer, to the C library, to the OS - goes through
  * these, as recomp.h's ld and st helpers do. */
@@ -91,11 +82,7 @@ extern char rt_romfs_warning[320];                     /* (hle_fs.c) unconfirmed
 /* The game's three boot modules. The game's C defines them const; a --game-dll build
  * (SSBU_GAME_DLL) has them in a library of its own, and host.c holds copies of its tables,
  * filled in at load. */
-#if defined(SSBU_GAME_DLL) || defined(SSBU_DRAGOON)
 extern RtModule rt_module_main, rt_module_subsdk0, rt_module_sdk;
-#else
-extern const RtModule rt_module_main, rt_module_subsdk0, rt_module_sdk;
-#endif
 u64 rt_load_nro(Cpu *c, u64 image);                     /* load the recompiled NRO; 0 if none matches */
 u64 rt_load_nro_named(Cpu *c, const char *name);        /* the same by module name (Skyline plugins) */
 u64 rt_load_nro_file(Cpu *c, const char *path, const char *name_override, int own_exports); /* Dragoon: load raw .nro from disk */
@@ -115,8 +102,6 @@ u32 kernel_new_session(void *session);                 /* a handle for a native 
 void *kernel_session_of(u32 handle);
 u32 kernel_create_event(void);                         /* a kernel event handle, for native code */
 void kernel_copy_handle(u32 handle);                   /* native code hands the guest that handle again */
-void fiber_counts(u32 *slots, u32 *finalized, u64 *made);   /* (hle_fiber.c) host fibers in use, spare; guest fibers started */
-void fiber_host_counts(u32 *alive, u64 *back, u64 *bytes);   /* (hle_fiber.c) host stacks there are; those kept for savestates and given back since */
 
 /* ---- native system services (ipc.c) ----------------------------------------------- */
 void *ipc_connect(const char *port);                   /* a session on a named port, or NULL */

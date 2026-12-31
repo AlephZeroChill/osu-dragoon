@@ -21,9 +21,7 @@
 
 #include "host.h"
 #include "same_pass.h"
-#ifdef SSBU_DRAGOON
 #include "dragoon_run.h"
-#endif
 
 static SamePass same;   /* (SSBU_SAME_PASS, below) */
 static int frame_index_shift(void) {
@@ -87,7 +85,6 @@ HLE_WRAP(710386b0c0) {
 #define LATE_CAMERAS 0x7105337ce8ull       /* the pictures' cameras and what the shaders read of them */
 #define LATE_EFFECT_LAYERS 0x7105334aecull /* the layers they are in, gathered by their updates */
 int game_fight_on(void);                    /* (hle_fight_test.c) */
-int display_runahead(void);                 /* (gpu_display.c) */
 void rb_guest_writing(void *p, u64 n);      /* (hle_rb_state.c) */
 static struct { u64 x0, x1, x2, x3, lr, ctx; } late_kick[32];
 static int late_n, late_now;   /* (late_now: this pass's posing and pictures wait for its logic frame) */
@@ -131,11 +128,7 @@ static int late_pass(void) { return late_on() && late_to_pose() && ld32(LATE_STE
  * of the next one is left out there in turn. The main loop's code between two addresses runs on its own stack frame:
  * late_part ends where x30 points. LATE_SETUP needs three registers, the others none.
  * Checked picture by picture against SSBU_DRAW_LATE=0 on fights that repeat: docs/TESTING-RUNS.md. */
-#ifdef SSBU_DRAGOON
 #define LATE_WHOLE 1
-#else
-#define LATE_WHOLE 0
-#endif
 #define LATE_AGE 0x710374cdf8ull          /* to LATE_AGE_END; the effects' lock is taken before and given back behind it */
 #define LATE_AGE_END 0x710374ce90ull
 #define LATE_HUD_JOBS 0x7105333198ull     /* the list's first job */
@@ -167,7 +160,6 @@ static void late_wait(Cpu *c, u64 group) {   /* (group: how many are left, then 
     c->x[0] = ld32(ld64(LATE_QUEUES + 8ull * ld32(group + 4)) + 16); c->x[1] = group;
     rt_call(c, 0x710354ccd0ull);
 }
-#ifdef SSBU_DRAGOON
 static void late_part(Cpu *c, u64 from, u64 to) {
     c->x[30] = to;
     dragoon_enter(from)(c);
@@ -192,16 +184,13 @@ static void at_age(Cpu *c, u64 arg) {
     late_aged = 0;
     c->pc = LATE_AGE_END;
 }
-#endif
 /* (hle_fs.c, when the game mounts its files: its code is there, and no fight is yet) */
 void latency_install(void) {
-#ifdef SSBU_DRAGOON
     if (!late_on()) return;
     rt_inline_native(LATE_SETUP, at_setup, 0);
     rt_inline_native(LATE_SETUP_WAITED, at_setup_waited, 0);
     rt_inline_native(LATE_SCENE_CALLS, at_scene_calls, 0);
     rt_inline_native(LATE_AGE, at_age, 0);
-#endif
 }
 /* (hle_rb_wraps.c, before the kick at the safe point, so before a save or a load too) 1: the pass before kicked it already */
 int draw_late_safe_point(void) {
@@ -322,7 +311,6 @@ static void late_prepare(Cpu *c) {
  * order: the logic frame's effects get their first time here, so they are in the same picture, and those that the HUD's step
  * makes are in the next one. */
 static void late_after_logic(Cpu *c, void (*kick)(Cpu *)) {
-#ifdef SSBU_DRAGOON
     u64 effects = ld64(ld64(LATE_EFFECTS));
     if (effects) {
         c->x[0] = effects + 0x19498; rt_call(c, 0x71039c19c0ull);   /* (its lock) */
@@ -342,10 +330,6 @@ static void late_after_logic(Cpu *c, void (*kick)(Cpu *)) {
         c->x[21] = ld64(LATE_SETUP_X21); c->x[22] = ld64(LATE_SETUP_X22);
         late_part(c, LATE_SETUP, LATE_SETUP_END);
     }
-#else
-    (void)kick;
-    late_pose(c);
-#endif
 }
 /* (hle_rb_wraps.c, before a kick) 1: kept for draw_late_run */
 int draw_late_kick(Cpu *c) {
@@ -354,7 +338,7 @@ int draw_late_kick(Cpu *c) {
     if (!first && !own && lr != 0x710374c688ull) return 0;
     if (!late_on()) return 0;
     if (first) {
-        int to_pose = late_to_pose(), next = game_fight_on() && !display_runahead();
+        int to_pose = late_to_pose(), next = game_fight_on();
         if (next != to_pose) { rb_guest_writing(G2W(LATE_ENTRY, 8), 8); st64(LATE_ENTRY, next ? LATE_NOTHING : LATE_POSE); }
         u64 effects = ld64(ld64(LATE_EFFECTS));
         late_soft = effects ? ld8(effects + EFFECTS_SOFT) : 0;
@@ -390,13 +374,11 @@ void draw_late_run(Cpu *c, u64 lr, void (*kick)(Cpu *)) {
     late_after_logic(c, kick);
     late_camera(c);
     late_prepare(c);
-#ifdef SSBU_DRAGOON
     if (late_nodes) {
         c->x[0] = late_nodes; late_nodes = 0; rt_call(c, 0x7103864cb0ull);
         c->x[0] = ld64(LATE_CAMERAS); rt_call(c, 0x7103619630ull);
         late_part(c, LATE_SCENE, LATE_SCENE_END);
     }
-#endif
     late_running = 0;
     /* (the first jobs' groups lay in the main loop's frame, in a place it has used for something else since: new ones; below
      * them room for late_hud_drawn) */
@@ -462,7 +444,7 @@ int same_pass_now(void) { return same.now || same.before; }
 void same_pass_safe_point(void) {
     if (!same_on()) return;
     u64 now = rt_now_ns();
-    same_pass_next(&same, game_fight_on() && rt_refresh_mult <= 1 && !display_runahead() && !same_pass_rests(&same, now / 1000000));
+    same_pass_next(&same, game_fight_on() && rt_refresh_mult <= 1 && !same_pass_rests(&same, now / 1000000));
     same_frame_began = now;
 }
 /* signature: 16 words, sha256 237d4d9426ba1130 */

@@ -19,9 +19,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include <stdio.h>
 
-#ifdef SSBU_DRAGOON
 #include "dragoon_run.h"
-#endif
 #include "fight_test.h"
 #include "frame_hooks.h"
 #include "game_addr.h"
@@ -95,7 +93,6 @@ static volatile LONG fight_flag;
 /* (the frame line, below: a fight has ended since its fighters were listed - the next fighter seen starts the next fight) */
 static volatile LONG fight_ended;
 int game_fight_on(void) { return (int)fight_flag; }
-int rb_ra_predicting(void);   /* (hle_rb_core.c: a run-ahead frame, thrown away at the load) */
 /* The flag as a pre-release's test data takes it (debug_perf_session.c), and only that. The controls screen's test area
  * (stage 309, "settingstage" in the game's stage table) sets the ready-go flag too, and leaving the screen does not clear
  * it: the data had a fight of minutes, to the next match or the game's end. So there the scene is remembered, and once
@@ -170,9 +167,6 @@ static void fight_flag_hook(Cpu *c, const u64 args[8], void *unused) {
     LONG on = ready_go(), was = InterlockedExchange(&fight_flag, on);
     stale_look((int)on);
     data_flag(on && !flag_stale);   /* (a pre-release's fight by fight, over too once its scene has been left; fight_flag, which the rest of the runtime reads, is the game's own) */
-    /* (only a ready-go that stays cleared ends the fight: one cleared on a predicted frame, or by a "GAME!" a rollback
-     * undoes, is set again at the next frame end and takes the end back) */
-    if (rb_ra_predicting()) return;
     if (was && !on) InterlockedExchange(&fight_ended, 1);
     else if (!was && on) InterlockedExchange(&fight_ended, 0);
 }
@@ -279,11 +273,7 @@ static void give_final(Cpu *c, u64 boma, int entry, long long f) {
 
 /* At the entry of a fighter's frame line (x0 = the agent; agent + 0x40 = its module accessor,
  * whose word + 8 has the category in its top 4 bits, 0 for a fighter). */
-/* (run-ahead, hle_rb_core.c: a predicted frame, thrown away at the load, is no fight frame: neither counted for
- * SSBU_SEQ's steps nor in the hash log, which then reads as a run without run-ahead) */
-int rb_ra_predicting(void);
 static void frame_line(Cpu *c) {
-    if (rb_ra_predicting()) return;
     u64 agent = c->x[0], boma = agent ? ld64(agent + 0x40) : 0;
     if (!boma || ld32(boma + 8) >> 28 != 0) return;
     int k = 0;
@@ -536,9 +526,7 @@ void test_fight_presented(void) {
     test_fight_frame = n;
     if (ended) fprintf(stderr, "[fight] fight off (the game's ready-go cleared) at frame %lld shown, after %lld fight frames\n", shown, end.frames);
     if (n == 1) {
-#ifdef SSBU_DRAGOON
         dragoon_profile_clear();   /* (it counts the fight, without the menus and loading) */
-#endif
         u64 block = GAME_ADDR(MATCH_BLOCK), sel = stage_choice();
         fprintf(stderr, "[fight] fight %d on (the game's ready-go) at frame %lld shown: p1 kind %d, p2 kind %d type %u cpu power %u | stage id %x, "
                 "ui_stage %llx form %u, hazards %u | rule: stock %u, item appear %u\n", ++fights, shown, (int)(i8)ld8(block + 0x588),

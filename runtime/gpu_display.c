@@ -72,7 +72,6 @@ static struct {
     int timer;            /* TIMER_* (display.h): where a fight's timer is drawn */
 } cfg = {MODE_WINDOWED, 1280, 720, 3, 1, 1, 1, PACING_CLOCK, 0, "auto", 1.0f, 1.0, RENDERER_DEFAULT, "16:9", VIEW_HYBRID, 0, TIMER_RIGHT};
 
-static int cfg_runahead;   /* display.ini's runahead (display_runahead) */
 static int cfg_frame_rate = 60;   /* display.ini's frame_rate: 60, 120 or 240 (display_frame_rate) */
 static int cfg_motion;             /* display.ini's motion: 0 off, 1 interpolate, 2 extrapolate (display_motion) */
 
@@ -397,14 +396,6 @@ static void load(void) {
 
 int display_latency(void) { load(); return cfg.latency; }
 int display_low_latency(void) { load(); return cfg.low_latency; }
-/* run-ahead's frames (display.ini; hle_rb_core.c reads it at each fight frame, SSBU_RUNAHEAD over it) */
-static volatile LONG saved_runahead = -1;
-int display_runahead(void) {
-    load();
-    int n = saved_runahead >= 0 ? (int)saved_runahead : cfg_runahead;
-    return n < 0 ? 0 : n > 3 ? 3 : n;
-}
-void display_set_runahead(int frames) { InterlockedExchange(&saved_runahead, frames < 0 ? 0 : frames > 3 ? 3 : frames); }
 /* frame_rate (display.ini, SSBU_FRAME_RATE over it; the settings menu changes it at once) */
 static volatile LONG saved_frame_rate = -1;
 int display_frame_rate(void) { load(); return saved_frame_rate > 0 ? (int)saved_frame_rate : cfg_frame_rate; }
@@ -447,9 +438,7 @@ int display_refresh_mult(void) {
 #if !defined(_WIN32) && !defined(__linux__)
     return 1;   /* (not on macOS: net_match_now() sees no networked match there) */
 #endif
-    static int runahead = -1;
-    if (runahead < 0) { const char *e = getenv("SSBU_RUNAHEAD"); runahead = e && *e ? atoi(e) > 0 : 0; }
-    if (cfg.speed != 1 || runahead) return 1;
+    if (cfg.speed != 1) return 1;
     static volatile int net_fight;   /* (a networked match seen: 60 until its fight is over, even if the match flag drops mid-fight) */
     if (net_match_now()) { net_fight = 1; return 1; }
     if (net_fight) { if (game_fight_on()) return 1; net_fight = 0; }

@@ -2084,10 +2084,9 @@ def check_dragoon():
 
 
 def with_dragoon(a):
-    """Whether to build the game with Dragoon: as asked, else as it was built last."""
-    import dragoon
-    asked = getattr(a, "dragoon", None)
-    return not MACOS and (dragoon.built_with_it(ROOT) if asked is None else asked)
+    """OpenSmash builds with Dragoon unconditionally."""
+    (void_a := a)
+    return True
 
 
 def dragoon_defaults(env=None):
@@ -2413,34 +2412,12 @@ def build(a):
             lap("compiler's files")
             if not cc.SDL3_DLL:
                 log("  (no SDL3 in deps\\SDL3: Xbox controllers and the keyboard only - setup guide's SDL3 step)")
-            import occ_build
-            log(f"  the first build takes {occ_build.first_build()}; later ones take minutes unless the compiler, its flags or "
-                "runtime/recomp.h changed; if it stops, run this again to carry on")
-            prebuilt_runtime_first(dll)
-            recomp = ([sys.executable, os.path.join("tools", "recomp.py"), "all", os.path.join("dump", "exefs"),
-                       "--out", "build", "--jobs", str(jobs), *(["--gen-jobs", str(gen_jobs)] if gen_jobs != jobs else []),
-                       *(["--game-dll"] if dll else [])],
-                      "The build failed (see above). If the PC ran out of memory, build with fewer jobs at a time: open "
-                      "OpenSmash.exe, set Compiler jobs to 4, and press Set up and build again.",
-                      {cc.LINK_FAILED: "The game compiled, but the linker could not put it together: the message above says why."})
-            if os.environ.get("SSBU_SHADERS_EARLY") == "1":   # (the installer's, before the shaders: recomp.py early_shaders)
-                if not shaders_early(gb, data_check):
-                    del os.environ["SSBU_SHADERS_EARLY"]
-                else:
-                    import glslang_lib
-                    glslang_lib.ensure(os.path.join(os.path.dirname(EXE), glslang_lib.DLL_NAME), log=log)
-            lap("shader translator")
-            log(lap.line())
-            build_with_newer(recomp, getattr(a, "accept_license", False))
-            if data_check and data_check.finish():
-                build_with_newer(recomp, getattr(a, "accept_license", False))
-            data_check = None
-    if data_check:   # (nothing was built)
-        data_check.finish()
-    if MACOS and current:
-        mac_shader_texts()
-    if LINUX and current:
-        tidy_objects(ahead)
+        if LINUX:
+            build_linux_program(jobs)
+        else:
+            import dragoon
+            for cmd in dragoon.commands(ROOT, jobs):
+                run(cmd, "The build failed (see above).")
     if not LINUX and not MACOS:
         # the Vulkan renderer's shader translator (glslang, ssbu_glslang.dll beside the program): fetched once,
         # made again when stale; without it Vulkan does not start and Direct3D 11 draws, so a failure is not fatal
@@ -2510,183 +2487,21 @@ def online_files(log):
     of.ensure(os.path.dirname(EXE), log=log)
 
 
-def build_dragoon_program(jobs, accept=False):
-    """Windows, --dragoon: the plugins as Dragoon takes them, and the runtime with Dragoon's library. No C, no compiled game."""
-    import cc
-    import dragoon
-    if not cc.SDL3_DLL:
-        log("  (no SDL3 in deps\\SDL3: Xbox controllers and the keyboard only - setup guide's SDL3 step)")
-    modules, program = dragoon.commands(ROOT, jobs)
-    log("  the modules in dump/nro, for Dragoon:")
-    run(modules, "A module could not be read (see above).")
-    log("  the program:")
-    build_with_newer((program, "The build failed (see above).", {}), accept)
-
-
-def build_linux_program(jobs, dll=False, gen_jobs=None, ahead=None, jit=False):
-    """build-linux/ssbu: the game's C generated into build/ (gen_jobs processes, else jobs), then compiled and linked
-    for Linux (dll: --game-dll). ahead: a RuntimeAhead. jit (--dragoon): no C and none of the recompiled game's steps; the
-    game's modules as Dragoon takes them, and the runtime."""
+def build_linux_program(jobs):
+    """build-linux/ssbu with Dragoon."""
     retry = (f"If the PC ran out of memory, build with fewer jobs at a time: bash install-opensmash.sh --jobs "
              f"{max(1, jobs // 2)}")
-    if jit:
-        import dragoon
-        modules, program = dragoon.commands(ROOT, jobs)
-        log("  the modules in dump/nro, for Dragoon:")
-        run(modules, "A module could not be read (see above).")
-    else:
-        import occ_build
-        log(f"  the first build takes {occ_build.first_build()}; later ones take minutes unless the compiler, its flags or "
-            "runtime/recomp.h changed; if it stops, run this again to carry on")
-        unpack_objects()
-        log("  the game's code, as C:")
-        run([sys.executable, os.path.join("tools", "recomp.py"), "all", os.path.join("dump", "exefs"), "--out", "build",
-             "--jobs", str(gen_jobs or jobs), "--generate-only"],
-            "The game's code could not be turned into C (see above). " + retry)
-    if ahead:
-        ahead.finish()
     tc = linux_toolchain()
     import isa
     vkd3d = os.path.join(tc.VKD3D_BUILD, "linux")
-    # (built again for another instruction set; and without a record, as an older version built it: with its
-    # flags, isa.LEGACY_CLANG, which are no target's today)
     if not os.path.isfile(os.path.join(vkd3d, "libvkd3d-shader.a")) or (isa.recorded(vkd3d) or (None,))[0] != tc.ISA:
         log(f"  the shader compiler (vkd3d-shader), once (for {tc.ISA}):")
         run([sys.executable, os.path.join("tools", "linux", "build_vkd3d.py"), "linux"],
             "vkd3d-shader could not be built (see above).")
-    if jit:
-        log("  the program:")
-        run(program, "The build failed (see above). " + retry)
-        return
-    log("  compiling it for Linux:")
+    log("  the program:")
     run([sys.executable, os.path.join("tools", "linux", "build_linux.py"), "--port", ROOT, "--out", "build-linux",
-         "--jobs", str(jobs), *(["--game-dll"] if dll else [])],
+         "--jobs", str(jobs)],
         "The build failed (see above). " + retry)
-
-
-def unpack_objects():
-    """Linux: the objects of the last build there again (tools/linux/objstore.py), before anything looks whether one is."""
-    linux_toolchain()   # (tools/linux on the path)
-    import objstore
-    objstore.unpack(ROOT, log=lambda line: log("  " + line))
-
-
-def tidy_objects(ahead=None):
-    """Linux, the program up to date: what a build killed while it packed or unpacked its objects left (hundreds of MB) goes now,
-    not at the next one that has something to do (tools/linux/objstore.py tidy)."""
-    if ahead:   # (it unpacked them, and may still write some)
-        ahead.finish()
-    import dragoon
-    if dragoon.built_with_it(ROOT):   # (none of the game's)
-        return
-    here = os.path.join(ROOT, "tools", "linux")
-    if here not in sys.path:
-        sys.path.insert(0, here)
-    try:
-        import objstore
-        objstore.tidy(ROOT, log=lambda line: log("  " + line))
-    except Exception as e:
-        log(f"  (disk space: {e})")
-
-
-class RuntimeAhead:
-    """macOS and Linux: the part of the build that no game file changes (the runtime and the codecs, on Linux vkd3d-shader too:
-    build_mac.py --ahead, build_linux.py --ahead) compiled while the game's files are read, which leaves most processors idle. Whatever comes of it the build is the same: what is not
-    there, or not up to date, it compiles as before. SSBU_RUNTIME_AHEAD=0: nothing ahead."""
-    def __init__(self, dll=False):
-        self.proc = None
-        if os.environ.get("SSBU_RUNTIME_AHEAD", "").strip() == "0":
-            return
-        try:
-            if LINUX:   # (now, not while it runs: an old object would take the place of the one it had just made)
-                unpack_objects()
-            script = [os.path.join("tools", "linux", "build_linux.py"), "--out", "build-linux"] if LINUX else [os.path.join("tools", "mac", "build_mac.py")]
-            self.proc = subprocess.Popen([sys.executable, *script, "--ahead", "--port", ROOT,
-                                          *(["--game-dll"] if dll else [])],
-                                         cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        except OSError:
-            return
-        atexit.register(self.stop)
-        log("  the program's own part is compiled in the background meanwhile")
-
-    def stop(self):
-        if self.proc and self.proc.poll() is None:   # (with its compilers)
-            with contextlib.suppress(OSError):
-                os.killpg(self.proc.pid, signal.SIGTERM)
-
-    def finish(self):
-        if self.proc:
-            self.proc.wait()
-
-
-def mac_writers(gen_jobs):
-    """The processes writing the game's C: a processor each with our own compiler (tools/mac/gen_mac.py), whose twenty take 2 GB
-    together (measured); as many as the memory holds of clang's (gen_jobs)."""
-    ours = platform.machine() == "arm64" and os.environ.get("SSBU_OCC", "").strip() != "0"
-    return max(gen_jobs, os.cpu_count() or 1) if ours else gen_jobs
-
-
-def mac_shader_texts():
-    """The shaders' texts (tools/mac/shader_ahead.py, which build_mac.py runs beside its link) when the program is up to date: a build
-    stopped after the link, or a full disk, left them out, and no later one would have made them. Nothing to do where they are there.
-    Never a reason to fail: without them the game makes each shader at its first draw."""
-    if os.environ.get("SSBU_SHADER_AHEAD") == "0" or not os.path.isfile(os.path.join(MODULES, "romfs.cfg")):
-        return
-    if subprocess.run([sys.executable, os.path.join("tools", "mac", "shader_ahead.py"), "--tree", ROOT, "--if-needed"], cwd=ROOT).returncode:
-        log("  the shaders were not prepared: the game makes each at its first draw, and the next setup tries again")
-
-
-def mac_shaders_made(tree=None):
-    """Every listed shader compiled for this Mac's GPU (tools/mac/shader_state.py: ssbu --warm-shaders), so that the game has them
-    all before its menu and makes none in a match. The longest step on a Mac without a fan (six and a half minutes on an M4 the first time);
-    later ones make only what is new, or all after macOS was updated; one stopped halfway goes on where it was. The same command as the
-    launcher's before Play, which finds them made then, or makes what is missing. Never a reason to fail. SSBU_SHADER_READY=0: not made."""
-    import bigdir
-    tree = tree or ROOT
-    cache = os.path.join(tree, "dump", "shadercache")
-    if os.environ.get("SSBU_SHADER_READY") == "0" or not os.path.isdir(cache) or not any(n.startswith("ahead_m") and n.endswith(".pack") for n in bigdir.listdir(cache)):
-        return
-    log("  the shaders, compiled for this Mac's graphics (the first time some minutes; if it stops, run this again to carry on):")
-    try:
-        if subprocess.run([sys.executable, os.path.join(tree, "tools", "shader_aot.py"), "--priority", "high"], cwd=tree).returncode:
-            log("  not all shaders were compiled: OpenSmash prepares the rest before the game starts")
-    except OSError as e:
-        log(f"  the shaders were not compiled: {e}")
-
-
-def build_mac_program(jobs, dll=False, gen_jobs=None, ahead=None):
-    """build-mac/OpenSmash.app: the game's C generated into build/, then compiled and linked for
-    macOS, with the Mac kept from sleeping while this runs (an idle Mac would stop the build). dll:
-    --game-dll. gen_jobs: the processes writing the C, where they are not as many as the compilers. ahead: a RuntimeAhead."""
-    import disk_room
-    rebuild = '"launchers/Build OpenSmash.command"'
-    if not os.path.isfile(os.path.join(ROOT, "launchers", "Build OpenSmash.command")):
-        rebuild = (os.path.relpath(sys.executable, ROOT) if sys.executable.startswith(ROOT + os.sep) else sys.executable) + \
-            " tools/build_game.py"
-    retry = (f"If the Mac ran out of memory, build with fewer jobs at a time: in Terminal, in this folder, run  "
-             f"{rebuild} --jobs {max(1, jobs // 2)}")
-    try:
-        subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except OSError:
-        pass
-    log("  this takes a few minutes, more on an older Mac; if it stops, run this again to carry on")
-    # (Discord's file is part of what the app's signature covers: there before build_mac.py signs, fetched meanwhile)
-    said = []
-    online = threading.Thread(target=online_files, args=(said.append,), daemon=True)
-    online.start()
-    log("  the game's code, as C and by OpenSmash's own compiler:")
-    run([sys.executable, os.path.join("tools", "mac", "gen_mac.py"), "all", os.path.join("dump", "exefs"), "--out", "build",
-         "--jobs", str(gen_jobs or jobs)],
-        "The game's code could not be turned into C (see above). " + retry)
-    if ahead:
-        ahead.finish()
-    online.join()
-    for line in said:
-        log(line)
-    log("  compiling it for macOS:")
-    run([sys.executable, os.path.join("tools", "mac", "build_mac.py"), "--port", ROOT, "--jobs", str(jobs),
-         *(["--game-dll"] if dll else [])],
-        "The build failed (see above). " + retry, {disk_room.EXIT: disk_room.FULL})
 
 
 def main():
@@ -2702,13 +2517,7 @@ def main():
     ap.add_argument("--jobs", type=int, help="how many files to compile at a time (default: by the RAM)")
     ap.add_argument("--check", action="store_true", help="only check the tools (step 1) and stop")
     ap.add_argument("--prepare-only", action="store_true", help="do every step but the build itself (9)")
-    ap.add_argument("--game-dll", action="store_true",
-                    help="link the game's modules into a library of their own beside the program, which the program "
-                         "loads at start, rather than into the program (tools/game_dll.py)")
-    if not MACOS:
-        ap.add_argument("--dragoon", action=argparse.BooleanOptionalAction, default=None,
-                        help="compile the game's code while it runs, with Dragoon, rather than ahead of time as C: no long "
-                             "build (docs/DRAGOON.md; default: as it was built last)")
+    ap.add_argument("--dragoon", action="store_true", default=True, help="build with Dragoon (default and only mode)")
     ap.add_argument("--std-plugins", action="store_true",
                     help="fetch and list the standard Skyline plugins before the build, so the game's C is written once "
                          "(the installer's way; SSBU_PLUGINS_FIRST=0 turns it off)")
@@ -2734,8 +2543,6 @@ def main():
             check_tools(fetch=False)
             log("\nThe tools are ready.")
         else:
-            if getattr(a, "dragoon", None) and a.game_dll:
-                raise Failed("--dragoon has no recompiled game, so there is nothing for --game-dll")
             build(a)
     except Failed as e:
         import disk_room

@@ -36,7 +36,6 @@ void rt_inline_hook(Cpu *c, u64 at);
 int rt_code_patches_on(void);
 int kernel_rb_switch(void);   /* (kernel.c) */
 int test_fixed_clock(u64 lr);   /* (hle_fight_test.c) */
-GuestFn hle_longjmp, hle__longjmp;
 GuestFn hle_memcpy, hle_memmove, hle_memset, hle_memcmp, hle_memchr, hle_strlen, hle_strcmp, hle_strncmp, hle_strchr, hle_strcpy;
 }
 
@@ -743,10 +742,8 @@ static void go_on(Cpu *c, const u64 back, const u64 bottom, bool original) {
             if (e.kind == DRAGOON_HOOK) { original = true; continue; }   /* (an inline hook, or what was here is gone) */
             fn = rt_lookup(pc);   /* (a new fighter's address range, or it says what is wrong) */
         }
-        /* Two that never return. If the frame they go to is in this run, no host frame is in the way. */
+        /* Unwind jump never returns. If the frame it goes to is in this run, no host frame is in the way. */
         if (fn == rt_unwind_jumpto && ld64(c->x[0] + 0xF8) < bottom) { original = true; continue; }
-        if (fn == hle_longjmp || fn == hle__longjmp)
-            if (u64 to = rt_guest_longjmp(c, bottom)) { c->pc = to; continue; }
         const u64 next = c->x[30];
         c->called = pc;
         fn(c);

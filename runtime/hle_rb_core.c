@@ -42,7 +42,6 @@ void rb_pad(u32 id, u64 *buttons, i32 *lx, i32 *ly, i32 *rx, i32 *ry, i32 *lt, i
     (void)id; (void)buttons; (void)lx; (void)ly; (void)rx; (void)ry; (void)lt; (void)rt;
 }
 int rb_pad_sampling(u64 *sampling) { (void)sampling; return 0; }
-int rb_ra_predicting(void) { return 0; }
 void rb_guest_writing(void *p, u64 n) { (void)p; (void)n; }   /* (hle_rb_state.c's state map) */
 int rb_page_cold(const void *p) { (void)p; return 0; }
 int net_match_on(void) { return 0; }
@@ -92,7 +91,6 @@ int rb_fight_counts(long long *frame, long long *rollbacks) { *frame = 0; *rollb
 #include "frame_hooks.h"
 #include "fp_mode.h"
 #include "kernel_watch.h"   /* (kernel_rb_switch) */
-#include "runahead.h"
 #include "perf_fight.h"   /* (a pre-release's fight by fight: debug_perf_session.c) */
 #include "net_backend.h"
 #include "net_results.h"   /* (the lobby's count of matches played: online_report_match) */
@@ -100,7 +98,6 @@ int rb_fight_counts(long long *frame, long long *rollbacks) { *frame = 0; *rollb
 #include "hle_rb_autodelay.h"   /* (0.6.0: the Auto input delay rule, SSBU Arena's v5) */
 
 void kernel_rb_census(const void *self, u32 *alive, u32 *waiting, u32 *sleeping, u64 *busy, u32 max, u32 *nbusy);
-void fiber_rb_census(u32 *live, u32 *running);
 
 /* ---- the log's [rb] lines, kept (2026-11-04: a "Lost player 1" box on the owner's PC came with a play.log of a later
  * start, the session's own lines overwritten). Every line this file writes to the log is also kept, the last
@@ -195,10 +192,6 @@ __attribute__((constructor)) static void rb_init(void) {
 #ifdef __APPLE__
     {   void mac_folder(void); mac_folder(); }   /* (host.c: the settings files' folder, before the first of them is read) */
 #endif
-    /* (run-ahead, display.ini's runahead = 1-3, needs the savestates, with the write watch on from the first module;
-     * SSBU_RUNAHEAD, which kernel_rb_switch reads itself, wins, 0 included) */
-    {   extern int kernel_rb_wanted; int display_runahead(void); const char *e = getenv("SSBU_RUNAHEAD");
-        if (!(e && *e) && display_runahead() > 0) kernel_rb_wanted = 1; }
     /* (rollback netplay on by default online: started with --online and a lobby or a room to play in, SSBU_RB not set,
      * online_rollback.txt not "off"; its net mode then the game's own matches, Quickplay and Local Wireless rooms:
      * SSBU_RB_NET=online's, below) */
@@ -225,7 +218,6 @@ __attribute__((constructor)) static void rb_init(void) {
         fprintf(stderr, "[rb] rollback netplay on (SSBU_RB; savestates: F7 save, F8 load)\n");
     else if (rb_by_default)
         fprintf(stderr, "[rb] rollback netplay on (started online, Online > Rollback netcode on; off or SSBU_RB=0: the game's own netcode)\n");
-    else fprintf(stderr, "[rb] savestates on for run-ahead (SSBU_RUNAHEAD or display.ini's runahead)\n");
 }
 
 /* lib::Singleton<app::FighterManager>::instance_ -> FighterManager -> its impl; +0xd2 is set while a fight
@@ -331,16 +323,12 @@ static void note_busy(u64 id) {
 static int save_comes(u32 key);   /* (both below) */
 static int net_spacing(void);
 static void early_pass(Cpu *c, int waits) {   /* (2: a look, rb_wait_point) */
-#ifdef SSBU_DRAGOON
     void rb_early_pass(int look);   /* (hle_rb_marked.h) */
     void kernel_rb_pass(void *kthread);
     void kernel_rb_passed(void *kthread);
     if (waits == 2) kernel_rb_passed(c->thread);   /* (+2: unpaired look preserves odd=running parity) */
     else kernel_rb_pass(c->thread);                /* (+1: paired entry/exit at safe_point / runahead) */
     if (waits) rb_early_pass(waits == 2);
-#else
-    (void)c; (void)waits;
-#endif
 }
 
 /* The profile of re-run frames (SSBU_RB_RING): per frame run again, k = 0 for those whose
@@ -354,14 +342,11 @@ static long long fp_n[2];
 static int fp_fast, fp_loaded;
 extern double rb_save_ms[3];
 extern double rb_save_parts[4]; extern long long rb_save_count; extern long long rb_save_gpu_pages, rb_save_gpu_overrun; extern long long rb_gdef_saves, rb_gdef_inline, rb_gdef_pages, rb_gdef_lost; extern double rb_gdef_wait_ms; extern double rb_load_parts[6]; extern long long rb_load_count;
-extern long long rb_save_away_waits, rb_save_away_refused;   /* (hle_rb_state.c: parking, GPU drain, memory, in all) */
 void profile_start_gated(double seconds);
 static void tape_clear(void);
 static void tag_restore(const char *why);
 static void net_left_send(void);
 static void net_gone_reset(void);
-static int ra_engaged;              /* (run-ahead, below: on in this fight) */
-static void ra_fight_over(void);
 static int rb_idle(void);   /* (below: nothing in this fight needs the savestates) */
 static void online_restore(void);   /* (SSBU_RB_NET=online, below) */
 static void online_fight_start(void);
@@ -408,7 +393,6 @@ static void safe_point(Cpu *c, uintptr_t sp) {
             auto_cost_fight_end();   /* (0.6.0 Auto delay v5: the fight's catch-ups -> this PC's rollback cost for the next Auto pick) */
             if (!hold) online_restore();   /* (an Online match: the game's own set-up back for its results) */
             { void rb_state_map_fight(int on); rb_state_map_fight(0); }   /* (hle_rb_state.c: the alias area writable again) */
-            ra_fight_over();   /* (before the catch-up's end below: run-ahead's hidden frame is not one) */
             if (net_mode == 2 && net_armed && !hold) net_left_send();   /* (the others stop waiting for this game's pads: v0.9) */
             /* (the other players' name tags out of this PC's list now: the game saves its list as the results come,
              * and a slot put back only after them had been saved with the friend's tag in it - gc2: 3 copies) */
@@ -458,12 +442,6 @@ static void safe_point(Cpu *c, uintptr_t sp) {
         if (g > S.gap_hi) S.gap_hi = g;
         S.gap_sum += g; S.ngap++;
     }
-    /* (run-ahead turned off mid-fight: its savestate work stops from the next frame, once its own cycle has ended) */
-    if (!S.idle && !ra_engaged && rb_idle()) {
-        void rb_state_map_fight(int on); rb_state_map_fight(0);
-        S.idle = 1;
-        fprintf(stderr, "[rb] run-ahead off: no savestate work for the rest of this fight\n");
-    }
     S.frames++;
     pr_sp_lf = ld32(0x71052c5184ull);   /* (LOGIC_FRAME, defined below) */
     ms_sample();
@@ -478,7 +456,7 @@ static void safe_point(Cpu *c, uintptr_t sp) {
     for (;;) {
         kernel_rb_census(c->thread, &alive, &waiting, &sleeping, busy, 16, &nbusy);
         waited = now_ms() - t0;
-        if (!nbusy || waited >= quiet_limit_ms || rb_fast > 0 || ra_engaged || S.idle) break;   /* (no waiting in the frames of a catch-up or of run-ahead: M1's measure only) */
+        if (!nbusy || waited >= quiet_limit_ms || rb_fast > 0 || S.idle) break;   /* (no waiting in the frames of a catch-up: M1's measure only) */
         if (!early) { early = 1; early_pass(c, save_comes(solo_live ? solo_done : pr_sp_lf)); }
         SwitchToThread();
     }
@@ -488,8 +466,7 @@ static void safe_point(Cpu *c, uintptr_t sp) {
     else { S.not_quiet++; for (u32 i = 0; i < nbusy && i < 16; i++) note_busy(busy[i]); }
     if (alive > S.alive_max) S.alive_max = alive;
     if (sleeping > S.sleeping_max) S.sleeping_max = sleeping;
-    u32 live, running;
-    fiber_rb_census(&live, &running);
+    u32 live = 0, running = 0;
     if (live < S.fib_live_lo) S.fib_live_lo = live;
     if (live > S.fib_live_hi) S.fib_live_hi = live;
     if (running > S.fib_run_max) S.fib_run_max = running;
@@ -706,8 +683,7 @@ void rb_pad(u32 id, u64 *buttons, i32 *lx, i32 *ly, i32 *rx, i32 *ry, i32 *lt, i
         if (net_mode == 2) *buttons &= ~(1ull << 10);   /* (the other players' too, as they came) */
         return;
     }
-    {   void ra_pad_read(u32 id, u64 buttons); ra_pad_read(id, *buttons); }
-    if (!tape_on || ra_engaged) return;   /* (run-ahead: every read live; a tape would hand the real frame the predicted one's read) */
+    if (!tape_on) return;
     u32 key = ld32(LOGIC_FRAME);
     if (key >= (1u << 20)) return;
     AcquireSRWLockExclusive(&tape_lock);
@@ -2139,7 +2115,6 @@ static void net_report(void) {
     if (net_saves_anchor) fprintf(stderr, "[rb] saves made only for a resync to come: %lld (SSBU_RB_RESYNC_ANCHOR)\n", net_saves_anchor);
     fprintf(stderr, "[rb] resyncs with no state in the frames hashed alike: %lld; saves refused (a thread stayed in a job): %lld\n", net_resync_impossible, net_saves_refused);
     fprintf(stderr, "[rb] resyncs given up (no frame hashed alike after them): %s; left out as too deep: %lld\n", net_resync_off ? "yes" : "no", net_resync_too_deep);
-    fprintf(stderr, "[rb] saves held up by a thread in a job: %lld waited for it, %lld not made (SSBU_RB_SAVE_HOME)\n", rb_save_away_waits, rb_save_away_refused);
     fprintf(stderr, "[rb] loads held up by a thread on another fiber: %lld went ahead after a wait, %lld refused; %lld rollbacks from an older state instead\n",
             rb_fiber_retried_ok, rb_fiber_refused, net_older);
     fprintf(stderr, "[rb] net check: %lld frames hashed again after a rollback with their pads all real, %lld of them DIFFERENT%s\n", net_again, net_again_bad,
@@ -3769,11 +3744,7 @@ static void net_step(Cpu *c, u64 frame) {
             static int anchor_left = -1;
             if (anchor_left < 0) {
                 const char *e = getenv("SSBU_RB_RERUN_ANCHOR_LEFT");
-#ifdef SSBU_DRAGOON
                 const int usual = rt_marks ? 1 : (1 << 30);
-#else
-                const int usual = 1 << 30;
-#endif
                 anchor_left = e && *e ? atoi(e) : usual;
             }
             if (key < low) { keep = 0; net_rerun_left++; }   /* (its next pad is real) */
@@ -4232,7 +4203,7 @@ void rb_wait_point(Cpu *c) {
         if (getenv("SSBU_RB_TEST_IGNORE") || getenv("SSBU_RB_TEST_REFUSE") || getenv("SSBU_RB_TEST_DROP")) on = 0;   /* (those count safe points) */
     }
     if (!on || !rb_on || !S.in_fight || !net_mode || (net_mode == 2 && !net_armed && !solo_live) || rb_fast > 0 || rb_catchup || !we_sp_ok || !net_got || net_done) return;
-    if (GetCurrentThreadId() != S.thread || c->thread != rb_main_kthread || net_resync_pending || ra_engaged) return;
+    if (GetCurrentThreadId() != S.thread || c->thread != rb_main_kthread || net_resync_pending) return;
     if (kind == 2) {
         static long long looked;
         if (looked != S.points) {   /* (the wait for the display begins) */
@@ -5779,11 +5750,7 @@ static int net_spacing(void) {
     static int every = -1;
     if (every < 0) {
         const char *e = getenv("SSBU_RB_NET_SAVE_EVERY");
-#ifdef SSBU_DRAGOON
         const int usual = rt_marks ? 1 : 2;
-#else
-        const int usual = 2;
-#endif
         every = e && !strcmp(e, "auto") ? 0 : e && atoi(e) >= 1 ? atoi(e) : usual;
         if (every > 4) every = 4;
     }
@@ -5962,11 +5929,9 @@ static void savestates(Cpu *c, u64 frame) {
                         settled, timed_out, settle_ms, nbusy ? ": a thread stayed busy" : "");
     }
     if (net_mode == 2 && !S.in_fight && (net_countdown || solo_pre())) net_pre_fight(c, frame);   /* (the GO! freeze) */
-    {   int ra_pre_point(Cpu *c, u64 frame);
-        if (!S.in_fight && ra_pre_point(c, frame)) return; }
+    {   int ring_pre_point(Cpu *c, u64 frame);
+        if (!S.in_fight && ring_pre_point(c, frame)) return; }
     if (net_mode == 2 && net_armed && !S.in_fight && !net_countdown && net_got) net_results_frame(c);   /* (the results screen; not after the controls screen's test fight: no match was set up) */
-    {   int runahead_point(Cpu *c, u64 frame);
-        if (S.in_fight && (!S.idle || ra_engaged) && runahead_point(c, frame)) return; }   /* (turned on mid-fight: from the next fight) */
     if (ring_from >= 0 && S.in_fight && S.frames >= ring_from) { ring_test(c, frame); return; }
     /* SSBU_RB_BENCH=<frame>,<count> (M3): a save at every fight frame from <frame>, <count> of them,
      * as rollback's per-frame capture would do; before a replay check's save, that save is a
@@ -6400,9 +6365,9 @@ static u64 fm_impl(void) {
 int rb_online_match_now(void) { return net_mode == 2 && net_online && online_match ? net_n : 0; }
 /* (ipc_vi.c, low_latency's hold) a fight of net mode under way - Online, a relay's or a direct link's - with no run-ahead:
  * the frames before its first safe point and after its end are left out (rb_on is fixed at boot, the hold follows this) */
-int rb_net_fight_now(void) { return net_mode == 2 && (net_armed || solo_live) && S.in_fight && !ra_engaged; }
+int rb_net_fight_now(void) { return net_mode == 2 && (net_armed || solo_live) && S.in_fight; }
 /* (gpu_vk.c, a lost device's report) The fight under way: its frame, and its rollbacks so far (-1: not a fight with rollback
- * netcode, whose count would be the last such fight's). 0: no fight, or none counted (rollback and run-ahead off). */
+ * netcode, whose count would be the last such fight's). 0: no fight, or none counted (rollback off). */
 int rb_fight_counts(long long *frame, long long *rollbacks) {
     *frame = S.frames;
     *rollbacks = rb_net_fight_now() || net_mode == 1 ? net_rollbacks : -1;   /* (1: loop mode, a test's) */
@@ -7469,7 +7434,7 @@ static void record_before_steps(Cpu *c) {
             fp = ld64(fp);
         }
         fprintf(stderr, "[rb] record build: player 1's, called from %s\n", chain);
-        if (c->x[30] == MATCH_SETUP_CALLER) { void ra_set_up(void); watchdog_note("rollback: record_before -> ra_set_up"); ra_set_up(); }   /* (run-ahead: its first save's copy in the loading) */
+        if (c->x[30] == MATCH_SETUP_CALLER) { void ring_pre_set_up(void); watchdog_note("rollback: record_before -> ring_pre_set_up"); ring_pre_set_up(); }
         if (net_mode == 2) {
             if (sd_holding && c->x[30] == MATCH_SETUP_CALLER) sd_hold_end("a new match is set up");
             if (c->x[30] == MATCH_SETUP_CALLER && (!net_online || net_match_on())) { void gfx_match_setup(void), game_fight_next(void); game_fight_next(); gfx_match_setup(); }   /* (gpu_vk.c: the shader threads stop now) */
@@ -7647,7 +7612,7 @@ __attribute__((noinline)) void rb_job_kick(Cpu *c, GuestFn *orig) {
          * began the fight with the fighters at different points of their entrances (twopc2-5)) */
         if (clock_on) rb_clock_frame(S.in_fight || (net_countdown && net_early_on()), rt_now_ns());
         savestates(c, frame);
-        if (S.in_fight && !S.idle && !ra_engaged) { void gpu_queue_round(void); gpu_queue_round(); }
+        if (S.in_fight && !S.idle) { void gpu_queue_round(void); gpu_queue_round(); }
         /* (after a load this runs in the save's frame: the statics, not the locals of then, are now's) */
         double out = now_ms();
         if (fp_fast && !fp_loaded) {
@@ -7662,373 +7627,40 @@ __attribute__((noinline)) void rb_job_kick(Cpu *c, GuestFn *orig) {
     }
 }
 
-/* ---- Run-ahead (local play) ------------------------------------------------------------------
- * SSBU_RUNAHEAD=<n> (0-3), or display.ini's runahead (the settings menu's Display page: off, 1, 2):
- * in a fight, each frame shown runs n frames ahead of the game's own pipeline (runahead.h has the
- * schedule): a real frame hidden, a save, n - 1 frames predicted on the controls held now, the frame
- * shown, a load back to the save. 1 predicts nothing (the picture shown is the real logic frame's, one
- * frame sooner); 2 shows one logic frame ahead. Only in fights (the fighter manager's ready-go flag, as
- * ssbu-recomp's ra_fight_on), never with the net mode, the ring, the replay check, the save benchmark
- * or the auto test (they own the savestates); every pad is read live then (no tape). The hidden frames
- * run as a catch-up's (rb_fast: not shown, not paced; with rb_fast 1, so no presentation work is left
- * out: the camera and the HUD go on in the real frames); the sound queued in the frames thrown away
- * is mixed over after the load (ipc_audio.c's splice, SSBU_RB_AUDIO_SPLICE). A load refused leaves the predicted
- * frames as the real ones (counted); a save refused makes that frame a normal one.
- * SSBU_RA_TRACE=<file> (tests, with or without run-ahead): per fight safe point, "R <logic frame> <fight
- * hash> <player 1's status> <motion>" for a real state, "S <frame shown> <logic frame> <hash> <status>
- * <motion>" for the state the next frame shown draws, and "P <frame shown> <logic frame> <buttons>"
- * when player 1's buttons change (tools/runahead_trace.py reads them: the delay from a press to its
- * picture, and the real frames against a run without run-ahead). Its fight hash costs some 5 ms.
- * The "[rb] run-ahead" lines, every 10 s of frames shown, time each part; SSBU_RA_STATS=1 times the frames shown
- * without run-ahead too. At normal speed a fight whose frames shown come more than 18.5 ms apart for 2 s goes on
- * without run-ahead (SSBU_RA_KEEP=1: kept on). */
-static RaSched ra;
-static FILE *ra_tf;
-static long long ra_shown, ra_seg_host;   /* frames shown in fights; the frame shown the segment running now belongs to */
-static double ra_t_start, ra_t_save0, ra_t_save1, ra_t_load0;
-static double ra_ms[5], ra_ms_max[5]; static long long ra_ms_n;   /* real frame, save, the frames after, load; [4] the time between frames shown */
-static double ra_shown_t; static long long ra_gaps, ra_gaps_late;
-static int ra_slow;   /* (this fight: too slow with run-ahead, off) */
-static long long ra_ended_ahead;
-static long long ra_unshown; static double ra_show_wait_ms;   /* (loads with the frame shown's picture still queued; time waited for it) */
-static u64 ra_last_buttons = ~0ull;
-
-static int ra_frames(void) {
-    static int env = -2;
-    if (env == -2) { const char *e = getenv("SSBU_RUNAHEAD"); env = e && *e ? atoi(e) : -1; }
-    int display_runahead(void);
-    int n = env >= 0 ? env : display_runahead();
-    return n < 0 ? 0 : n > 3 ? 3 : n;
-}
-int rb_ra_predicting(void) { return rb_on && ra_predicting(&ra); }
-
-static void ra_trace(Cpu *c, char kind, u32 key) {
-    if (!ra_tf) return;
-    static FFrame f;
-    static long long at = -1;
-    if (at != S.points) { fight_frame(c, &f); at = S.points; }   /* (R and S of one safe point: one hash) */
-    int i = 0;
-    while (i < (int)f.n && f.f[i].entry != 0) i++;
-    if (i == (int)f.n) i = 0;
-    int st = f.n ? f.f[i].st : -1;
-    u64 mot = f.n ? f.f[i].mot : 0;
-    if (kind == 'S') fprintf(ra_tf, "S %lld %u %016llx %d %llx\n", ra_shown, key, (unsigned long long)f.h, st, (unsigned long long)mot);
-    else fprintf(ra_tf, "R %u %016llx %d %llx\n", key, (unsigned long long)f.h, st, (unsigned long long)mot);
-}
-/* (rb_pad: player 1's reads, live; only the real frames' count) */
-void ra_pad_read(u32 id, u64 buttons) {
-    if (!ra_tf || id != 0 || ra_predicting(&ra) || buttons == ra_last_buttons) return;
-    ra_last_buttons = buttons;
-    fprintf(ra_tf, "P %lld %u %llx\n", ra_seg_host, ld32(LOGIC_FRAME), (unsigned long long)buttons);
-}
-
-static long long ra_jobs_waits, ra_jobs_late;
-static double ra_jobs_wait_ms, ra_jobs_wait_max;   /* (run-ahead's saves and the task workers' jobs: below) */
-static void ra_report(const char *why);
-/* the next segment hidden or shown */
-static void ra_next(Cpu *c, u32 key, int hide) {
-    extern volatile int gpu_hide_fast;
-    static int draw_hidden = -1;
-    if (draw_hidden < 0) { const char *e = getenv("SSBU_RA_DRAW_HIDDEN"); draw_hidden = e && *e == '1'; }
-    gpu_hide_fast = hide && !draw_hidden;
-    InterlockedExchange(&rb_fast, hide ? 1 : 0);
-    ra_seg_host = ra_shown;
-    if (!hide) {
-        ra_trace(c, 'S', key); ra_shown++;
-        double t = now_ms();
-        if (ra_shown_t && (ra.phase != RA_IDLE || !ra.n)) { double g = t - ra_shown_t; ra_ms[4] += g; if (g > ra_ms_max[4]) ra_ms_max[4] = g; ra_gaps++; ra_gaps_late += g > 20; }
-        ra_shown_t = t;
-        /* (too slow for 60 frames a second: run-ahead off for the rest of this fight, rather than the game at half speed.
-         * At normal speed only; SSBU_RA_KEEP=1 keeps it on, to measure) */
-        static int keep = -1; static double win_t0; static long long win_n;
-        if (keep < 0) { const char *e = getenv("SSBU_RA_KEEP"); double display_speed(void); keep = (e && *e == '1') || display_speed() != 1; }
-        if (!keep && ra.phase != RA_IDLE && !ra_slow) {
-            if (!win_n++) win_t0 = t;
-            else if (win_n > 120) {
-                double mean = (t - win_t0) / (double)(win_n - 1);
-                if (mean > 18.5) {
-                    ra_slow = 1;
-                    fprintf(stderr, "[rb] run-ahead: a frame shown every %.1f ms over the last 2 s, too slow for 60 a second: off for the rest of this fight\n", mean);
-                }
-                win_n = 0;
-            }
-        }
-        if (ra_gaps && ra_gaps % 600 == 0) ra_report("10 s");
-    }
-}
-
-extern double rb_load_parts[6]; extern long long rb_load_count;   /* (hle_rb_state.c) */
-extern long long rb_save_away_waits, rb_save_away_refused;
-static void ra_report(const char *why) {
-    if (!ra_ms_n && !ra_gaps && !ra.paused && !ra.save_failed && !ra.load_refused) return;
-    double n = ra_ms_n ? (double)ra_ms_n : 1;
-    {   /* the save's and the load's parts since the last line */
-        static double sp[4], lp[6]; static long long sn, ln;
-        double ds = rb_save_count - sn ? (double)(rb_save_count - sn) : 1, dl = rb_load_count - ln ? (double)(rb_load_count - ln) : 1;
-        fprintf(stderr, "[rb] run-ahead: a save's parts: hold %.2f ms, GPU drain %.2f, memory %.2f, the rest %.2f; a load's: hold %.2f, check and stacks %.2f, "
-                "GPU drain %.2f, memory %.2f, host state %.2f, the rest %.2f (means)\n",
-                (rb_save_parts[0] - sp[0]) / ds, (rb_save_parts[1] - sp[1]) / ds, (rb_save_parts[2] - sp[2]) / ds,
-                (rb_save_parts[3] - sp[3] - (rb_save_parts[0] - sp[0]) - (rb_save_parts[1] - sp[1]) - (rb_save_parts[2] - sp[2])) / ds,
-                (rb_load_parts[0] - lp[0]) / dl, (rb_load_parts[1] - lp[1]) / dl, (rb_load_parts[2] - lp[2]) / dl, (rb_load_parts[3] - lp[3]) / dl,
-                (rb_load_parts[4] - lp[4]) / dl, (rb_load_parts[5] - lp[5] - (rb_load_parts[0] - lp[0]) - (rb_load_parts[1] - lp[1]) - (rb_load_parts[2] - lp[2])
-                                                   - (rb_load_parts[3] - lp[3]) - (rb_load_parts[4] - lp[4])) / dl);
-        memcpy(sp, rb_save_parts, sizeof sp); memcpy(lp, rb_load_parts, sizeof lp); sn = rb_save_count; ln = rb_load_count;
-    }
-    {
-        extern double gpu_q_busy_ms[2]; extern long long gpu_q_jobs[2];
-        static double gb[2]; static long long gj[2];
-        double fr = ra_gaps ? (double)ra_gaps : 1;
-        fprintf(stderr, "[rb] run-ahead: the GPU thread per frame shown: %.2f ms in %.1f submissions of hidden frames, %.2f ms in %.1f of shown ones\n",
-                (gpu_q_busy_ms[1] - gb[1]) / fr, (gpu_q_jobs[1] - gj[1]) / fr, (gpu_q_busy_ms[0] - gb[0]) / fr, (gpu_q_jobs[0] - gj[0]) / fr);
-        memcpy(gb, gpu_q_busy_ms, sizeof gb); memcpy(gj, gpu_q_jobs, sizeof gj);
-        extern double watch_prof_ms[2][2]; extern long long watch_prof_n[2][3];
-        static double wm[2][2]; static long long wn[2][3];
-        for (int w = 0; w < 2; w++)
-            fprintf(stderr, "[rb] run-ahead: the write watch per frame shown, %s: asked %.1f times in %.2f ms, reset %.1f times in %.2f ms (%.0f pages)\n", w ? "the savestates" : "the renderer",
-                    (watch_prof_n[w][0] - wn[w][0]) / fr, (watch_prof_ms[w][0] - wm[w][0]) / fr, (watch_prof_n[w][1] - wn[w][1]) / fr, (watch_prof_ms[w][1] - wm[w][1]) / fr, (watch_prof_n[w][2] - wn[w][2]) / fr);
-        memcpy(wm, watch_prof_ms, sizeof wm); memcpy(wn, watch_prof_n, sizeof wn);
-    }
-    fprintf(stderr, "[rb] run-ahead %d (%s): %lld frames shown ahead; per frame: the real frame %.2f ms (max %.1f), save %.2f (max %.1f), "
-            "the frames after %.2f (max %.1f), load %.2f (max %.1f); a frame shown every %.2f ms (max %.1f, %lld over 20 ms); "
-            "%lld paused frames, %lld saves and %lld loads refused (%lld saves waited for a job, %lld of them in vain), %lld fights ended ahead\n",
-            ra.n, why, ra.cycles, ra_ms[0] / n, ra_ms_max[0], ra_ms[1] / n, ra_ms_max[1], ra_ms[2] / n, ra_ms_max[2], ra_ms[3] / n, ra_ms_max[3],
-            ra_gaps ? ra_ms[4] / (double)ra_gaps : 0, ra_ms_max[4], ra_gaps_late, ra.paused, ra.save_failed, ra.load_refused, rb_save_away_waits, rb_save_away_refused, ra_ended_ahead);
-    {   extern long long rb_save_gate_refused;
-        fprintf(stderr, "[rb] run-ahead: the saves waited for the task workers' jobs %lld times, %.2f ms on average (max %.1f), %lld still busy at the limit; %lld saves refused for them\n",
-                ra_jobs_waits, ra_jobs_waits ? ra_jobs_wait_ms / (double)ra_jobs_waits : 0.0, ra_jobs_wait_max, ra_jobs_late, rb_save_gate_refused);
-        ra_jobs_waits = ra_jobs_late = 0; ra_jobs_wait_ms = ra_jobs_wait_max = 0; }
-    fprintf(stderr, "[rb] run-ahead: %lld of %lld loads came before the frame shown's picture was taken (never shown); %.2f ms waited for it per load\n",
-            ra_unshown, ra_ms_n, ra_ms_n ? ra_show_wait_ms / (double)ra_ms_n : 0.0);
-    ra_unshown = 0; ra_show_wait_ms = 0;
-    memset(ra_ms, 0, sizeof ra_ms); memset(ra_ms_max, 0, sizeof ra_ms_max); ra_ms_n = 0; ra_gaps = ra_gaps_late = 0;
-}
-static void ra_add(int k, double ms) { ra_ms[k] += ms; if (ms > ra_ms_max[k]) ra_ms_max[k] = ms; }
-
-static void ra_fight_over(void) {
-    if (ra.phase == RA_AHEAD) ra_ended_ahead++;   /* (the predicted frames stay: the fight is over) */
-    if (ra.phase != RA_IDLE) InterlockedExchange(&rb_fast, 0);
-    { extern volatile int gpu_hide_fast; gpu_hide_fast = 0; }
-    ra_stop(&ra);
-    ra_shown_t = 0; ra_slow = 0;
-    if (ra_engaged) ra_report("the fight is over");
-    ra_engaged = 0;
-    if (ra_tf) fflush(ra_tf);
-}
-
-/* (savestates, at a fight's safe point) 1: run-ahead (or its trace) has this safe point. */
-static int ra_blocked(void) { return net_mode || ring_from >= 0 || ver_at >= 0 || bench_from >= 0 || auto_at >= 0; }
-/* Nothing in this fight needs the savestates: run-ahead off (the settings menu's, read each time), no net mode, no test
- * mode, and SSBU_RB not asked for by hand (F7/F8 saves, the research switches). Unknown net mode (-1): not idle.
- * Run-ahead switched off as too slow (ra_slow) counts as off. */
+/* Nothing in this fight needs the savestates: no net mode, no test mode, and SSBU_RB not asked for by hand. */
 static int rb_idle(void) {
     static int by_hand = -1;
     if (by_hand < 0) { const char *e = getenv("SSBU_RB"); by_hand = e && *e && *e != '0'; }
-    return net_mode == 0 && !by_hand && !ra_blocked() && (ra_frames() == 0 || ra_slow);   /* (ra_slow: off as too slow, this fight) */
+    return net_mode == 0 && !by_hand && ring_from < 0 && ver_at < 0 && bench_from < 0 && auto_at < 0;
 }
 
-/* The fight's first save copied all of memory (2 GB, about a second) at GO!, as the net mode's did (its "GO! freeze",
- * net_pre_fight): here too that copy is taken at the match set-up, in the loading screen, and kept current every
- * RA_PRE_EVERY frames through the loading, the entrances and the countdown (each refresh waiting 4 ms at most for the
- * threads, else left out), every state let go after; the save at GO! then copies a few frames' changes. */
-#define RA_PRE_EVERY 4
-static int ra_pre;
-static long long ra_pre_frames, ra_pre_ok, ra_pre_skipped;
-/* (the ring test, SSBU_RB_RING, offline: the same copy at the set-up, so that its first save at <frame> is a fight
- * save as a match's is, not the whole 2 GB copy - 376-538 ms in its logs, a freeze no match has) */
-static int ra_jobs_on(void);   /* (below) */
-void ra_set_up(void) {
-    if (net_mode < 0) return;
-    if (ring_from >= 0 ? net_mode != 0 : (ra_blocked() || !ra_frames())) return;
-    ra_pre = 1; ra_pre_frames = 0;
-    ra_jobs_on();   /* (its hooks placed in the loading screen, not at the first fight frame) */
+/* (the ring test, SSBU_RB_RING, offline: take the initial whole-memory shadow copy at match set-up so the first
+ * fight save is a normal fight save, not a ~380 ms full copy) */
+#define RING_PRE_EVERY 4
+static int ring_pre;
+static long long ring_pre_frames, ring_pre_ok, ring_pre_skipped;
+void ring_pre_set_up(void) {
+    if (net_mode != 0 || ring_from < 0) return;
+    ring_pre = 1; ring_pre_frames = 0; ring_pre_ok = ring_pre_skipped = 0;
     sm_pre_reset();
 }
 extern double rb_park_quick_ms;   /* (hle_rb_state.c) */
-int ra_pre_point(Cpu *c, u64 frame) {
-    if (!ra_pre) return 0;
-    if (ra_pre_frames > 1800) { ra_pre = 0; return 0; }   /* (a set-up left without a fight, or a long loading: 30 s, then no more) */
+int ring_pre_point(Cpu *c, u64 frame) {
+    if (!ring_pre) return 0;
+    if (ring_pre_frames > 1800) { ring_pre = 0; return 0; }
     void rb_ring_drop(void);
-    sm_pre_step(ra_pre_frames + 1);   /* (the GO! hitch: the state map on in the entrances) */
-    if (ra_pre_frames++ % RA_PRE_EVERY) return 1;
+    sm_pre_step(ring_pre_frames + 1);
+    if (ring_pre_frames++ % RING_PRE_EVERY) return 1;
     double t0 = now_ms();
-    if (ra_pre_frames > 1) rb_park_quick_ms = 4;
+    if (ring_pre_frames > 1) rb_park_quick_ms = 4;
     rb_quiet(1);
     rb_save_tag = 0xFFFFFFFFu;
     int saved = rb_save(c, frame);
     rb_park_quick_ms = 0;
-    if (saved == 1) { rb_ring_drop(); ra_pre_ok++; } else ra_pre_skipped++;
-    if (ra_pre_frames == 1)
-        fprintf(stderr, "[rb] run-ahead, before the fight: the whole copy at the set-up %s in %.0f ms\n", saved == 1 ? "taken" : "NOT taken (the threads didn't stop)", now_ms() - t0);
-    return 1;
-}
-
-/* ---- (2026-11-24) run-ahead's save waits for the task workers' jobs ----------------------------------------------
- * The safe point comes right after the main loop kicks the task workers (rb_job_kick): the render jobs of the frame
- * just prepared are queued then (the queue: +0x68, 0x28 a batch, the count at +0x1468; a worker takes one with
- * main+0x3816350 and runs it in main+0x3816730, each job's vtable +0x10, then destroys it). The jobs and their batches
- * live in the graphics module's buffers, which the state map leaves out of the states (hle_rb_map.c, site
- * 0x7103816ef4). Run-ahead saved at once (the net mode waits up to 4 ms for the threads there, run-ahead did not),
- * so its state had the batch queued or in a worker's hands; the shown frame S then ran those jobs and destroyed them
- * in memory no load puts back, and after the load the workers took the same batch again: a destroyed job's vtable,
- * the game's pure-virtual handler, std::terminate, svcBreak (about every other run-ahead fight, 0.1 ms after a load).
- * So the save waits (SSBU_RA_JOBS_MS, default 8) for no batch queued and none being run, and checks it again with
- * every thread held (rb_save_gate); otherwise the save is refused and the frame is a normal one. SSBU_RA_JOBS=0: off. */
-#define RA_QUEUES 8
-static volatile u64 ra_queues[RA_QUEUES];
-static volatile LONG ra_jobs_running, ra_jobs_gen;
-static __declspec(thread) LONG ra_jobs_mine;   /* (this worker's batch: the generation it was taken in, 0: none) */
-static GuestFn *ra_take_orig, *ra_run_orig;
-static void ra_take_hook(Cpu *c) {   /* main+0x3816350(out, queue): out+0x20 = 1 when a batch was taken */
-    u64 out = c->x[0], q = c->x[1];
-    for (int i = 0; i < RA_QUEUES; i++) {
-        if (ra_queues[i] == q) break;
-        if (!ra_queues[i] && InterlockedCompareExchange64((volatile LONG64 *)&ra_queues[i], (LONG64)q, 0) == 0) break;
-        if (ra_queues[i] == q) break;
-    }
-    ra_take_orig(c);
-    /* (a batch noted in a generation before the last load counts as none: the load put this worker back to before it,
-     * but not this thread's own variable - left as it was, the batch taken now would go uncounted) */
-    if (ld32(out + 0x20) == 1 && ra_jobs_mine != ra_jobs_gen + 1) { ra_jobs_mine = ra_jobs_gen + 1; InterlockedIncrement(&ra_jobs_running); }
-}
-static void ra_run_hook(Cpu *c) {    /* main+0x3816730: one batch (or the wait for one) */
-    ra_run_orig(c);
-    if (ra_jobs_mine) { if (ra_jobs_mine == ra_jobs_gen + 1) InterlockedDecrement(&ra_jobs_running); ra_jobs_mine = 0; }
-}
-static int ra_jobs_idle(void) {
-    if (ra_jobs_running > 0) return 0;
-    for (int i = 0; i < RA_QUEUES && ra_queues[i]; i++) if (ld64(ra_queues[i] + 0x1468)) return 0;
-    return 1;
-}
-static int ra_jobs_on(void) {
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("SSBU_RA_JOBS");
-        on = !(e && *e == '0');
-        if (on) {
-            u64 a = rt_hook_function(0x7103816350ull, rt_native(ra_take_hook, "run-ahead: a task worker takes a batch"));
-            if (a) ra_take_orig = rt_lookup(a);
-            u64 b = a ? rt_hook_function(0x7103816730ull, rt_native(ra_run_hook, "run-ahead: a task worker's batch")) : 0;
-            if (b) ra_run_orig = rt_lookup(b);
-            on = a && b;
-            fprintf(stderr, "[rb] run-ahead: the saves wait for the task workers' jobs%s\n", on ? "" : ": NOT HOOKED, saves as before");
-        } else fprintf(stderr, "[rb] run-ahead: SSBU_RA_JOBS=0: the saves do not wait for the task workers' jobs\n");
-    }
-    return on;
-}
-/* (a load came back to a save made with no batch queued or run: every worker is idle there; what ran since is forgotten) */
-static void ra_jobs_loaded(void) { InterlockedIncrement(&ra_jobs_gen); InterlockedExchange(&ra_jobs_running, 0); }
-
-/* (diagnostic, 2026-11-24) The game's pure-virtual handler (main+0x37f4780: 752 vtable slots, std::terminate): where it
- * was called from and on what, said before the game stops. The task worker's job batch (main+0x3816730's x26..x27). */
-static GuestFn *pv_orig;
-static double ra_load_end_ms;
-static void pv_hook(Cpu *c) {
-    u64 o = c->x[0], b = c->x[26], e = c->x[27];
-    fprintf(stderr, "[rb] PURE VIRTUAL call from %#llx: object %#llx (vtable %#llx); x19 %#llx x20 %#llx x25 %#llx batch %#llx..%#llx; "
-            "run-ahead phase %d, %lld frames shown ahead, %.1f ms after the last load; task workers' batches running %ld\n", c->x[30], o, o ? ld64(o) : 0,
-            c->x[19], c->x[20], c->x[25], b, e, ra.phase, ra.cycles, ra_load_end_ms ? now_ms() - ra_load_end_ms : -1.0, (long)ra_jobs_running);
-    int rb_left_out(u64 g);
-    fprintf(stderr, "[rb]   object's page %s, batch's page %s of the states\n", rb_left_out(o & ~0xFFFull) ? "LEFT OUT" : "in", rb_left_out(b & ~0xFFFull) ? "LEFT OUT" : "in");
-    fflush(stderr);
-    pv_orig(c);
-}
-
-int runahead_point(Cpu *c, u64 frame) {
-    static int blocked = -1;
-    if (ra_pre) {
-        fprintf(stderr, "[rb] run-ahead, before the fight: the copy refreshed %lld times in %lld frames, %lld left out (threads busy)\n", ra_pre_ok, ra_pre_frames, ra_pre_skipped);
-        ra_pre = 0; ra_pre_ok = ra_pre_skipped = 0;
-    }
-    if (blocked < 0) {
-        blocked = ra_blocked();
-        const char *t = getenv("SSBU_RA_TRACE");
-        if (t && *t && !blocked) { ra_tf = fopen(t, "w"); if (!ra_tf) fprintf(stderr, "[rb] SSBU_RA_TRACE: cannot write %s\n", t); }
-        if (ra_frames() || ra_tf)
-            fprintf(stderr, "[rb] run-ahead: %d frame(s)%s%s\n", ra_frames(), blocked ? ": OFF, another test mode has the savestates" : "",
-                    ra_tf ? "; the trace (SSBU_RA_TRACE) on" : "");
-    }
-    if (blocked) return 0;
-    ra.n = ra_slow ? 0 : ra_frames();
-    static int stats = -1;   /* (SSBU_RA_STATS=1: the frames shown timed without run-ahead too, to compare) */
-    if (stats < 0) { const char *e = getenv("SSBU_RA_STATS"); stats = e && *e == '1'; }
-    if (!ra.n && ra.phase == RA_IDLE && !ra_tf && !stats) {
-        if (ra_engaged) { ra_report("off"); ra_engaged = 0; }
-        return 0;
-    }
-    if (!ra_engaged) {
-        ra_engaged = 1;
-        if (!pv_orig) { u64 o = rt_hook_function(0x71037f4780ull, rt_native(pv_hook, "pure virtual (diagnostic)")); if (o) pv_orig = rt_lookup(o); fprintf(stderr, "[rb] pure-virtual handler %s\n", o ? "watched" : "NOT watched"); }
-        static int quiet;
-        if (!quiet++) rb_quiet(1);   /* (a save and a load a frame: their lines only when slow) */
-    }
-    u32 key = ld32(LOGIC_FRAME);
-    int hide = 0, act = ra_point(&ra, key, &hide);
-    if (act == RA_SAVE) {
-        ra_trace(c, 'R', key);
-        extern int (*rb_save_gate)(void);
-        int jobs = ra_jobs_on();
-        if (jobs && !ra_jobs_idle()) {   /* (R's render jobs: let the workers finish them first) */
-            static double limit = -1;
-            if (limit < 0) { const char *e = getenv("SSBU_RA_JOBS_MS"); limit = e && *e ? atof(e) : 8; }
-            double tw = now_ms(), w;
-            early_pass(c, 1);
-            while (!ra_jobs_idle() && now_ms() - tw < limit) SwitchToThread();
-            early_pass(c, 0);
-            w = now_ms() - tw;
-            ra_jobs_waits++; ra_jobs_wait_ms += w;
-            if (w > ra_jobs_wait_max) ra_jobs_wait_max = w;
-            if (!ra_jobs_idle()) ra_jobs_late++;
-        }
-        ra_t_save0 = now_ms();
-        rb_save_tag = key;
-        extern int rb_save_home_only;
-        rb_save_home_only = 1;
-        if (jobs) rb_save_gate = ra_jobs_idle;
-        int r = rb_save(c, frame);
-        rb_save_home_only = 0;
-        rb_save_gate = NULL;
-        if (r == 2) {   /* a load came back here: the real game, at the logic frame after R's */
-            logic_frame_loaded();
-            double t = now_ms();
-            ra_add(3, t - ra_t_load0);
-            ra_ms_n++;
-            ra_loaded(&ra, ld32(LOGIC_FRAME), &hide);
-            ra_jobs_loaded();
-            ra_load_end_ms = t;
-            ra_t_start = t;
-            ra_next(c, ld32(LOGIC_FRAME), hide);
-            return 1;
-        }
-        if (r == 1) { ra_t_save1 = now_ms(); ra_add(0, ra_t_save0 - ra_t_start); ra_add(1, ra_t_save1 - ra_t_save0); }
-        ra_saved(&ra, r == 1, &hide);
-        if (r != 1 && (ra.save_failed <= 5 || ra.save_failed % 600 == 0))
-            fprintf(stderr, "[rb] run-ahead: save refused at logic frame %u (%lld so far): a normal frame\n", key, ra.save_failed);
-    } else if (act == RA_LOAD) {
-        {   /* (the frame shown's picture still queued at the load: the load gives its slot back to the game and it is
-             * never shown, and with no picture shown the game's loop ran unpaced - a cycle every ~11 ms, a present every
-             * 33 ms, the game at half speed (600 of 600 loads, 2026-11-24). So the load waits up to SSBU_RA_SHOW_WAIT ms
-             * (default 20; 0: no wait) for the vsync thread to take it first: a frame shown every 16.7 ms, present gaps
-             * over 25 ms 1274 -> 16 in 1800 frames, press -> present 31.9 -> 26.4 ms against no run-ahead with low_latency
-             * off (with low_latency on, 23.3 without run-ahead and 26.7 with: the two do not add up yet)) */
-            int vi_ra_before_load(int wait_ms, double *waited_ms);
-            static int show_wait = -1;
-            if (show_wait < 0) { const char *e = getenv("SSBU_RA_SHOW_WAIT"); show_wait = e && *e ? atoi(e) : 20; }
-            double w = 0;
-            if (vi_ra_before_load(show_wait, &w)) ra_unshown++;
-            ra_show_wait_ms += w;
-        }
-        ra_t_load0 = now_ms();
-        ra_add(2, ra_t_load0 - ra_t_save1);
-        rb_load(c, frame);   /* (returns only if refused) */
-        ra_refused(&ra, &hide);
-        if (ra.load_refused <= 5 || ra.load_refused % 600 == 0)
-            fprintf(stderr, "[rb] run-ahead: load refused at logic frame %u (%lld so far): the predicted frames stay\n", key, ra.load_refused);
-    } else if (ra.phase != RA_AHEAD) {
-        ra_trace(c, 'R', key);   /* (a normal frame's state, or R's start: real) */
-        if (ra.phase == RA_REAL) ra_t_start = now_ms();
-    }
-    if (act != RA_LOAD) { u32 fiber_rb_sweep_states(u32 most); fiber_rb_sweep_states(2); }   /* (hle_fiber.c: a load a frame leaves stacks behind here too) */
-    ra_next(c, key, hide);
+    if (saved == 1) { rb_ring_drop(); ring_pre_ok++; } else ring_pre_skipped++;
+    if (ring_pre_frames == 1)
+        fprintf(stderr, "[rb] ring test, before the fight: the whole copy at the set-up %s in %.0f ms\n",
+                saved == 1 ? "taken" : "NOT taken (the threads didn't stop)", now_ms() - t0);
     return 1;
 }
 

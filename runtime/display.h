@@ -55,8 +55,6 @@ int display_low_latency(void);          /* low_latency: the game released late i
 void display_before_present(void);       /* (the renderers, before each present: the loading animation stops at the first) */
 void display_frame_unshown(void);        /* (a renderer's frame with no window to show it in: SSBU_LOADING_ANIM_STOP) */
 void display_loading_note(const char *note);   /* (the text beside the loading animation, e.g. "Shaders 40%"; NULL: none) */
-int display_runahead(void);             /* runahead: frames run ahead in fights (hle_rb_core.c), 0 off */
-void display_set_runahead(int frames);  /* (the settings menu: from now on) */
 Pacing display_pacing(void);
 /* (rollback's time sync, hle_rb_core.c) the game ahead of the other player runs this many ms slower: clock and vrr pacing
  * add it to the next refreshes' schedule (a frame a little later, no refresh left out); display pacing, held to the

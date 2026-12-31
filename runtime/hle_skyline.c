@@ -48,12 +48,8 @@ HLE(getRegionAddress) {
     c->x[0] = addr;
 }
 
-#ifdef SSBU_DRAGOON   /* (docs/DRAGOON.md: hooks and code writes work at once, so nothing is noted for a next build) */
 #include "dragoon_run.h"
 #define NO_BUILD 1
-#else
-#define NO_BUILD 0
-#endif
 
 /* Every hook target, "<module> <offset>" a line in <data dir>/../skyline/hooks.txt: the next build
  * makes the ones the game also calls directly reach their hooks too (tools/recomp.py hookable). */
@@ -180,16 +176,12 @@ static void add_inline_hook(u64 at, u64 callback, InlineNative *native, u64 arg)
         LOG("inline hook table full (%u): the hook at %s is DROPPED", inline_n, rt_describe(at, a, sizeof a));
     }
     note_inline_point(at);
-#ifdef SSBU_DRAGOON
     dragoon_inline(at);
-#endif
 }
 
 /* fn(c, arg) before the instruction at `at`, from the runtime's own code. It runs no guest code, and may change c->pc: the
  * guest then goes on there. Only with Dragoon: recompiled code has the call only where the build put it. */
-#ifdef SSBU_DRAGOON
 void rt_inline_native(u64 at, void (*fn)(Cpu *c, u64 arg), u64 arg) { add_inline_hook(at, 0, fn, arg); }
-#endif
 
 /* Whether this build of the game runs an inline hook at `at`: the module's list of the points its C was written
  * with (build/<module>/inline_hooks.txt, tools/recomp.py). 1 also when there is no list to say (another way of
@@ -502,9 +494,7 @@ HLE(sky_memcpy) {
     LOG("sky_memcpy %#llx bytes to %s", (unsigned long long)c->x[2], rt_describe(to, a, sizeof a));
     if (!NO_BUILD) note_code_patch(to, c->x[1], c->x[2], c->x[30]);
     memcpy(G2W(to, c->x[2]), G2H(c->x[1]), c->x[2]);
-#ifdef SSBU_DRAGOON
     if (c->x[2]) dragoon_changed(to, c->x[2]);
-#endif
     c->x[0] = 0;
 }
 

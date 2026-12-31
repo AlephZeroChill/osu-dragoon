@@ -387,7 +387,7 @@ static void double_refresh(void) {   /* (vsync thread, at a refresh, before its 
     extern volatile LONG rt_refresh_mult;   /* (kernel.c) */
     if (!double_on()) return;
     u64 now = GetTickCount64();
-    int on = game_fight_on() && now >= double_rest_until && rt_refresh_mult <= 1 && !display_runahead();
+    int on = game_fight_on() && now >= double_rest_until && rt_refresh_mult <= 1;
     if (!on) {
         if (double_now) { double_now = 0; WakeAllConditionVariable(&queue.freed); }
         double_prev_late = 0;
@@ -725,14 +725,13 @@ static int ll_hold_on(void) {
     }
     int rb_net_fight_now(void), game_fight_on(void);   /* (hle_rb_core.c, hle_fight_test.c) */
     int in_net = rb_net_fight_now();
-    int now = v && !display_runahead() && (!rb_on || (in_net ? net : game_fight_on()));
+    int now = v && (!rb_on || (in_net ? net : game_fight_on()));
     if (now != said) {   /* (said at the first refresh, and at each change: a fight's start and end) */
         said = now;
         fprintf(stderr, "[display] low_latency: %s\n", now ? (rb_on ? (in_net ? "the game's next frame starts at the held signal (its buffer held too; a net fight)"
                                                                              : "the game's next frame starts at the held signal (its buffer held too; offline fight)")
                                                                    : "the game's next frame starts at the held signal (its buffer held too)")
                                                       : !v ? "the signal only (SSBU_LOW_LATENCY_HOLD=0)"
-                                                      : display_runahead() ? "the signal only (run-ahead)"
                                                       : in_net && !net ? "the signal only (savestates on; SSBU_LOW_LATENCY_HOLD_NET=0)"
                                                       : "the signal only (savestates on: not in a fight)");
     }
@@ -944,31 +943,6 @@ void *vi_rb_save(void) {
     for (int i = 0; i < SLOTS; i++) if ((ll_held >> i & 1) && s[i].state == ACQUIRED) s[i].state = FREE;
     queue_unlock();
     return s;
-}
-
-/* (run-ahead, hle_rb_core.c, just before its load) The load puts the buffers back as at the save, where the slot of
- * the frame shown is still the game's (DEQUEUED): a picture still queued at the load - not yet taken by the vsync
- * thread - is never shown. Waits up to wait_ms (0: not at all) for the vsync thread to take it, asleep on the queue's
- * "freed" (take_oldest_held wakes it). 1: still queued at the end (the picture is lost), 0: taken or none queued. */
-int vi_ra_before_load(int wait_ms, double *waited_ms) {
-    if (!queue.started) return 0;
-    LARGE_INTEGER f; QueryPerformanceFrequency(&f);
-    LONG64 t0 = qpc_now();
-    int queued;
-    queue_lock();
-    for (;;) {
-        queued = 0;
-        for (int i = 0; i < SLOTS; i++) if (queue.slots[i].state == QUEUED) queued = 1;
-        DWORD left = (DWORD)wait_ms - (DWORD)((qpc_now() - t0) * 1000 / f.QuadPart);
-        if (!queued || wait_ms <= 0 || (LONG)left <= 0) break;
-        queue_holder = 0;   /* (asleep, not holding it) */
-        SleepConditionVariableSRW(&queue.freed, &queue.lock, left, 0);
-        queue_held_since = GetTickCount64();
-        queue_holder = GetCurrentThreadId();
-    }
-    queue_unlock();
-    if (waited_ms) *waited_ms = (double)(qpc_now() - t0) * 1000.0 / (double)f.QuadPart;
-    return queued;
 }
 
 void vi_rb_load(const void *p) {

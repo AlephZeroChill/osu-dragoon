@@ -62,8 +62,6 @@ void kernel_rb_load(const void *p);
 void kernel_rb_free(void *p);   /* (kernel.c: a state's snapshot let go, SSBU_RB_KPOOL) */
 void kernel_rb_load_done(void);   /* (kernel.c: SSBU_RB_LOAD_SIGNALS, signals during a load wake their waiters at its end) */
 u32 kernel_rb_regions(u64 (*out)[2], u32 max);
-void *fiber_rb_save(u64 *bytes, u32 *suspended, const u64 *live, u32 nlive, u32 *in_use);
-const char *fiber_rb_check(const void *p, const u64 *live, u32 nlive);
 void *ipc_rb_save(void);
 void ipc_rb_load(const void *p);
 void ipc_rb_free(void *p);
@@ -88,11 +86,6 @@ static void ld_ev_flush(void) {
 /* (kernel.c, SSBU_RB_DCDEFER) 1: page p, which the loaded state did not have, stays committed during the rollback
  * fight (the game sees it as given back: the loaded memory map has no region there; zeros when it maps it again) */
 int kernel_rb_keep_page(void *p);
-void fiber_rb_load(const void *p, const u64 *live, u32 nlive, u32 *skipped);
-void fiber_rb_free(void *p);
-void *setjmp_rb_save(u32 *count);
-void setjmp_rb_load(const void *p);
-void setjmp_rb_free(void *p);
 void *vi_rb_save(void);
 void vi_rb_load(const void *p);
 void *audio_rb_save(void);
@@ -115,18 +108,19 @@ extern volatile LONG rb_fast;         /* (kernel.c) */
 extern volatile int rb_hold;          /* (kernel.c: guest threads park in kwait while it is set) */
 extern void (*kernel_rb_park)(void *kthread);
 extern void (*kernel_rb_sleep)(void *kthread, CONDITION_VARIABLE *woken, CRITICAL_SECTION *lock, DWORD ms);
-extern volatile int rb_keep_fibers;   /* (hle_fiber.c) */
 
 #define SCRATCH (256u << 10)
 /* a thread's record in a saved state */
+<<<<<<< HEAD
 typedef struct ThrSave { CONTEXT saved; u64 saved_base; void *saved_fiber; u8 *stack; u64 n; int in_save, asleep, stopped; u32 sleeps; } ThrSave;   /* asleep: saved where it slept (rb_presleep), not parked; stopped, sleeps (rb_sleep): how it had stopped, and which sleep it was in (0: in none, or one that a load had put it in) */
+=======
+typedef struct ThrSave { CONTEXT saved; u64 saved_base; u8 *stack; u64 n; int in_save, stopped; u32 sleeps; } ThrSave;   /* sleeps: which sleep it was in (0: in none, or one that a load had put it in) */
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
 typedef struct RbThread {
     void *kthread;
     LONG at;                     /* its index in recs[] */
     CONTEXT now;                 /* recorded at each park */
     u64 base;                    /* its stack's base (TEB) at that park */
-    void *fiber;                 /* the fiber it is on then (NULL: not a fiber) */
-    void *home;                  /* (M7) the fiber it was on at its first park: its own, outside any job */
     u8 *scratch;
     volatile int in_park, abort;  /* in_park: the hold it waits in now, in rb_park_thread (hold_no; 0: none) */
     struct ThrSave *ld;          /* a load: what this thread goes back to (the state's record of it) */
@@ -241,6 +235,7 @@ static double now_ms(void) {
     return (double)t.QuadPart * 1000.0 / (double)f.QuadPart;
 }
 
+<<<<<<< HEAD
 /* Between two looks at a count other threads are about to reach. macOS: sched_yield lowers this thread below every other
  * for up to 10 ms there, so on a busy Mac a load took 10-30 ms more; the processor's own pause for the first looks. */
 #ifdef __APPLE__
@@ -253,6 +248,8 @@ static void spin_look(u32 *looks) { (void)looks; SwitchToThread(); }
 #endif
 
 static void *current_fiber(void) { return IsThreadAFiber() ? GetCurrentFiber() : NULL; }
+=======
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
 static u64 stack_base(void) { return (u64)((NT_TIB *)NtCurrentTeb())->StackBase; }
 
 /* The thread's stack limits in its TEB, set to the scratch stack while it runs there and back to its own before it leaves.
@@ -335,8 +332,6 @@ static RbThread *my_record(void *kthread) {
         mine = t;
     }
     t->base = stack_base();
-    t->fiber = current_fiber();
-    if (!t->home) t->home = t->fiber;
     return t;
 }
 void rb_thread_record(void *kthread) { my_record(kthread); }   /* (kernel.c SSBU_THREAD_TEST, a test) */
@@ -458,9 +453,9 @@ static u32 parked_now(void *self) {
     return n;
 }
 
-#ifdef SSBU_DRAGOON
 static void mk_awake(int up);   /* (hle_rb_marked.h) */
 static void mk_early_end(void);
+<<<<<<< HEAD
 #endif
 #ifndef __APPLE__
 /* for host.c's crash report (crash_state): a load under way, the last one's save */
@@ -472,11 +467,13 @@ extern void (*rt_crash_state_hook)(char *b, size_t n, const void *kthread);
 #else
 #define CRASH_NOTE(x) ((void)0)
 #endif
+=======
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
 static void release(void) {
     CRASH_NOTE(load_on = 0);
     InterlockedExchange((volatile LONG *)&rb_hold, 0);
-#ifdef SSBU_DRAGOON
     if (rt_marks) mk_awake(0);
+<<<<<<< HEAD
 #endif
     park_set(release_ev[hold_no & 1]);
 }
@@ -484,6 +481,9 @@ static void release(void) {
 static int kthread_parked(const void *kthread) {
     for (LONG i = 0, nr = rec_count(); i < nr; i++) if (!rec_gone[i] && recs[i]->kthread == kthread && parked(recs[i])) return 1;
     return 0;
+=======
+    SetEvent(release_ev);
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
 }
 
 /* A hold that failed (the first few of a run): which guest threads did not park, and where each one is. The hold is
@@ -550,8 +550,8 @@ static int hold(void *self, u32 *n) {
         e = getenv("SSBU_RB_HOLD_SLOW");
         if (e) hold_slow_ms = atof(e);
         kernel_rb_park = rb_park_thread;   /* (kernel.c's kwait parks here while rb_hold is set) */
-#ifdef SSBU_DRAGOON
         if (rt_marks) { const char *w = getenv("SSBU_RB_WAKE"); if (!(w && *w == '1')) kernel_rb_sleep = rb_sleep; }   /* (SSBU_RB_WAKE=1: all threads are woken, as without) */
+<<<<<<< HEAD
 #endif
 #ifdef __linux__
         e = getenv("SSBU_RB_ASLEEP");
@@ -577,6 +577,15 @@ static int hold(void *self, u32 *n) {
     else
 #endif
     kernel_rb_wake_all();
+=======
+    }
+    ResetEvent(release_ev);
+    InterlockedExchange((volatile LONG *)&rb_hold, 1);
+    for (LONG i = 0; i < nrecs; i++) recs[i]->stopped = 0;
+    int woken = !kernel_rb_sleep;
+    if (woken) kernel_rb_wake_all();
+    if (rt_marks) mk_awake(1);
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
     *n = others(self);
     double t0 = now_ms();
     u32 looks = 0;
@@ -608,11 +617,13 @@ static int hold(void *self, u32 *n) {
         if (!slow_said && now_ms() - t0 > hold_slow_ms) { slow_said = 1; hold_report(self); }
         spin_look(&looks);
     }
+<<<<<<< HEAD
     if (hold_slow_ms > 0 && now_ms() - t0 > hold_slow_ms) fprintf(stderr, "[rb] hold: SLOW, %.1f ms\n", now_ms() - t0);
     if (slow.n) hold_slow_say(&slow, now_ms() - t0);
 #ifdef SSBU_DRAGOON
+=======
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
     if (rt_marks) mk_early_end();
-#endif
     return 1;
 }
 
@@ -638,9 +649,18 @@ static int hold(void *self, u32 *n) {
 #define CH_PAGES 512
 #define CH_COUNT (0x8000000000ull >> CH_SHIFT)
 enum { K_ALIAS, K_WATCHED, K_COMPARE };
+<<<<<<< HEAD
 typedef struct Chunk { u8 *base, *copy; u64 present[CH_PAGES / 64], pushed[CH_PAGES / 64], put[CH_PAGES / 64]; int kind, put_on; u32 pre; u16 noted[CH_PAGES], got[CH_PAGES]; u64 bnoted[128], taken[128], away[CH_PAGES / 64]; } Chunk;   /* (noted, got: of a page with its bit in pushed or put, the 256-byte blocks that have it) */
 /* pushed: an undo entry this save; put: listed by undo_put_list, in this pass. With Dragoon (hle_rb_marked.h), a bit for each 256-byte block:
  * bnoted: an entry this save, taken: marked and not looked at yet; away: pages that came or went since the last save or load */
+=======
+typedef struct Chunk {
+    u8 *base, *copy; u64 present[CH_PAGES / 64], pushed[CH_PAGES / 64]; int kind;   /* pushed: an undo entry this save */
+    u64 noted[(1u << (CH_SHIFT - RT_MARK_SHIFT)) / 64];   /* (hle_rb_marked.h) the same for blocks */
+    u64 taken[(1u << (CH_SHIFT - RT_MARK_SHIFT)) / 64];   /* blocks that were marked, and not looked at yet */
+    u64 away[CH_PAGES / 64];                               /* pages that came or went since the last save or load */
+} Chunk;
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
 static Chunk **chunk_map;            /* by guest address >> 21 */
 static u32 *chunk_ids, nchunks, chunks_cap;   /* the chunks made, in address order */
 static int shadow_ok, check_after = -1;
@@ -744,10 +764,13 @@ static Chunk *chunk_of(const u8 *p, int make) {
     if (c || !make) return c;
     c = calloc(1, sizeof *c);
     if (!c) return NULL;
+<<<<<<< HEAD
     c->base = G2V(id << CH_SHIFT);
 #ifdef SSBU_DRAGOON
+=======
+    c->base = (u8 *)(uintptr_t)(id << CH_SHIFT);
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
     if (rt_marks && ((u64)(uintptr_t)c->base - RT_MARKED) >= RT_MARKED_SIZE) rt_fatal("rollback: guest memory at %p, outside what the marks cover", (void *)c->base);
-#endif
     c->kind = kind_of(id << CH_SHIFT);
     /* (SSBU_RB_LAZY_FIRST: an alias chunk's copy reserved only, every page of it marked not committed - sm_unc) */
     int reserve_only = lazy1_want > 0 && sm_unc && sm_lazy && c->kind == K_ALIAS;
@@ -1150,16 +1173,21 @@ static void sm_gone(const u8 *p) {   /* a page decommitted: its protection went 
 /* An undo record (the ring, below): pages with what they were in an older state: their content,
  * committed or not, and the shadow page. A save fills undo_to with what it overwrites in the shadow. */
 enum { U_CONTENT, U_COMMIT, U_ABSENT };   /* U_COMMIT: content, and the page was decommitted since */
+<<<<<<< HEAD
 /* An entry has the bytes of the 256-byte blocks of its page that `part` names, one after another from `at` on (counted in 256 bytes); a whole
  * page is 0xFFFF. A block is in one entry of a record at most, whatever their order (Chunk.noted). Records by the block, not the page, are
  * AlephZeroChill's idea, from osu-dragoon (runtime/hle_rb_marked.h, GPL-3.0). */
 typedef struct Undo { u8 **cur; u8 *how; u16 *part; u32 *at; u16 *blk; u32 n, cap, acap, fill; u32 *bat; u8 *bdata; u32 bn, bcap; } Undo;   /* blk: its blocks of the pool, cap: the pages they hold; fill: used, in 256 bytes; acap: entries the lists have room for */
 /* (bat, bdata, bn, bcap: with Dragoon, hle_rb_marked.h, the blocks: which, and their content; how many, and room for how many) */
 #define UNDO_ALL 0xFFFFu
+=======
+typedef struct Undo {
+    u8 **cur; u8 *how; u8 *data; u32 n, cap, acap;   /* cap: pages committed for data; acap: entries cur and how have room for */
+    u32 *bat; u8 *bdata; u32 bn, bcap;               /* (hle_rb_marked.h) blocks: which, and their content; how many, and room for how many */
+} Undo;
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
 static Undo *undo_to;
-#ifdef SSBU_DRAGOON
 static int undo_pushed;   /* (hle_rb_marked.h) some chunk's `pushed` has a bit */
-#endif
 static int undo_lost;   /* (memory ran out for the record: the older states are dropped) */
 #define NO_SLOT 0xFFFFFFFFu
 /* The records' page copies lie in blocks of UNDO_STEP pages that all records share: one address range reserved once, never
@@ -1280,6 +1308,7 @@ static void undo_give(u32 most) {
  * page has one this save already). */
 static u32 undo_reserve(Chunk *ch, u32 k, u8 *cur, int how) {
     Undo *u = undo_to;
+<<<<<<< HEAD
     u32 left = u ? undo_left(ch, k) : 0;
     if (!left) return NO_SLOT;   /* (a block once a save: the first, the content of then) */
     if (how != U_CONTENT && left != UNDO_ALL) { undo_lost = 1; return NO_SLOT; }   /* (never: a page that comes or goes is settled before its blocks) */
@@ -1298,6 +1327,14 @@ static u32 undo_reserve_part(Chunk *ch, u32 k, u8 *cur, u32 want) {
     u32 slot = undo_new(u, cur, U_CONTENT, want);
     if (slot == NO_SLOT) undo_lost = 1;
     return slot;
+=======
+    if (!u || (ch->pushed[k >> 6] >> (k & 63) & 1)) return NO_SLOT;   /* (one entry a page a save: the first, the content of then) */
+    ch->pushed[k >> 6] |= 1ull << (k & 63);
+    undo_pushed = 1;
+    if (u->n == u->cap && !undo_more(u)) { undo_lost = 1; return NO_SLOT; }
+    u->cur[u->n] = cur; u->how[u->n] = (u8)how;
+    return u->n++;
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
 }
 static void undo_push(Chunk *ch, u32 k, u8 *cur, int how) {
     u32 slot = undo_reserve(ch, k, cur, how);
@@ -1668,17 +1705,15 @@ static void jobs_work(void) {
         if (jobs_nt || undo_nt > 0) _mm_sfence();
     }
 }
-#ifdef SSBU_DRAGOON
 static void mk_help(u32 self);   /* (hle_rb_marked.h: with marks, the copy threads work for it alone) */
-#endif
 static DWORD WINAPI jobs_worker(void *p) {
     HANDLE go = p;
-#ifdef SSBU_DRAGOON
     if (rt_marks) {
         u32 self = 1;
         while (jobs_go[self - 1] != go) self++;
         for (;;) { WaitForSingleObject(go, INFINITE); mk_help(self); }
     }
+<<<<<<< HEAD
 #endif
 #ifdef COPY_GATE
     for (;;) {
@@ -1689,6 +1724,8 @@ static DWORD WINAPI jobs_worker(void *p) {
         if (jobs_gate_flip) InterlockedIncrement(&jobs_done);
     }
 #else
+=======
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
     for (;;) { WaitForSingleObject(go, INFINITE); jobs_work(); InterlockedIncrement(&jobs_done); }
 #endif
 }
@@ -1757,6 +1794,7 @@ static void jobs_workers(void) {
             if (h) { SetThreadDescription(h, L"rollback copies"); jobs_th[i] = h; if (jobs_mask) SetThreadAffinityMask(h, jobs_mask); }
         }
     }
+<<<<<<< HEAD
 }
 static void jobs_run(void) {
     double t = now_ms();
@@ -1770,6 +1808,15 @@ static void jobs_run(void) {
         jobs_next = 0; jobs_done = 0; jobs_pub = (LONG)njobs; jobs_shut = 1;
         jobs_together(njobs >= 256 || wk_pub ? nworkers : 0);
     }
+=======
+    jobs_undo = undo_to;
+    jobs_next = 0; jobs_done = 0;
+    int helpers = njobs >= 256 ? nworkers : 0;
+    if (rt_marks) helpers = 0;
+    for (int i = 0; i < helpers; i++) SetEvent(jobs_go[i]);
+    jobs_work();
+    while (jobs_done < helpers) YieldProcessor();
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
     njobs = 0;
     jobs_ms += now_ms() - t;
 }
@@ -1803,10 +1850,13 @@ static void scan_run(void) {
 /* part 0: every entry; 1: only the content of pages not the GPU's (a load beside the GPU's queue, before it is done:
  * memory_load); 2: every entry but those */
 static int is_gpu_page(const void *p);
+<<<<<<< HEAD
 static int settle_runs(void);
 static void give_back(u8 *lo, u8 *hi);
+=======
+static void pages_gone(u8 *p, u8 *e);   /* (below) */
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
 static void undo_apply(const Undo *u, int part) {
-#ifdef SSBU_DRAGOON
     for (u32 i = 0, j; rt_marks && !part && i < u->n; i = j) {   /* (the system is asked once for as many as can be) */
         const u8 how = u->how[i];
         for (j = i + 1; j < u->n && u->how[j] == how && u->cur[j] == u->cur[j - 1] + 0x1000; j++) {}
@@ -1822,7 +1872,6 @@ static void undo_apply(const Undo *u, int part) {
         }
     }
     if (rt_marks && !part) { jobs_run(); return; }
-#endif
     for (u32 i = 0; i < u->n; i++) {
         u8 *p = u->cur[i];
         if (part && (part == 1) != (u->how[i] == U_CONTENT && !is_gpu_page(p))) continue;
@@ -1942,9 +1991,7 @@ static int rw_committed(const MEMORY_BASIC_INFORMATION *m) {
 
 /* A page's presence and content now differ from the shadow's, or may (committed or decommitted
  * since): to_shadow, the shadow takes them (with an undo entry); else memory takes the shadow's. */
-#ifdef SSBU_DRAGOON
 static void mk_page(Chunk *c, u32 k);   /* (hle_rb_marked.h) */
-#endif
 static void settle_page(u8 *p, int now, int to_shadow) {
     if (!now && lazy_pages && sm_alias(p) && sm_bit(sm_lazy, sm_ap(p))) {
         /* (a lazy page gone from memory without rb_shadow_note first: its bytes are lost. Never seen; the states
@@ -1964,14 +2011,12 @@ static void settle_page(u8 *p, int now, int to_shadow) {
     if (to_shadow && sm_alias(p)) sm_hash_forget(sm_ap(p));
     if (to_shadow) {
         if (now) {
-#ifdef SSBU_DRAGOON
             if (rt_marks && shadow_ok) {   /* (written, as far as anyone knows: the copy threads compare it) */
                 if (!was) { undo_push(c, k, p, U_ABSENT); set_present(c, k, 1); }
                 mk_page(c, k);
                 mstat.whole_pages++;
                 return;
             }
-#endif
             undo_push(c, k, p, was ? U_CONTENT : U_ABSENT);
             memcpy(shadow_page(c, p), p, 0x1000);
             set_present(c, k, 1);
@@ -1982,9 +2027,7 @@ static void settle_page(u8 *p, int now, int to_shadow) {
     } else {
         if (was) {
             if (!now) { ld_ev_note(1, p); VirtualAlloc(p, 0x1000, MEM_COMMIT, PAGE_READWRITE); sm_present(p); }
-#ifdef SSBU_DRAGOON
             if (rt_marks) mk_page(c, k); else
-#endif
             memcpy(p, shadow_page(c, p), 0x1000);
         } else if (now) {
             gpu_memory_unmapping(H2G(p), 0x1000);
@@ -1995,6 +2038,7 @@ static void settle_page(u8 *p, int now, int to_shadow) {
     mstat.whole_pages++;
 }
 
+<<<<<<< HEAD
 /* (SSBU_RB_SETTLE_RUNS, on unless 0 on Windows and Linux, off unless 1 on macOS) A load commits again and gives back pages in
  * whole runs: the renderer asked once for a run (gpu_memory_unmapping looks through every GPU allocation: some 10 us, for each
  * page before), one decommit for it. 2,112 pages - a stage or a fighter's move that takes some MB - cost a load 26 ms. The pages that
@@ -2025,6 +2069,22 @@ static void give_back(u8 *lo, u8 *hi) {   /* (settle_page's last case, for each 
 }
 
 #ifdef SSBU_DRAGOON
+=======
+static void settle_gone(u8 *p, u8 *end) {
+    if (p == end) return;
+    ld_ev_note(0, p); ld_ev_note(0, end - 0x1000);
+    VirtualFree(p, (size_t)(end - p), MEM_DECOMMIT);
+    for (; p < end; p += 0x1000) sm_gone(p);
+}
+/* [p, e) goes from the guest's memory (a load). */
+static void pages_gone(u8 *p, u8 *e) {
+    gpu_memory_unmapping((u64)(uintptr_t)p, (u64)(e - p));
+    u8 *from = p;
+    for (u8 *q = p; q < e; q += 0x1000)
+        if (kernel_rb_keep_page(q)) { settle_gone(from, q); from = q + 0x1000; ld_ev_note(2, q); }   /* (SSBU_RB_DCDEFER) */
+    settle_gone(from, e);
+}
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
 /* settle_page for a load of pages that are all there now, or all gone: the system is asked once for as many as can be. */
 static void settle_run(u8 *p, u8 *end, int now) {
     for (u8 *e; p < end; p = e) {
@@ -2049,7 +2109,6 @@ static void settle_run(u8 *p, u8 *end, int now) {
         give_back(p, e);
     }
 }
-#endif
 /* Pages in [lo, hi) as they are now, against the shadow (Windows asked about that range only). */
 static void settle_range(u8 *lo, u8 *hi, int to_shadow) {
     MEMORY_BASIC_INFORMATION m;
@@ -2058,8 +2117,8 @@ static void settle_range(u8 *lo, u8 *hi, int to_shadow) {
         u8 *end = (u8 *)m.BaseAddress + m.RegionSize;
         if (end > hi) end = hi;
         int now = rw_committed(&m);
-#ifdef SSBU_DRAGOON
         if (rt_marks && !to_shadow && !(m.State == MEM_COMMIT && m.Protect == PAGE_READONLY)) { settle_run(p, end, now); p = end; continue; }
+<<<<<<< HEAD
 #endif
         if (now && !to_shadow && settle_runs()) {
             while (p < end) {
@@ -2075,6 +2134,8 @@ static void settle_range(u8 *lo, u8 *hi, int to_shadow) {
             }
             continue;
         }
+=======
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
         if (now) { for (; p < end; p += 0x1000) { sm_present(p); settle_page(p, 1, to_shadow); } continue; }
         if ((sm_on || lazy_pages) && m.State == MEM_COMMIT && m.Protect == PAGE_READONLY && sm_alias(p)) {
             /* (the state map's cold pages: present, and the shadow's own since it made them read-only) */
@@ -2377,7 +2438,6 @@ static long gpu_gen_seen = -1;
 extern volatile long nv_rb_gen;
 u32 nv_rb_maps(u64 (*out)[2], u32 max);
 static int rng_cmp(const void *a, const void *b) { u64 x = ((const u64 *)a)[0], y = ((const u64 *)b)[0]; return (x > y) - (x < y); }
-extern int rb_save_home_only;   /* (below: run-ahead's saves; their states keep the GPU's memory, as before) */
 static u64 *sm_skip_old;
 static long long skip_left;   /* (pages that left the left-out set: copied into the shadow then) */
 static void gpu_set_refresh(int to_shadow) {
@@ -2388,7 +2448,7 @@ static void gpu_set_refresh(int to_shadow) {
         if (w && *w) gpu_warmup = atoi(w);
         if (r && atoi(r) > 0) gpu_reprotect = atoi(r);
     }
-    int want = rb_save_home_only ? 0 : skip_env;
+    int want = skip_env;
     if (want != skip_gpu) { skip_gpu = want; gpu_gen_seen = -1; }
     if (!to_shadow && gpu_rng) return;   /* (a load: the set as the last save left it) */
     int warm_now = skip_gpu == 2 && sm_on && fight_saves == gpu_warmup;
@@ -2786,7 +2846,6 @@ static void census_pages(void) {
     }
 }
 
-#ifdef SSBU_DRAGOON
 static Undo *slot_undo(int age);   /* (below: the record of the state `age` saves back) */
 static double ld_gpu_wait_ms;      /* (the last load beside the GPU's queue: how long it still waited for it) */
 static int ovf_on(void);
@@ -2794,6 +2853,7 @@ static void settle_overflow(int to_shadow);
 static void mem_changes_clear(void);
 #include "hle_rb_marked.h"
 #define MARKED (rt_marks != NULL)
+<<<<<<< HEAD
 #else   /* (a recompiled game's stores set no marks) */
 #define MARKED 0
 #endif
@@ -2885,6 +2945,9 @@ static void mk_report(void) {
     mk_seen = 0;
 }
 #endif
+=======
+
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
 /* ---- the sync ---- */
 #ifdef SSBU_STORE_MARKS
 static int lk_stays;   /* (hle_rb_look.h) this save's record keeps what the looks put there */
@@ -3300,8 +3363,14 @@ static u64 shadow_mismatches(u64 *first, u64 *layout_bad) {
                 if (!n) *first = H2G(p);   /* (writable: it may have changed, and its copy is gone - a desync) */
                 n++; continue;
             }
+<<<<<<< HEAD
             if (was && memcmp(p, shadow_page(c, p), 0x1000)) { if (!n) *first = H2G(p); n++;
 #ifdef SSBU_DRAGOON
+=======
+            if (was && memcmp(p, shadow_page(c, p), 0x1000)) {
+                if (!n) *first = (u64)(uintptr_t)p;
+                n++;
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
                 if (MARKED) {
                     static int told;
                     const u8 *was_ = shadow_page(c, p);
@@ -3310,10 +3379,13 @@ static u64 shadow_mismatches(u64 *first, u64 *layout_bad) {
                     if (told++ < 40) fprintf(stderr, "[rb] differs: %p is %#x, was %#x; %s\n", (void *)(p + o), p[o], was_[o], is_gpu_page(p) ? "the GPU's memory" : "");
                     mismatch_unmarked += mk_unmarked(c, k);
                 }
+<<<<<<< HEAD
 #endif
 #ifdef __linux__
                 if (is_gpu_page(p)) mism_gpu++;
 #endif
+=======
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
             }
         }
     }
@@ -3324,9 +3396,7 @@ static void flags_once(void) {
     if (check_after < 0) { const char *e = getenv("SSBU_RB_CHECKLOAD"); check_after = e ? atoi(e) : 0;   /* 1: after saves and loads, 2: after loads only, 3: hle_rb_marked.h mk_check */ }
 }
 static void memory_check(const char *when) {
-#ifdef SSBU_DRAGOON
     if (check_after == 3 && MARKED) { mk_check(when); return; }
-#endif
     u64 first, lay, bad = shadow_mismatches(&first, &lay);
     fprintf(stderr, "[rb] check after %s: %llu pages differ from the shadow (first %#llx), %llu pages' presence differs", when, bad, first, lay);
 #ifdef SSBU_DRAGOON
@@ -3557,9 +3627,7 @@ void rb_state_map_fight(int on) {
     if (sm_want < 0) { const char *e = getenv("SSBU_RB_SM"); sm_want = !(e && *e == '0'); }
 #endif
     sm_wanted_fight = on && sm_want;
-#ifdef SSBU_DRAGOON
     if (MARKED && on) mk_cool_wanted = 1;   /* (what the loading wrote isn't written in the fight) */
-#endif
     if (!on) sm_end();
 }
 
@@ -3662,6 +3730,7 @@ static int lazy_first(u64 *clock) {
 }
 
 /* *lost: the older states can't be rebuilt from this save on (memory ran out for the undo record). */
+<<<<<<< HEAD
 /* ---- (OpenSmash runtime round 5) EVERY save's and load's parts, timed and summed: rb_prof_report (SSBU_RB_REPORT_AT and
  * the fight's end) prints their means and the totals' percentiles. Only the fight's saves and loads with the state map
  * on count (the first save's 0.2-0.7 s and the one that starts the map are not a fight's cost); rb_prof_reset starts over.
@@ -3769,6 +3838,13 @@ static void sdrop_rest(void);   /* (SSBU_RB_SHADOW_DROP, below) */
 static void (*const host_state[HOST_STATE])(void *);
 static void (*const host_back[HOST_LOAD])(void *);
 #endif
+=======
+/* meanwhile(arg) runs beside the copies if it can: *lost says nothing about it. 0 there: not done. */
+static void (*const host_state[3])(void *);   /* (below) */
+#define HOST_STATE 3
+static void (*const host_load[1])(void *);
+#define HOST_LOAD 1
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
 static int memory_save(int *lost, void *host) {
     (void)host;
     double t0 = now_ms();
@@ -3781,11 +3857,13 @@ static int memory_save(int *lost, void *host) {
         sdrop_rest();
         mstat.whole_pages = 0;
         ph_forget_all();
+<<<<<<< HEAD
         u64 lazy_clock = 0;
         int lazy_done = !MARKED && lazy_first(&lazy_clock);   /* (SSBU_RB_LAZY_FIRST: the alias area's pages shared, not copied) */
 #ifdef SSBU_DRAGOON
+=======
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
         if (MARKED) mk_cool(1);   /* (before the copies: the GPU's thread writes on) */
-#endif
         settle_all(1);
         undo_to = keep;
         if (!MARKED) watches_reset();
@@ -3796,9 +3874,7 @@ static int memory_save(int *lost, void *host) {
         undo_lost = 1;
         shadow_ok = 1;
     }
-#ifdef SSBU_DRAGOON
     else if (MARKED) mk_save(0, host_state, HOST_STATE, host);
-#endif
     else {
         sync(1);
         if (sm_wanted_fight && !sm_on && sm_want > 0) sm_begin(sm_seen_before);
@@ -3859,7 +3935,6 @@ static u32 undo_reserve_in(Undo *u, Chunk *ch, u32 k, u8 *cur, u32 want) {   /* 
 }
 static void gdef_apply(void) {
     u64 to = gpu_rb_bytes_count(), pages = 0, bytes = 0, last = 0;
-#ifdef SSBU_DRAGOON
     if (MARKED) {
         Mk w = {0};
         for (u64 i = gdef.from; i < to; i++) {
@@ -3873,7 +3948,6 @@ static void gdef_apply(void) {
         __atomic_store_n(&gdef.done, 1, __ATOMIC_RELEASE);
         return;
     }
-#endif
     for (u64 i = gdef.from; i < to; i++) {
         u64 g, len;
         if (!gpu_rb_bytes_at(i, &g, &len)) { gdef.overrun = 1; break; }
@@ -3951,16 +4025,11 @@ static int memory_untouched;
  * the GPU's unmapping), the nvmap allocations changed since the last save (its set of pages is then old), the GPU's
  * memory left out (SSBU_RB_SKIP_GPU). SSBU_RB_LOAD_BESIDE_GPU=0: never. */
 static long long ld_beside, ld_beside_overrun, ld_beside_again;
-#ifndef SSBU_DRAGOON
-static double ld_gpu_wait_ms;   /* (the last load beside the queue: how long it still waited for it) */
-#endif
 static int load_beside_gpu_ok(void) {
     static int want = -1;
     if (want < 0) { const char *e = getenv("SSBU_RB_LOAD_BESIDE_GPU"); want = !(e && *e == '0'); }
     if (!want || (memory_untouched && !MARKED) || !gpu_threaded() || skip_gpu > 0 || (!sm_on && !MARKED) || !sm_gpu || !gpu_rng || gpu_gen_seen != nv_rb_gen || rb_mem_nchanged) return 0;
-#ifdef SSBU_DRAGOON
     if (MARKED) return !kernel_rb_map_changed;
-#endif
     static u64 guest[16384][2];
     u32 ng;
     return kmap(guest, &ng) == kmap_sig;
@@ -4022,14 +4091,12 @@ static u64 undo_entries(int age);
 static void undo_uskip_marks(int age, int on);   /* (below the ring: SSBU_RB_LOAD_UNDO_SKIP) */
 static double ld_undo_ms;
 static int memory_load(int beside, u64 gmark, u64 glog, int age, void *host) {   /* 1: the host's part is done too */
-#ifdef SSBU_DRAGOON
     if (MARKED) {
         flags_once();
         memset(mstat.t, 0, sizeof mstat.t);
         memory_untouched = 0; ld_undo_ms = 0; ld_beside += beside;
         return mk_load(beside, gmark, age, host_back, HOST_LOAD, host);
     }
-#endif
     sm_hash_forget_all();   /* (the undo records write the shadow) */
     if (memory_untouched) {
         memset(mstat.t, 0, sizeof mstat.t);
@@ -4166,24 +4233,25 @@ typedef struct Slot {
     int have, freed;
     long long seq;                   /* the save's number */
     u32 tag;                         /* the caller's name for it (hle_rb_core.c: the logic frame) */
+<<<<<<< HEAD
     void *kernel, *fibers, *setjmps, *vi, *audio, *ipc, *net, *map;
     u64 nv_files[8];                 /* (hle_nv.c) the device files open, and those the game had closed (late ends) */
     RbMovie movie;                   /* (hle_rb_movie.c) when the last movie was prepared and started */
+=======
+    void *kernel, *vi, *audio, *ipc, *net, *map;
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
     u64 fs_mark;                     /* (hle_fs.c) its count of file opens and closes at the save */
     void *fs;                        /* (hle_fs.c fs_rb_save) the RomFS handles open at the save, NULL: none */
     u32 threads;                     /* other threads in the save */
     CONTEXT main;                    /* the main thread's registers in rb_save */
     u64 main_base, main_frame;
-    void *main_fiber;
     u8 *main_stack; u64 main_n;
     u8 *stk; u64 stk_cap;   /* (stk_keep: every stack of this state and its thread records in one buffer that stays with the slot) */
     ThrSave *thr; u32 nthr;          /* the threads' records, those of ended ones left out */
     u32 nrec; u16 thr_at[KERNEL_THREADS];   /* recs[] at the save: each one's index in thr + 1, 0: ended by then (thr_of) */
     Undo undo;                       /* this state's pages the next save overwrote in the shadow */
-#ifdef SSBU_DRAGOON
     u64 kmap_sig;                    /* the memory map's then */
     struct MkSums *sums;             /* (SSBU_RB_CHECKLOAD=3) */
-#endif
 } Slot;
 #define RING_MAX 64
 static Slot ring[RING_MAX];
@@ -4202,12 +4270,19 @@ double rb_load_parts[6]; long long rb_load_count;   /* (run-ahead's profile: eve
 
 static ThrSave *thr_of(const Slot *s, LONG i) { return (u32)i < s->nrec && s->thr_at[i] ? &s->thr[s->thr_at[i] - 1] : NULL; }
 static Slot *slot_at(int age) { return &ring[(ring_head - age + ring_size * 2) % ring_size]; }
+<<<<<<< HEAD
 static const Undo *undo_at(int age) { return &slot_at(age)->undo; }
 #ifdef SSBU_DRAGOON
 static Undo *slot_undo(int age) { return &slot_at(age)->undo; }
 static Undo *mk_newest(void) { return ring_count ? slot_undo(0) : NULL; }
 static int mk_gpu_done(void) { return !gdef.on || gdef.done; }
 #endif
+=======
+static Undo *slot_undo(int age) { return &slot_at(age)->undo; }
+static Undo *mk_newest(void) { return ring_count ? slot_undo(0) : NULL; }
+static int mk_gpu_done(void) { return !gdef.on || gdef.done; }
+#define UNDO_NONE(u) ((u).n = (u).bn = 0)
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
 
 /* (a load beside the GPU's queue, memory_load) The undo records of states 1..age, in that order. Phase 1, before the
  * queue is done: the content of every page not the GPU's, when the records hold nothing but content (a page committed
@@ -4279,17 +4354,21 @@ static void slot_free(Slot *s) {
     if (s->freed) fprintf(stderr, "[rb] DOUBLE slot_free: slot %d, have %d, head %d, count %d, size %d, net %p\n",
                           (int)(s - ring), s->have, ring_head, ring_count, ring_size, s->net);
     s->freed = 1;
-#ifdef SSBU_DRAGOON
     if (MARKED) mk_early_end();
     free(s->sums); s->sums = NULL;
-#endif
     gdef_settle();
     if (!s->stk) { for (u32 i = 0; i < s->nthr; i++) free(s->thr[i].stack); free(s->thr); }
     s->thr = NULL; s->nthr = s->nrec = 0;
     free(s->fs); s->fs = NULL;
+<<<<<<< HEAD
     kernel_rb_free(s->kernel); fiber_rb_free(s->fibers); setjmp_rb_free(s->setjmps); free(s->vi); free(s->audio); free(s->net); ipc_rb_free(s->ipc); if (!s->stk) free(s->main_stack); rb_map_free(s->map);
     s->kernel = s->fibers = s->setjmps = s->vi = s->audio = s->ipc = s->map = NULL; s->main_stack = NULL; s->net = NULL;
     undo_empty(&s->undo);
+=======
+    kernel_rb_free(s->kernel); free(s->vi); free(s->audio); free(s->net); ipc_rb_free(s->ipc); free(s->main_stack); rb_map_free(s->map);
+    s->kernel = s->vi = s->audio = s->ipc = s->map = NULL; s->main_stack = NULL; s->net = NULL;
+    UNDO_NONE(s->undo);   /* (its buffers stay, for the next state in this slot) */
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
     s->have = 0;
 }
 
@@ -4300,6 +4379,7 @@ static void slot_free(Slot *s) {
 static u32 undo_hw[2];
 static int undo_seen;
 static long long undo_trims;
+<<<<<<< HEAD
 #ifdef SSBU_DRAGOON
 /* (the same for the blocks of hle_rb_marked.h's records) */
 static void mk_window(u32 n) {
@@ -4315,6 +4395,13 @@ static void mk_window(u32 n) {
 static void undo_window(u32 n) {
     if (undo_pool()) n = undo_out * UNDO_STEP;
     if (n > undo_hw[0]) undo_hw[0] = n;
+=======
+static u32 undo_bhw[2];
+static void undo_window(const Undo *last) {
+    const u32 n = last->n;
+    if (n > undo_hw[0]) undo_hw[0] = n;
+    if (last->bn > undo_bhw[0]) undo_bhw[0] = last->bn;
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
     if (++undo_seen < UNDO_WINDOW) return;
     u32 hw = undo_hw[0] > undo_hw[1] ? undo_hw[0] : undo_hw[1];
     u32 keep = hw * 2 > hw ? hw * 2 : hw;
@@ -4322,6 +4409,12 @@ static void undo_window(u32 n) {
     long long over = undo_pool() ? undo_committed - keep : (long long)undo_nfree * UNDO_STEP;
     if (over > 0) { undo_give((u32)(over / UNDO_STEP)); undo_trims++; }
     undo_hw[1] = undo_hw[0]; undo_hw[0] = 0; undo_seen = 0;
+<<<<<<< HEAD
+=======
+    const u32 most = undo_bhw[0] > undo_bhw[1] ? undo_bhw[0] : undo_bhw[1];
+    for (int i = 0; i < ring_size && MARKED; i++) mk_trim(&ring[i].undo, most * 2);
+    undo_bhw[1] = undo_bhw[0]; undo_bhw[0] = 0;
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
 }
 
 /* (hle_rb_core.c: a line now and then) What the states hold: the shadow (one copy of guest memory: the newest state),
@@ -4341,7 +4434,6 @@ unsigned rb_ring_memory(char *buf, size_t size) {   /* (returns: MB committed in
     }
     for (int i = 0; i < RING_MAX; i++) entries += (u64)ring[i].undo.acap * (sizeof(u8 *) + 1 + 2 + 4);
     long long wr = wr_same + wr_diff;
-#ifdef SSBU_DRAGOON
     if (MARKED) {
         u64 blocks = 0, room = 0;
         for (int a = 0; a < ring_count; a++) blocks += slot_at(a)->undo.bn;
@@ -4356,7 +4448,6 @@ unsigned rb_ring_memory(char *buf, size_t size) {   /* (returns: MB committed in
                  mk_sum.early, mk_sum.early ? mk_sum.early_ms / mk_sum.early : 0, mk_sum.early ? mk_sum.passes_ms / mk_sum.early : 0, mk_sum.early_late, (int)mk_nhot, mk_faults);
         return (unsigned)(((((u64)nchunks * CH_PAGES + (u64)undo_committed) << 12) + (room << RT_MARK_SHIFT) + entries + stacks) >> 20);
     }
-#endif
     snprintf(buf, size, "shadow %llu MB committed (%u chunks of 2 MB; %llu MB of pages present, %llu MB of them shared with memory: %lld copies made "
              "again, %lld lost); %d states: undo records %llu MB in use, %llu MB committed (%llu MB of entry lists, %lld trims), host stacks %llu MB; "
              "written pages found unchanged at a save %lld of %lld (%.1f%%: no undo entry); "
@@ -4608,6 +4699,7 @@ static void step(const char *what) {   /* (a load's progress, for a crash in the
 
 /* A save at the safe point: 1 saved, 0 not (no hold), 2 a load came back here (to the state this
  * call saved). (noinline: its frame is the one a load returns into) */
+<<<<<<< HEAD
 /* (run-ahead: rb_save_home_only) A parked thread on a job's fiber, not its own. */
 static int away_from_home(void *self) {
     for (LONG i = 0, nr = rec_count(); i < nr; i++)
@@ -4631,6 +4723,12 @@ typedef struct HostState { Cpu *c; Slot *s; int done, prof; u32 nlive, suspended
 static void host_kernel(void *p) { HostState *h = p; h->s->kernel = kernel_rb_save(); }
 static void host_fibers(void *p) { HostState *h = p; h->s->fibers = fiber_rb_save(&h->fib_bytes, &h->suspended, h->live, h->nlive, &h->in_use); }
 static void host_setjmps(void *p) { HostState *h = p; double t = now_ms(); h->s->setjmps = setjmp_rb_save(&h->jmps); if (h->prof) psx[0] += now_ms() - t; }
+=======
+static double load_last[5];   /* (the last load: hold, check and scratch stacks, GPU drain, host state, when the stacks went back) */
+/* What a state has besides guest memory. (It reads none of that and writes none: a save does this beside the memory's copies.) */
+typedef struct HostState { Cpu *c; Slot *s; u64 thread_bytes; int done; } HostState;
+static void host_kernel(void *p) { HostState *h = p; h->s->kernel = kernel_rb_save(); }
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
 static void host_rest(void *p) {
     HostState *h = p;
     Slot *s = h->s;
@@ -4676,6 +4774,7 @@ static void host_stacks(void *p) {   /* (the main thread's: room for it, rb_save
     for (u32 i = 0; i < s->nrec; i++) {
         if (!s->thr_at[i]) continue;
         RbThread *t = recs[i];
+<<<<<<< HEAD
         if (t->kthread == self) continue;
         if (!stk_seen[i].rsp) { if (parked(t)) stk_left_out(&stk_moved, i, "it parked after the buffer was sized"); continue; }
         ThrSave *ts = thr_of(s, i);
@@ -4687,6 +4786,13 @@ static void host_stacks(void *p) {   /* (the main thread's: room for it, rb_save
             if (room + s->main_n > (u64)(end - at)) { stk_left_out(&stk_full, i, "no room in the stack buffer"); continue; }
             ts->stack = at; at += room;
         } else ts->stack = malloc(ts->n);
+=======
+        if (t->kthread == self || !t->stopped) continue;
+        ThrSave *ts = &s->thr[i];
+        ts->saved = *stopped_at(t); ts->saved_base = t->base;
+        ts->n = t->base - ts->saved.Rsp;
+        ts->stack = malloc(ts->n);
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
         memcpy(ts->stack, (void *)(uintptr_t)ts->saved.Rsp, ts->n);
         ts->in_save = 1;
 #ifdef SSBU_DRAGOON
@@ -4698,7 +4804,12 @@ static void host_stacks(void *p) {   /* (the main thread's: room for it, rb_save
     }
     s->main_stack = at ? at : malloc(s->main_n);
 }
+<<<<<<< HEAD
 static void (*const host_state[HOST_STATE])(void *) = {host_kernel, host_fibers, host_setjmps, host_rest, host_stacks};
+=======
+/* What a state holds besides memory (the main thread's own stack: rb_save). None of these needs another. */
+static void (*const host_state[HOST_STATE])(void *) = {host_kernel, host_stacks, host_rest};
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
 __declspec(noinline) int rb_save(Cpu *c, u64 frame) {
     u32 n;
     double t0 = now_ms();
@@ -4726,32 +4837,6 @@ __declspec(noinline) int rb_save(Cpu *c, u64 frame) {
         return 0;
     }
     if (quick <= 0) save_fails = 0;
-    /* (net rollback too, SSBU_RB_SAVE_HOME=0: not. A state saved with a thread in a job could not be loaded once the job
-     * was over - "thread 2 was on a job's fiber at the save" - and at a fight's start (link-pikachu, logic frame 11)
-     * every state kept was such a one: 10 loads refused, then a wrong guess with no state before it, a desync.) */
-    static int save_home = -1;
-    if (save_home < 0) { const char *e = getenv("SSBU_RB_SAVE_HOME"); save_home = !(e && *e == '0'); }
-    if ((rb_save_home_only || save_home) && away_from_home(c->thread)) {
-        static double retry_ms = -1;
-        if (retry_ms < 0) { const char *e = getenv("SSBU_RB_SAVE_RETRY_MS"); retry_ms = e && *e ? atof(e) : 4; }
-        rb_save_away_waits++;
-        double tr = now_ms();
-        int away = 1;
-        while (away && now_ms() - tr < retry_ms) {
-            release();
-            SwitchToThread();
-            /* (the hold itself bounded by what is left of the retry: a hold may wait up to SSBU_RB_PARK_MS, 500) */
-            double q = rb_park_quick_ms, left = retry_ms - (now_ms() - tr);
-            rb_park_quick_ms = left > 0.5 ? left : 0.5;
-            int ok = hold(c->thread, &n);
-            rb_park_quick_ms = q;
-            if (!ok) { refused++; rb_save_away_refused++; return 0; }
-            away = away_from_home(c->thread);
-        }
-        if (away) { refused++; rb_save_away_refused++; release(); return 0; }
-    }
-    /* (run-ahead: the task workers' jobs, hle_rb_core.c ra_jobs_idle - checked with every thread held) */
-    if (rb_save_gate && !rb_save_gate()) { refused++; rb_save_gate_refused++; release(); return 0; }
     /* The GPU's queue: what was submitted before the save writes guest memory (semaphores, uploads, copies) as it
      * runs, and the state is memory with all of it done. It was drained before the copies: 2.5 ms a save on
      * average (14 with the PC busy), the copies waiting for the frame before's drawing. Now the copies run beside it
@@ -4786,12 +4871,17 @@ __declspec(noinline) int rb_save(Cpu *c, u64 frame) {
 #endif
     int barrier = 0;
     static HostState hs;   /* (not on the stack that the state holds) */
+<<<<<<< HEAD
     hs.c = c; hs.s = s; hs.thread_bytes = hs.fib_bytes = 0; hs.suspended = hs.in_use = hs.jmps = 0;
     hs.nlive = live_stacks(c->thread, hs.live);
     hs.done = MARKED && shadow_ok;   /* (with marks the copy threads do it beside the memory's copies) */
     hs.prof = prof_on;
     s->main_frame = frame; s->main_fiber = current_fiber();
     s->main_base = stack_base(); s->main_n = s->main_base - s->main.Rsp;   /* (host_stacks makes room for it) */
+=======
+    hs.c = c; hs.s = s; hs.thread_bytes = 0;
+    hs.done = MARKED && shadow_ok;   /* (the copy threads do it beside the memory's) */
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
     if (!memory_save(&barrier, &hs)) { undo_to = NULL; release(); return 0; }
     double tw = now_ms();
     if (prof_on) {
@@ -4822,9 +4912,7 @@ __declspec(noinline) int rb_save(Cpu *c, u64 frame) {
         gpu_queue_wait(gpu_mark);
         double tg = now_ms();
         u64 again = 0;
-#ifdef SSBU_DRAGOON
         if (MARKED) mk_save(1, NULL, 0, NULL); else   /* (what it wrote meanwhile is marked) */
-#endif
         if (!gpu_pages_again(gpu_log, &again)) { rb_save_gpu_overrun++; again += gpu_pages_all(); }
         rb_save_gpu_pages += again;
         if (undo_lost) barrier = 1;   /* (an undo entry it could not make: the older states go, as memory_save says) */
@@ -4832,29 +4920,35 @@ __declspec(noinline) int rb_save(Cpu *c, u64 frame) {
         mstat.ms += now_ms() - tg;
     }
     memory_check_after_save();
-#ifdef SSBU_DRAGOON
     if (check_after == 3 && MARKED) s->sums = mk_sums_take(!gdef.on);
-#endif
     rb_map_census_end();
     if (reprot_now) gpu_reprotect_now();
     undo_to = NULL;
     if (barrier && ring_count) { ring_keep(0); barriers++; }   /* (s is not among them: it was free) */
+<<<<<<< HEAD
     double th[HOST_STATE + 1];
     th[0] = now_ms();
     for (int i = 0; i < HOST_STATE; i++) { if (!hs.done) host_state[i](&hs); th[i + 1] = now_ms(); }
+=======
+    if (!hs.done) for (u32 i = 0; i < HOST_STATE; i++) host_state[i](&hs);
+    s->main_base = stack_base(); s->main_frame = frame;
+    s->main_n = s->main_base - s->main.Rsp;
+    s->main_stack = malloc(s->main_n);
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
     memcpy(s->main_stack, (void *)(uintptr_t)s->main.Rsp, s->main_n);
     double map_ms = now_ms();
     s->map = rb_map_save(ring_count ? slot_at(ring_count - 1)->map : NULL);   /* (the oldest state kept besides this one) */
     map_ms = now_ms() - map_ms;
     if (prof_on) psx[5] += map_ms;
     if (!main_scratch) main_scratch = VirtualAlloc(NULL, SCRATCH, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-#ifdef SSBU_DRAGOON
     s->kmap_sig = kmap_sig;
-#endif
     s->have = 1; s->seq = ++saves; s->tag = rb_save_tag;
     ring_head = (int)(s - ring); ring_count++;
+<<<<<<< HEAD
     rb_keep_fibers = 1;
     double th4 = now_ms();
+=======
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
     if (keep) { held = 1; held_n = n; memory_untouched = 1; }   /* (a load follows at once: rb_load_age) */
     else release();
     double total = now_ms() - t0;
@@ -4881,10 +4975,9 @@ __declspec(noinline) int rb_save(Cpu *c, u64 frame) {
                 mstat.t[0], mstat.t[1], mstat.t[2], mstat.t[3], mstat.t[4], mstat.t[5], mstat.t[6], mstat.t[7], barrier ? " (new memory runs: older states dropped)" : "", mstat.hot, mstat.steady, sm_promoted, sm_demoted, mstat.calls, mstat.g_hot, mstat.g_steady, mstat.g_copied, skip_gpu > 0 ? " (left out)" : "", sm_cooled, sm_cool_back, nal, al_found, gpu_reprotected, skip_left);
         if (ph_on > 0) fprintf(stderr, "[rb] SAVE %lld: steady pages by their hash so far: %lld equal, %lld different, %lld compared byte for byte, %lld hashes set\n", saves, (long long)ph_n[0], (long long)ph_n[1], (long long)ph_n[2], (long long)ph_n[3]);
         fprintf(stderr, "[rb] SAVE %lld: %.1f ms (hold %.1f ms): guest memory %llu MB in %u regions; %u other threads (%llu KB of host stack), "
-                "main stack %llu KB (%#llx..%#llx, host thread %lu); %u switched-away fibers (%llu KB), %u more on stacks in use; %u setjmp records; "
-                "%d of %d states kept\n",
+                "main stack %llu KB (%#llx..%#llx, host thread %lu); %d of %d states kept\n",
                 saves, total, t1 - t0, mem_bytes >> 20, nregions, s->threads, hs.thread_bytes >> 10, s->main_n >> 10,
-                s->main.Rsp, s->main_base, GetCurrentThreadId(), hs.suspended, hs.fib_bytes >> 10, hs.in_use, hs.jmps, ring_count, ring_size);
+                s->main.Rsp, s->main_base, GetCurrentThreadId(), ring_count, ring_size);
     }
     return 1;
 }
@@ -4925,20 +5018,23 @@ static void main_on_scratch(void *unused) {
     RtlRestoreContext(&loading->main, NULL);
 }
 
-static const char FIBER_MISMATCH[] = "a guest thread is on another fiber than at the save";
-static char fiber_why[200];   /* (M7: which thread, and where it was and is: its own fiber or a job's) */
-static int fiber_now_in_job;  /* (that thread is in a job now: waiting may see it out; one in a job at the save is past) */
 static long long rb_fs_closed_loads;   /* (loads made with a game file closed since their save) */
 static const char *check(Cpu *c, u64 frame, u32 n, const Slot *s) {
     extern int rb_load_anyframe;   /* (hle_rb_core.c rb_wait_point: a load from the wait for the display) */
     if (frame != s->main_frame && !rb_load_anyframe) return "the safe point's stack pointer differs from the save";
+<<<<<<< HEAD
     if (current_fiber() != s->main_fiber || stack_base() != s->main_base) return "the main thread is on another fiber than at the save";
     if (n + kernel_rb_left(s->kernel) != s->threads) return "another number of guest threads than at the save";   /* (kernel.c, "late ends": one parked at its end then is not needed) */
+=======
+    if (stack_base() != s->main_base) return "the main thread's host stack base differs from the save";
+    if (n != s->threads) return "another number of guest threads than at the save";
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
     const char *why = kernel_rb_check(s->kernel);
     if (why) return why;
     for (LONG i = 0, nr = rec_count(); i < nr; i++) {
         if (rec_gone[i]) continue;
         RbThread *t = recs[i];
+<<<<<<< HEAD
         const ThrSave *ts = thr_of(s, i);
         if (t->kthread == c->thread || !parked(t)) continue;
         if (!ts || !ts->in_save) return "a guest thread that was not in the save";
@@ -4953,8 +5049,14 @@ static const char *check(Cpu *c, u64 frame, u32 n, const Slot *s) {
     u32 nlive = live_stacks(c->thread, live);
     why = fiber_rb_check(s->fibers, live, nlive);
     if (why) return why;
+=======
+        if (t->kthread == c->thread || !t->stopped) continue;
+        if ((u32)i >= s->nthr || !s->thr[i].in_save) return "a guest thread that was not in the save";
+        if (t->base != s->thr[i].saved_base) return "a guest thread's host stack base differs from the save";
+    }
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
     /* a game file open at the save and closed since (hle_fs.c): its handle is gone after the load. Refused (an older
-     * state is tried, as for a fiber); SSBU_RB_FS_LOAD=1: loaded anyway, counted and logged, as before */
+     * state is tried); SSBU_RB_FS_LOAD=1: loaded anyway, counted and logged, as before */
     if (fs_rb_closed_since(s->fs_mark, s->fs)) {
         static int loose = -1;
         if (loose < 0) { const char *e = getenv("SSBU_RB_FS_LOAD"); loose = e && *e == '1'; }
@@ -4964,11 +5066,18 @@ static const char *check(Cpu *c, u64 frame, u32 n, const Slot *s) {
     }
     return NULL;
 }
-/* (M7) loads refused because a thread was on another fiber, and how many a retry saved; hle_rb_core.c reports them */
 long long rb_fiber_refused, rb_fiber_retried_ok;
 
+<<<<<<< HEAD
 static void host_load_kernel(HostLoad *h) {
     const Slot *s = h->s;
+=======
+/* What a load puts back besides guest memory and the threads' stacks. With marks the thread that loads does it while the copy
+ * threads work, unless pages came or went. */
+typedef struct HostLoad { Slot *s; int done; } HostLoad;
+static void host_load_kernel(void *p) {   /* (the signals of what is behind it need it done) */
+    const Slot *s = ((HostLoad *)p)->s;
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
     step("kernel");
     double t0 = now_ms();
     kernel_rb_load(s->kernel);
@@ -4976,9 +5085,7 @@ static void host_load_kernel(HostLoad *h) {
     nv_rb_closed_load(s->nv_files);
     rb_movie_load(&s->movie);
     fs_rb_load(s->fs, s->fs_mark);   /* (the RomFS handles as at the save: SSBU_RB_FS_ROM) */
-#ifdef SSBU_DRAGOON
     if (MARKED) { kmap_sig = s->kmap_sig; kernel_rb_map_changed = 0; } else
-#endif
     kmap_refresh();
     h->t[0] = t1 - t0; h->t[1] = now_ms() - t1;
 }
@@ -4998,6 +5105,7 @@ static void host_load_rest(HostLoad *h) {
     ipc_rb_load(s->ipc);
     rb_map_load(s->map);
 }
+<<<<<<< HEAD
 static void host_load(HostLoad *h) {   /* (this order: the signals of what comes after the kernel wait for the load's end, kernel_rb_load) */
     host_load_kernel(h);
     host_load_fibers(h);
@@ -5011,6 +5119,9 @@ static void host_back_fibers(void *p) { host_load_fibers(p); }
 static void host_back_setjmps(void *p) { host_load_setjmps(p); }
 static void (*const host_back[HOST_LOAD])(void *) = {host_back_kernel, host_back_fibers, host_back_setjmps};
 #endif
+=======
+static void (*const host_load[HOST_LOAD])(void *) = {host_load_kernel};
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
 
 /* Back to the state saved `age` saves ago (0: the newest). Returns only if refused; otherwise the
  * game goes on from that save's rb_save call. */
@@ -5029,6 +5140,7 @@ void rb_load_age(Cpu *c, u64 frame, int age) {
     double lt_hold = now_ms();
     int prof_on = sm_on, prof_untouched = memory_untouched;
     const char *why = check(c, frame, n, s);
+<<<<<<< HEAD
     double lt_check = now_ms();
     /* M7, 4 players (4P1: 29 loads refused on PC 2, every retry the next frame too, until the guess was past the
      * states kept: a desync): a thread on another fiber than at the save may be in the middle of a job that ends in a
@@ -5064,6 +5176,8 @@ void rb_load_age(Cpu *c, u64 frame, int age) {
             refused++; release(); return;
         }
     }
+=======
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
     if (why) { refused++; fprintf(stderr, "[rb] LOAD refused: %s\n", why); release(); return; }
     /* (the load goes ahead: cut the thrown-away frame's queued GPU work before settling gdef, so gdef_settle
      * does not wait for the frame that is about to be discarded to finish drawing; keep it when reloading the
@@ -5084,6 +5198,7 @@ void rb_load_age(Cpu *c, u64 frame, int age) {
     on_scratch = 0;
     for (LONG i = 0, nr = rec_count(); i < nr; i++) if (!rec_gone[i]) { recs[i]->abort = 0; recs[i]->ld = thr_of(s, i); }
     step("threads to their scratch stacks");
+<<<<<<< HEAD
     if (movers) park_set(load_ev);
     for (u32 looks = 0; (u32)on_scratch < movers;) spin_look(&looks);
     for (LONG i = 0, nr = rec_count(); i < nr; i++)
@@ -5092,6 +5207,17 @@ void rb_load_age(Cpu *c, u64 frame, int age) {
     static u64 live[KERNEL_THREADS + 1];
     HostLoad host = {.s = s, .live = live, .nlive = live_stacks(c->thread, live)};
     ld_host_of = &host; ld_host = 0;
+=======
+    if (to_copy) {
+        SetEvent(load_ev);
+        while ((u32)on_scratch < to_copy) SwitchToThread();
+        for (LONG i = 0; i < nrecs; i++)
+            if (recs[i]->stopped == STOPPED_PARKED && !(recs[i]->ld && recs[i]->ld->in_save)) recs[i]->abort = 1;
+        ResetEvent(load_ev);
+    }
+    static HostLoad hl;
+    hl.s = s;
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
     double lt_scratch = now_ms();
     /* (the GPU's queue may read memory a load writes, and write memory it restores: drained first. With the GPU's
      * memory left out of the states, SSBU_RB_SKIP_GPU, a load writes none of what the GPU reads or writes: the
@@ -5128,8 +5254,8 @@ void rb_load_age(Cpu *c, u64 frame, int age) {
     double lt_f0 = now_ms();
     for (int a = 0; a < age; a++) slot_free(slot_at(a));   /* (the newer states) */
     ring_head = (int)(s - ring); ring_count -= age;
-#ifdef SSBU_DRAGOON
     if (!(MARKED && mk_kept))   /* (mk_load: else the shadow stays ahead of the state) */
+<<<<<<< HEAD
 #endif
     undo_empty(&s->undo);
     double lt_k0 = now_ms();
@@ -5138,8 +5264,12 @@ void rb_load_age(Cpu *c, u64 frame, int age) {
     if (check_after) memory_check(age || !MARKED ? "the undo records" : "the load");   /* (memory and the shadow, after the undo records: contents and presence; after the kernel's map is that
                                                                                          * state's: the check in memory_load is before that, and calls pages it committed again present in one of them only) */
 #ifdef SSBU_DRAGOON
+=======
+    UNDO_NONE(s->undo);
+    if (!hl.done) for (u32 i = 0; i < HOST_LOAD; i++) host_load[i](&hl);
+    if (check_after && (age || MARKED)) memory_check(age ? "the undo records" : "the load");   /* (once the kernel's map is that state's) */
+>>>>>>> 810876a5 (Phase 0: drop AOT recompilation, run-ahead, host fibers, and host setjmp)
     if (check_after == 3 && MARKED) mk_sums_check(s->sums);
-#endif
     step("threads' stacks, then this thread's");
     double lt_host = now_ms();
     rb_load_parts[0] += lt_hold - load_t0; rb_load_parts[1] += lt_scratch - lt_hold; rb_load_parts[2] += lt_drain - lt_scratch;
@@ -5202,7 +5332,6 @@ static void finish_load(void) {
     kernel_rb_load_done();   /* (every stack the save's again: the signals that came during the load wake their waiters now) */
     double lt_back = now_ms();
     loads++;
-#ifdef SSBU_DRAGOON
     const int left = rt_marks && mk_leave(wake_replaced);   /* (a copy thread wakes them, once they are let go) */
     release();
     if (!left) wake_replaced();

@@ -71,8 +71,13 @@ const RtModule *dragoon_nro_load(const u8 *raw, u64 raw_size, u64 base, const ch
 const RtModule *dragoon_nro_from_file(const char *path, u64 base, const char *name_override, int own_exports,
                                       u8 **image_out, u64 *image_size_out, char *why, size_t n);
 
-/* What tools/dragoon.py compiles in: a number for the set of native functions that there are, which a plugin's file must
- * have too, and the code patches of the game's program (tools/recomp.py CODE_PATCHES) by build id, with the word there. */
+/* What tools/dragoon.py compiles in: the runtime's wrapped/exported functions table, a number for the set of native
+ * functions that there are, and the code patches of the game's program by build id. */
+typedef void RtGameFn(void);
+typedef struct RtGameFunc { const char *name; RtGameFn *fn; u64 addr; GuestFn **orig; } RtGameFunc;
+extern const RtGameFunc rt_game_funcs[];
+extern const u32 rt_game_func_count;
+
 typedef struct RtBuiltPatch { const char *build_id; u32 was; RtPatch patch; } RtBuiltPatch;
 extern const u64 rt_dragoon_runtime;
 extern const RtBuiltPatch rt_dragoon_patches[];
@@ -80,10 +85,6 @@ extern const u32 rt_dragoon_patch_count;
 
 /* host.c: the dispatch table's function for this address, or NULL where the guest's own code runs. */
 GuestFn *rt_native_at(u64 addr);
-/* hle_setjmp.c: a guest setjmp and longjmp. The second gives where the guest goes on if its frame is below `bottom`,
- * else 0, and nothing has changed. */
-void rt_guest_setjmp(Cpu *c);
-u64 rt_guest_longjmp(Cpu *c, u64 bottom);
 
 #ifdef __cplusplus
 }
