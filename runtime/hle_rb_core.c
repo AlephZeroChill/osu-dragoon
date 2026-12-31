@@ -27,7 +27,6 @@
 #include "host.h"
 #include "net_results.h"   /* (MatchMastery: rb_mastery_take) */
 int rb_on, rb_log;
-int rb_lite_skip(Cpu *c, int group) { (void)c; (void)group; return 0; }
 int rb_vi_catchup(void) { return 0; }
 int rb_dequeue_pick(u64 freemask, int dflt) { (void)freemask; return dflt; }
 void rb_job_kick(Cpu *c, GuestFn *orig) { orig(c); }
@@ -507,9 +506,7 @@ static struct FFrame *ring_first;   /* by logic frame */
  * (ipc_vi.c's vsync thread neither waits for the refresh nor presents while rb_fast > 0), as
  * rollback must, within a frame. SSBU_RB_FAST=0: at normal speed, shown (the M3 test). */
 extern volatile LONG rb_fast;   /* (kernel.c) */
-static int skip_mask = -1, lite_mask = -1;
-static volatile int lite_in_post;   /* (below: lite_skipped_now) */
-static long long kicks_skipped, lite_skipped;
+static long long hidden_frames;
 static int fast_on = -1;
 static long long caught_up;
 static double catchup_ms, catchup_max;
@@ -679,7 +676,7 @@ void rb_pad(u32 id, u64 *buttons, i32 *lx, i32 *ly, i32 *rx, i32 *ry, i32 *lt, i
         int b = d < -1 || d > 2 ? 0 : d + 2;
         InterlockedIncrement64(&pr_hist[other][b]);
         if (id == 0) InterlockedIncrement64(&pr_reads_p0);
-        if (!other) { bn_mark(id == 0 ? "poll0" : "poll", lf); lite_in_post = 0; }
+        if (!other) bn_mark(id == 0 ? "poll0" : "poll", lf);
     }
     if (net_pad_for(id, ld32(LOGIC_FRAME), buttons, lx, ly, rx, ry, lt, rt)) {   /* (loop mode: the bots, M5) */
         if (net_mode == 2) *buttons &= ~(1ull << 10);   /* (the other players' too, as they came) */
@@ -980,9 +977,9 @@ static void ring_test(Cpu *c, u64 frame) {
                     ring_saves ? ring_save_ms / ring_saves : 0, ring_save_max, ring_loads ? ring_load_ms / ring_loads : 0, ring_load_max);
             if (caught_up)
                 fprintf(stderr, "[rb] ring test: back %lld frames and caught up again, unseen: %.1f ms mean (max %.1f) over %lld loads, "
-                        "%.1f ms a frame run again (with its save); left out of the re-run frames: %lld kicks (mask %d), %lld presentation calls (mask %d)\n",
+                        "%.1f ms a frame run again (with its save); hidden frames: %lld\n",
                         ring_depth, catchup_ms / caught_up, catchup_max, caught_up,
-                        (catchup_ms / caught_up - (ring_loads ? ring_load_ms / ring_loads : 0)) / ring_depth, kicks_skipped, skip_mask, lite_skipped, lite_mask);
+                        (catchup_ms / caught_up - (ring_loads ? ring_load_ms / ring_loads : 0)) / ring_depth, hidden_frames);
             for (int k = 0; k < 2; k++)
                 if (fp_n[k])
                     fp_report(k);
@@ -3651,7 +3648,6 @@ static void net_step(Cpu *c, u64 frame) {
         catch_last = 1;
         gc_catch_tick = 1; gc_frame_ms = 0;
     } else if (rb_fast > 0 && catch_n < 16) catch_at[++catch_n] = now_ms();
-    lite_in_post = rb_fast > 0;   /* (a frame run again, from its safe point to its poll: rb_pad clears it) */
     if (lf_new) rg_frame(key);
     {   /* (tests: SSBU_RB_TEST_OWN=<logic frame>: on player 1's game a script generator is one bit off from that frame on, in every run of
          * it until the first resync: a fault of this PC alone, with every pad right. The split log's line for it is "OWN RUN DIFFERS") */
@@ -4057,20 +4053,24 @@ static void net_step(Cpu *c, u64 frame) {
     if (test_case(2, "SSBU_RB_TEST_DROP", key, NULL)) { fprintf(stderr, "[rb] TEST: every state dropped (logic frame %u)\n", key); rb_release_held(); rb_ring_drop(); }
     net_rollback(c, frame, key, m);
 }
+static void rb_hidden_catchup(Cpu *c, u64 frame);
 /* Post-load bookkeeping after rb_load_age succeeds in net_rollback. */
-static void net_after_load(void) {
+static void net_after_load(Cpu *c, u64 frame) {
     void same_pass_safe_point(void);
+    int draw_late_safe_point(void);
     int outside = rb_load_anyframe;
     rb_io_loaded();
-    rb_load_anyframe = 0; lite_in_post = 1;
+    rb_load_anyframe = 0;
     logic_frame_loaded(); catch_total = pending_fast; rb_fast = pending_fast; catch_from = key_now();
     catch_depth = (int)pending_fast; catch_n = 0; catch_at[0] = now_ms(); catch_load_ms = catch_at[0] - ring_load_t0;
     if (bn_on_ > 0) bn_load += catch_load_ms;
     bn_mark("loaded", catch_from);
     if (outside) {
+        draw_late_safe_point();
         if (S.in_fight && !S.idle) { void gpu_queue_round(void); gpu_queue_round(); }
         fp_out = now_ms();
         same_pass_safe_point();
+        rb_hidden_catchup(c, frame);
     }
 }
 /* The rollback for a wrong guess at logic frame m, this game at (or, from the wait for the display, about to reach) the
@@ -4157,7 +4157,7 @@ static int net_rollback(Cpu *c, u64 frame, u32 key, u32 m) {
     if (!first_load) { first_load = 1; fprintf(stderr, "[rb] the fight's first rollback: from logic frame %u back to %u\n", key, found); fflush(stderr); }
     if (rb_load_age(c, frame, age)) {
         if (first_load == 1) { first_load = 2; fprintf(stderr, "[rb] the fight's first rollback: the older state is back (%.1f ms)\n", now_ms() - ring_load_t0); fflush(stderr); }
-        net_after_load();
+        net_after_load(c, frame);
         return 1;
     }
     net_rollbacks--; net_rerun -= depth; net_depth[depth < 15 ? depth : 15]--;
@@ -4171,7 +4171,7 @@ static int net_rollback(Cpu *c, u64 frame, u32 key, u32 m) {
         pending_fast = d;
         rb_hist_add(key, tag, 1);
         solo_loading = tag;
-        if (rb_load_age(c, frame, older)) { net_after_load(); return 1; }
+        if (rb_load_age(c, frame, older)) { net_after_load(c, frame); return 1; }
         net_rollbacks--; net_rerun -= d; net_depth[d < 15 ? d : 15]--; net_older--;
     }
     rb_catchup = 0;   /* (every load refused) */
@@ -6026,79 +6026,15 @@ static void frame_end_after(Cpu *c, const u64 args[8], void *ctx) {
     if (p1 && (ld32(p1) == 0xF0044007u || ld32(p1) == 0xF0044005u)) st32(p1, 0);
 }
 
-/* ---- M4: re-run frames without their drawing --------------------------------------------
- * While rb_fast > 1 (the frames a load runs again, all but the last, whose picture is shown next),
- * the main loop's presentation work is left out, as ssbu-recomp's rollback re-run passes do
- * (runahead.c ra_kick2 and ring_simulation.c's "lite" list, 13.0.4 addresses mapped by that
- * project's verified table, hostrt.c g_code_13_0_5):
- *  - SSBU_RB_SKIP=<mask> (default 0; was 49, the PR's, which crashed long fights): the job-group kicks (FUN 0x7103549720) called
- *    from: 1 the render preparation (0x710374a0d4 - the safe point's own call - 0x710374baa8,
- *    0x710374bad8, 0x710374bb08); 16 preparation list A (0x7103749aac); 32 list B (0x7103749b48);
- *  - SSBU_RB_LITE=<mask> (default 48: all but 1, 2, 4, 8 and 64, see skip_flags): the presentation callees of the main loop (FUN
- *    0x7103747820, 0x6000 bytes), by group: 1 camera, 2 UI, 4 lighting, 8 render layers,
- *    16 recorder, 32 dynamic resolution, 64 effect emitter tick; each returns a fixed value.
- * The fight hash then says whether the frames after are still the same. */
-#define MAIN_LOOP_LO 0x7103747820ull
-#define MAIN_LOOP_HI 0x710374d820ull
-static void skip_flags(void) {
-    const char *e = getenv("SSBU_RB_SKIP"), *l = getenv("SSBU_RB_LITE");
-    skip_mask = e && *e ? atoi(e) : 0;   /* (was 49, the PR's: leaving the job-group kicks out of re-run frames crashed long
-                                          * fights - a null read in the job system or the game after some 4 000 - 14 000 logic
-                                          * frames of rollbacks, often as the fight ended; the very same fight (stress3 / stress4,
-                                          * bots, 6359 frames) crashed at the winner screen with 49 and finished with 0) */
-    lite_mask = l && *l ? atoi(l) : 48;    /* (not 1, the camera, was 49: every load puts it back too, and with it left out the
-                                            * frames run again did not move it on, so it fell behind by as many frames as each
-                                            * rollback went back) */   /* (not 64 either, the effect emitter tick: effects made in re-run frames and never ticked crashed the
-                                            * fight's end after many rollbacks - main+0x35c4580 - the same fight crashing with it skipped (stress5)
-                                            * and finishing twice without (stress7) and with no lite skips at all (stress6)) */   /* (not 4, lighting: fighters and items drew flat green from then on, and it saved nothing measurable;
-                                            * not 2, UI: the HUD's animations ("GO!", the stock counter after a KO) jittered and stuck in the game
-                                            * that rolled back most, every load putting them back and the re-run frames not moving them on: ui1;
-                                            * not 8, the render layers, while the UI runs: was 57, and after some rollbacks of 2 frames or more
-                                            * the next picture's HUD looked drawn twice over - for one picture the see-through name bars went solid
-                                            * black and the stock icons brighter, a flicker under lag (why is not traced). Ring test 300,10,7, 400
-                                            * pictures compared: 17 to 25 such pictures a run with 57, none with 49 or 0, none without rollbacks; the
-                                            * same with the catch-ups hidden as a net one's (SSBU_RB_RING_HIDE=1): 15 with 57, none with 49; the
-                                            * catch-ups not measurably slower) */
+/* ---- Hidden catch-up frames (SSBU_RB_HIDE=1, default on; 0: full main loop for every re-run frame) --------
+ * Runs unseen rollback catch-up frames directly inside rb_safe_point_after via draw_late_hidden_frame()
+ * (hle_latency.c), skipping draw command recording and submission until the trailing frame(s) that present. */
+static int rb_hide_want(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("SSBU_RB_HIDE"); v = !(e && *e == '0'); }
+    return v;
 }
-static int kick_skipped(u64 lr) {
-    if (rb_fast <= 1) return 0;
-    if (skip_mask < 0) skip_flags();
-    int prep = lr == SAFE_POINT || lr == 0x710374baa8ull || lr == 0x710374bad8ull || lr == 0x710374bb08ull;
-    int la = lr == 0x7103749aacull, lb = lr == 0x7103749b48ull;
-    if (((skip_mask & 1) && prep) || ((skip_mask & 16) && la) || ((skip_mask & 32) && lb)) { kicks_skipped++; return 1; }
-    /* 2: the render list's kick (0x710374c688). Its culling job sets a byte the main loop spins on
-     * (13.0.4 0x7103749f48), [0x71053375a8] + 0x140 (13.0.4 0x71053365a8, data one page on): set
-     * here instead, as the PR's runahead.c ra_kick2 does. The PR measured 0.3% of the picture changed.
-     * HERE IT CRASHES (rend_crash: a task worker calls a stale pointer from the job runner in the
-     * first rollbacks): not in the default mask. */
-    if ((skip_mask & 2) && lr == 0x710374c688ull) {
-        u64 p = ld64(0x71053375a8ull);
-        if (p) st8(p + 0x140, 1);
-        kicks_skipped++;
-        return 1;
-    }
-    return 0;
-}
-/* (round 6) SSBU_RB_LITE_POST1=1 (off: its pictures not looked at yet): the catch-up's last frame leaves its presentation
- * work out too until it reads its pads - from its safe point to the poll the main loop finishes the frame BEFORE the one
- * shown (1.4 ms against 0.55 lite); from the poll on it is the frame shown, and runs whole as before. */
-static int lite_post1 = -1; static volatile int lite_in_post;
-static int lite_skipped_now(Cpu *c, int grp) {
-    if (lite_post1 < 0) { const char *e = getenv("SSBU_RB_LITE_POST1"); lite_post1 = e && *e == '1'; }
-    if (rb_fast <= 0 || (rb_fast == 1 && !(lite_post1 && lite_in_post))) return 0;
-    /* The game records a picture's passes a frame before it hands them to the GPU, and group 1 is where: the picture shown
-     * after a catch-up (submitted with 1 frame left) is recorded with 2 left. Left out there too, all its draws went to no
-     * target, or to one left set (an effect on the finished picture), and what was shown was that buffer's old picture:
-     * 3 frames back, for one frame, at every rollback of 2 frames or more. */
-    if (grp == 1 && rb_fast == 2) return 0;
-    if (lite_mask < 0) skip_flags();
-    u64 lr = c->x[30];
-    if (!(lite_mask & grp) || lr < MAIN_LOOP_LO || lr >= MAIN_LOOP_HI) return 0;
-    lite_skipped++;
-    return 1;
-}
-/* (hle_rb_wraps.c: the presentation callees' wraps ask this) */
-int rb_lite_skip(Cpu *c, int group) { return lite_skipped_now(c, group); }
+int rb_lite_skip(Cpu *c, int group) { (void)c; (void)group; return 0; }
 
 /* ---- SKIPF and the Lua collector (SSBU Arena's 4774203 / f9b673b and 0bde20e, ported as switches; ON by default since
  * v0.5.0, round 7: SSBU_RB_SKIPF=37 (was 63, then 53; bits 1, 3 and 4 run, see rb_skipf), SSBU_RB_GC_RERUN=0, SSBU_RB_GC_CATCH=0 - pairs of games stayed identical with them;
@@ -7627,6 +7563,38 @@ static void record_before_steps(Cpu *c) {
 /* Runs as a return-trampoline post-hook (dragoon_hook_after) from go_on so the frame below is
  * identical on every safe point (whether the kick ran or was skipped) and host depth stays 0. */
 void same_pass_safe_point(void);
+int draw_late_to_pose(void);
+int draw_late_hide_leave(void);
+void draw_late_hidden_frame(Cpu *c, void (*kick)(Cpu *));
+void rb_kick_now(Cpu *c);
+int game_fight_on(void);
+
+static void rb_hidden_catchup(Cpu *c, u64 frame) {
+    if (!rb_hide_want()) return;
+    while (rb_fast > draw_late_hide_leave() && S.in_fight && game_fight_on() && draw_late_to_pose()) {
+        double ht0 = now_ms();
+        draw_late_hidden_frame(c, rb_kick_now);
+        hidden_frames++;
+        fp_in = now_ms(); fp_fast = rb_fast > 1 ? 1 : 2; fp_loaded = 0;
+        double hgame = fp_in - ht0;
+        safe_point(c, frame);
+        double hcen = fp_census_last;
+        if (clock_on) rb_clock_frame(S.in_fight || (net_countdown && net_early_on()), rt_now_ns());
+        savestates(c, frame);
+        double hout = now_ms();
+        if (fp_fast && !fp_loaded) {
+            int k = fp_fast - 1;
+            fp_n[k]++;
+            fp_sum[k][0] += hgame; fp_sum[k][1] += hcen;
+            fp_sum[k][2] += rb_save_ms[0]; fp_sum[k][3] += rb_save_ms[1]; fp_sum[k][4] += rb_save_ms[2] - rb_save_ms[0] - rb_save_ms[1];
+            fp_sum[k][5] += hout - fp_in - hcen - rb_save_ms[2] - fp_hash_last;
+            fp_sum[k][6] += fp_hash_last;
+        }
+        fp_out = hout;
+        same_pass_safe_point();
+    }
+}
+
 __attribute__((noinline)) static void rb_safe_point_after(Cpu *c, u64 user) {
     (void)user;
     uintptr_t frame = (uintptr_t)__builtin_frame_address(0);
@@ -7660,22 +7628,20 @@ __attribute__((noinline)) static void rb_safe_point_after(Cpu *c, u64 user) {
     }
     fp_out = out;
     same_pass_safe_point();   /* (after a load this is the save's pass) */
+    rb_hidden_catchup(c, frame);
 }
 
 void rb_job_kick(Cpu *c, GuestFn *orig) {
     if (!rb_on) { if (orig) dragoon_wrapped_last(c, 0x7103549720ull, orig); else c->x[0] = 0; return; }
     u64 lr = c->x[30];
-    int is_sp = (lr == SAFE_POINT);
-    int skip = kick_skipped(lr);
-    if (is_sp) {
+    if (lr == SAFE_POINT) {
         dragoon_hook_after(c, rb_safe_point_after, 0);
-        if (skip) return;
         if (!orig) { c->x[0] = 0; return; }
         dragoon_wrapped_last(c, 0x7103549720ull, orig);
         return;
     }
-    if (!skip && orig) dragoon_wrapped_last(c, 0x7103549720ull, orig);
-    else if (!orig) c->x[0] = 0;
+    if (orig) dragoon_wrapped_last(c, 0x7103549720ull, orig);
+    else c->x[0] = 0;
 }
 
 /* Nothing in this fight needs the savestates: no net mode, no test mode, and SSBU_RB not asked for by hand. */

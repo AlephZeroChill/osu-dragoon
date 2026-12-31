@@ -114,6 +114,7 @@ static int late_on(void) {
     return v;
 }
 static int late_to_pose(void) { return ld64(LATE_ENTRY) == LATE_NOTHING; }   /* (list A left the posing of this pass out) */
+int draw_late_to_pose(void) { return late_on() && late_to_pose(); }
 static float ldf(u64 at) { u32 v = ld32(at); float f; memcpy(&f, &v, 4); return f; }
 static void late_st8(u64 at, u8 v) { rb_guest_writing(G2W(at, 1), 1); st8(at, v); }
 static void late_st32(u64 at, u32 v) { rb_guest_writing(G2W(at, 4), 4); st32(at, v); }
@@ -415,6 +416,55 @@ void draw_late_run(Cpu *c, u64 lr, void (*kick)(Cpu *)) {
     for (int i = 0; i < 8; i++) c->v[8 + i] = keep_v[i];
 }
 
+/* ---- Hidden rollback catch-up frame (ported from Drawcia's Game::HiddenFrame) ------------------------------
+ * Runs one unseen catch-up logic frame directly at the safe point (0x710374a0d4): waits for the pass's early
+ * jobs, runs the picture-recording wait and the logic frame itself (0x710374c6d4..0x710374cbec), then runs the
+ * post-logic state updates that subsequent frames depend on (effect aging, HUD jobs, posing, camera, effects
+ * prepare) without recording or submitting any draw commands. */
+#define HIDE_STEPS_DONE   0x710593b460ull
+#define HIDE_PASSES       0x710593b4ccull
+#define HIDE_PIC_WAIT_END 0x710374a508ull
+#define HIDE_LOGIC_START  0x710374c6d4ull
+#define HIDE_LOGIC_END    0x710374cbecull
+#define HIDE_LOGIC_TASKS  0x260ull
+#define HIDE_LOGIC_X28    0x7105339860ull
+
+void draw_late_hidden_frame(Cpu *c, void (*kick)(Cpu *)) {
+    u64 keep[31];
+    V128 keep_v[8];
+    for (int i = 0; i < 31; i++) keep[i] = c->x[i];
+    for (int i = 0; i < 8; i++) keep_v[i] = c->v[8 + i];
+    const u64 sp = c->sp;
+
+    static const u64 early_jobs[3] = {0x71053330e8ull, 0x7105333160ull, 0x7105333070ull};
+    for (int i = 0; i < 3; i++) late_wait(c, early_jobs[i]);
+
+    late_st32(HIDE_STEPS_DONE, 0);
+    late_running = 1;
+    c->x[22] = ld64(LATE_SETUP_X22);
+    late_part(c, LATE_SETUP_WAIT, HIDE_PIC_WAIT_END);
+
+    c->x[24] = ld64(sp + HIDE_LOGIC_TASKS);
+    c->x[26] = 1;
+    c->x[28] = HIDE_LOGIC_X28;
+    late_part(c, HIDE_LOGIC_START, HIDE_LOGIC_END);
+
+    u64 effects = ld64(ld64(LATE_EFFECTS));
+    late_soft = effects ? ld8(effects + EFFECTS_SOFT) : 0;
+    late_setup_left = 0;
+    late_after_logic(c, kick);
+    late_camera(c);
+    late_prepare(c);
+    late_aged = 0;
+    late_hud_moved = 0;
+    late_running = 0;
+    late_st32(HIDE_PASSES, ld32(HIDE_PASSES) + 1);
+
+    c->sp = sp;
+    for (int i = 0; i < 31; i++) c->x[i] = keep[i];
+    for (int i = 0; i < 8; i++) c->v[8 + i] = keep_v[i];
+}
+
 /* ---- A picture's commands given in the pass that recorded them (on; SSBU_SAME_PASS=0 turns it off; Dragoon) ----------------
  * The main loop leaves a picture's commands to its workers. At the top of each pass (0x7103749b78) FUN 0x710384fa10 gives the
  * graphics card those that the pass BEFORE the last one recorded, right behind the window buffer just queued, and chooses the
@@ -448,6 +498,8 @@ static int same_on(void) {
 /* (any thread) Whether the buffer queued last is to wait for its commands: also in the first pass after such ones, whose buffer
  * gets none (it says so at once) */
 int same_pass_now(void) { return same.now || same.before; }
+/* How many trailing catch-up frames must run the full main loop to be drawn (0 with SAME_PASS, 1 with FRAME_INDEX=1, 2 with 2). */
+int draw_late_hide_leave(void) { return same.now ? 0 : frame_index_shift() == 1 ? 1 : 2; }
 /* (hle_rb_wraps.c, the safe point's end: saved, loaded, and the wait for the display over) */
 void same_pass_safe_point(void) {
     if (!same_on()) return;

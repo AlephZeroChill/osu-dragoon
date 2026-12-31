@@ -725,7 +725,10 @@ static void system_instruction(Cpu *c, u64 pc) {
 
 static bool go_on(Cpu *c, const u64 back, const u64 bottom, bool original, bool slice) {
     for (;;) {
-        if (slice && __atomic_load_n(&c->stop, __ATOMIC_ACQUIRE)) return false;
+        if (slice && __atomic_load_n(&c->stop, __ATOMIC_ACQUIRE)) {
+            c->run_original = original ? 1 : 0;
+            return false;
+        }
         if (c->pc == DRAGOON_HOOK_RETURN) {
             while (c->pc == DRAGOON_HOOK_RETURN) {
                 /* Match the topmost hook for the current stack pointer (fiber-safe), pruning any
@@ -750,7 +753,10 @@ static bool go_on(Cpu *c, const u64 back, const u64 bottom, bool original, bool 
                 if (h.post) h.post(c, h.user);
                 runs_here(c);
                 if (c->pc == back && c->sp == bottom) return true;
-                if (slice && __atomic_load_n(&c->stop, __ATOMIC_ACQUIRE)) return false;
+                if (slice && __atomic_load_n(&c->stop, __ATOMIC_ACQUIRE)) {
+                    c->run_original = 0;
+                    return false;
+                }
             }
             continue;
         }
@@ -760,6 +766,8 @@ static bool go_on(Cpu *c, const u64 back, const u64 bottom, bool original, bool 
             runs_here(c);
             original = c->pc == at;   /* (a native one may have it go on elsewhere: rt_inline_native) */
         }
+        const u64 start_pc = c->pc;
+        const bool was_original = original;
         dragoon_event e = original ? dragoon_run_original(engine, c) : dragoon_run(engine, c);
         original = false;
         if (marks) kernel_rb_passed(c->thread);   /* (compiled code has written all that it has marked) */
@@ -767,10 +775,14 @@ static bool go_on(Cpu *c, const u64 back, const u64 bottom, bool original, bool 
         if (pc == DRAGOON_HOOK_RETURN) continue;
         if (pc == back && c->sp == bottom) return true;
         if (e.kind == DRAGOON_STOPPED) {
-            if (slice) return false;
+            if (was_original && pc == start_pc) original = true;
+            if (slice) { c->run_original = original ? 1 : 0; return false; }
             continue;
         }
-        if (e.kind == DRAGOON_DEADLINE) continue;
+        if (e.kind == DRAGOON_DEADLINE) {
+            if (was_original && pc == start_pc) original = true;
+            continue;
+        }
         if (e.kind == DRAGOON_INTERPRET && is_code(pc)) {
             system_instruction(c, pc);
             continue;
@@ -854,12 +866,13 @@ static void run(Cpu *c, u64 at, bool original) {
     if (__builtin_expect(in_leaf, 0)) rt_fatal("the native function at %#llx is a leaf (dragoon_leaf), but it runs the guest's code at %#llx", (unsigned long long)c->called, (unsigned long long)at);
     /* (a new fiber starts with its own entry as the return address: it is never left that way) */
     const u64 back = c->x[30] == at ? UINT64_MAX : c->x[30], bottom = c->sp, outer_pc = c->pc, outer_back = c->back, outer_bottom = c->bottom;
-    const u32 depth = c->depth + 1;
+    const u32 depth = c->depth + 1, outer_orig = c->run_original;
     if (!c->table) prepare(c);
     if (depth > __atomic_load_n(&deepest, __ATOMIC_RELAXED)) __atomic_store_n(&deepest, depth, __ATOMIC_RELAXED);
     hold(back);
     runs_here(c);
     c->pc = at;
+    c->run_original = 0;
     bool returned = false;
     for (;;) {
         c->back = back;
@@ -874,6 +887,7 @@ static void run(Cpu *c, u64 at, bool original) {
     c->pc = outer_pc;
     c->back = outer_back;
     c->bottom = outer_bottom;
+    c->run_original = outer_orig;
     c->depth = depth - 1;
 }
 
@@ -884,15 +898,18 @@ int dragoon_run_slice(Cpu *c, u64 back, u64 bottom) {
     hold(back);
     runs_here(c);
     bool returned = false;
+    bool orig = c->run_original != 0;
+    c->run_original = 0;
     u64 at = c->pc;
     for (;;) {
         c->back = back;
         c->bottom = bottom;
         c->depth = depth;
         c->called = 0;
-        if (finish(c, back, bottom, false, true, &returned, &at)) break;
+        if (finish(c, back, bottom, orig, true, &returned, &at)) break;
         runs_here(c);
         c->pc = at;
+        orig = false;
     }
     c->depth = depth - 1;
     return returned ? 1 : 0;

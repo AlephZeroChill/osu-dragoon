@@ -8,7 +8,6 @@
  * (hle_each_frame.c), which hle_rb_core.c registers on. */
 #include "host.h"
 
-int rb_lite_skip(Cpu *c, int group);                    /* a re-run frame leaves this presentation group out */
 void rb_job_kick(Cpu *c, GuestFn *orig);                /* the task workers' kick: the safe point */
 void rb_tree_node(Cpu *c, GuestFn *orig);               /* the task tree's walk (SSBU_RB_TREE) */
 void rb_rand_draw(Cpu *c, GuestFn *orig, int which);    /* the script random generators (0 rand, 1 randf) */
@@ -46,50 +45,23 @@ HLE_WRAP(7103549720) {
     }
     rb_job_kick(c, orig);
 }
-static void kick_now(Cpu *c) { rb_job_kick(c, f_7103549720_orig); }
+void rb_kick_now(Cpu *c) { rb_job_kick(c, f_7103549720_orig); }
 
-/* The main loop's presentation callees, by group (SSBU_RB_LITE): each returns `ret` when a
- * re-run frame leaves it out. 1 camera, 2 UI, 4 lighting, 8 render layers, 16 recorder,
- * 32 dynamic resolution, 64 the effect emitters' tick. */
-#define LITE(a, group, ret) do { if (rb_lite_skip(c, group)) { c->x[0] = (ret); return; } WRAPPED_LAST(c, a); } while (0)
+/* Presentation callees deferred until after the logic frame by hle_latency.c (SSBU_DRAW_LATE). */
 /* signature: 16 words, sha256 f789212bc42da8c1 */
-HLE_WRAP(710361d5f0) { if (draw_late_camera(c)) return; LITE(710361d5f0, 1, 0); }
+HLE_WRAP(710361d5f0) { if (draw_late_camera(c)) return; WRAPPED_LAST(c, 710361d5f0); }
 /* signature: 16 words, sha256 e34905d68bcf5199 */
-HLE_WRAP(7103618c80) { if (draw_late_camera(c)) return; LITE(7103618c80, 1, 0); }
+HLE_WRAP(7103618c80) { if (draw_late_camera(c)) return; WRAPPED_LAST(c, 7103618c80); }
 /* signature: 16 words, sha256 37f50293dde03309 */
-HLE_WRAP(7103864cb0) { if (draw_late_camera(c)) return; LITE(7103864cb0, 1, 0); }
+HLE_WRAP(7103864cb0) { if (draw_late_camera(c)) return; WRAPPED_LAST(c, 7103864cb0); }
 /* signature: 16 words, sha256 6b0f9737340e8575 */
-HLE_WRAP(7103619630) { if (draw_late_camera(c)) return; LITE(7103619630, 1, 0); }
+HLE_WRAP(7103619630) { if (draw_late_camera(c)) return; WRAPPED_LAST(c, 7103619630); }
 /* signature: 16 words, sha256 5464bb21a5206c20 */
-HLE_WRAP(7103619130) { if (draw_late_camera(c)) return; LITE(7103619130, 1, 0); }
-/* signature: 16 words, sha256 9299926a178c8cb0 */
-HLE_WRAP(7103632e00) { LITE(7103632e00, 2, 0); }
-/* signature: 16 words, sha256 f920f7346c89bda2 */
-HLE_WRAP(710361ed90) { LITE(710361ed90, 2, 0); }
-/* signature: 16 words, sha256 41c1d5580f8021e4 */
-HLE_WRAP(71035c1980) { LITE(71035c1980, 2, 0); }
-/* signature: 16 words, sha256 4452cf3d65125bf1 */
-HLE_WRAP(7103576550) { LITE(7103576550, 4, 0); }
-/* signature: 16 words, sha256 988bdeb13724c499 */
-HLE_WRAP(7103576210) { LITE(7103576210, 4, 0); }
-/* signature: 16 words, sha256 d53da968ca375a14 */
-HLE_WRAP(7103576970) { LITE(7103576970, 4, 0); }
-/* signature: 16 words, sha256 2438a775b8d86c9d */
-HLE_WRAP(71035941f0) { LITE(71035941f0, 4, 0); }
+HLE_WRAP(7103619130) { if (draw_late_camera(c)) return; WRAPPED_LAST(c, 7103619130); }
 /* signature: 16 words, sha256 04abe7790f27c281 */
-HLE_WRAP(7103785da0) { if (draw_late_layer(c)) return; LITE(7103785da0, 8, 0); }
-/* signature: 16 words, sha256 8e36aaa2c026b144 */
-HLE_WRAP(71036f31b0) { LITE(71036f31b0, 16, 0); }
-/* signature: 16 words, sha256 71bbcba75fe77864 */
-HLE_WRAP(71036f32f0) { LITE(71036f32f0, 16, 0); }
-/* signature: 16 words, sha256 4828d5e9f7258960 */
-HLE_WRAP(71036e73b0) { LITE(71036e73b0, 16, 0); }
-/* signature: 16 words, sha256 42f46d5f264cd9c6 */
-HLE_WRAP(71036f79c0) { LITE(71036f79c0, 16, 1); }
-/* signature: 16 words, sha256 1c1d0f746c9a475b */
-HLE_WRAP(71036194a0) { LITE(71036194a0, 32, 0); }
+HLE_WRAP(7103785da0) { if (draw_late_layer(c)) return; WRAPPED_LAST(c, 7103785da0); }
 /* signature: 16 words, sha256 3f29e611e32ef3b3 */
-HLE_WRAP(710356dd50) { if (draw_late_effect(c)) return; LITE(710356dd50, 64, 0); }
+HLE_WRAP(710356dd50) { if (draw_late_effect(c)) return; WRAPPED_LAST(c, 710356dd50); }
 /* signature: 16 words, sha256 cc2369c077f7deb5 */
 HLE_WRAP(710355baf0) { if (draw_late_effects(c)) return; WRAPPED_LAST(c, 710355baf0); }
 
@@ -127,7 +99,7 @@ HLE_WRAP(71038fec40) {
     WRAPPED_LAST(c, 71038fec40);
 }
 
-static void draw_late_post(Cpu *c, u64 lr) { draw_late_run(c, lr, kick_now); }
+static void draw_late_post(Cpu *c, u64 lr) { draw_late_run(c, lr, rb_kick_now); }
 
 /* FUN 0x7103725030: walks the game's task tree once per logic step (SSBU_RB_TREE=1 times it). */
 /* signature: 16 words, sha256 de9e1982b7c954d4 */

@@ -75,6 +75,7 @@ struct Cpu {
     u64 back, bottom;   /* the innermost run's return address, and the stack pointer it returns with */
     u64 called;    /* the function in whose place a native one runs now, if nothing is between them (dragoon_last) */
     u32 depth;     /* how many runs there are, one inside a native function of another */
+    u32 run_original; /* 1 if dragoon_run_slice must resume with dragoon_run_original at c->pc */
     u32 ret_depth, ret_floor;
     DragoonRetHook ret_hooks[DRAGOON_RET_HOOKS_MAX];
 };
