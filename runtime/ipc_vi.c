@@ -20,6 +20,7 @@
 #include "gpu.h"   /* (gpu_queue_mark / gpu_queue_wait) */
 #include "input_seq.h"
 #include "frame_hooks.h"   /* (SSBU_LAT_TRACE: the game's frame ends) */
+#include "one_cache.h"
 
 void test_fight_presented(void);   /* (hle_fight_test.c) SSBU_DEBUG_END's count of fight frames */
 
@@ -862,6 +863,7 @@ static void ll_wait_until(LONG64 at) {
 static DWORD WINAPI vsync_thread(LPVOID unused) {
     (void)unused;
     SetThreadDescription(GetCurrentThread(), L"vsync");
+    rt_thread_hint_latency(1);
     timeBeginPeriod(1);
     if (speed_mode) speed_loop();
     for (;;) {

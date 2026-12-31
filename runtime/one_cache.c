@@ -9,6 +9,9 @@
 #ifdef __linux__
 #include <dirent.h>
 #include <sched.h>
+#include <stdint.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -208,6 +211,54 @@ void one_cache_any(void) {
 
 int one_cache_held(void) { return oc_is_held; }
 
+void rt_thread_hint_latency(int timer_thread) {
+    static int init_state, enabled, uclamp, logged;
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&init_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        const char *e = getenv("SSBU_POWER_HINTS");
+        enabled = !(e && *e == '0');
+        const char *u = getenv("SSBU_UCLAMP_MIN");
+        int want = u && *u ? atoi(u) : 1024;
+        if (want < 0) want = 0;
+        if (want > 1024) want = 1024;
+        char buf[32];
+        read_first_line("/proc/sys/kernel/sched_util_clamp_min", buf, sizeof buf);
+        if (buf[0]) {
+            int cap = atoi(buf);
+            if (cap >= 0 && cap < want) want = cap;
+        }
+        uclamp = want;
+        __atomic_store_n(&init_state, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&init_state, __ATOMIC_ACQUIRE) != 2) sched_yield();
+    }
+    if (!enabled) return;
+    if (timer_thread) prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
+#ifdef SYS_sched_setattr
+    if (uclamp > 0) {
+        struct {
+            uint32_t size;
+            uint32_t sched_policy;
+            uint64_t sched_flags;
+            int32_t sched_nice;
+            uint32_t sched_priority;
+            uint64_t sched_runtime;
+            uint64_t sched_deadline;
+            uint64_t sched_period;
+            uint32_t sched_util_min;
+            uint32_t sched_util_max;
+        } attr;
+        memset(&attr, 0, sizeof attr);
+        attr.size = (uint32_t)sizeof attr;
+        /* SCHED_FLAG_KEEP_POLICY (0x08) | SCHED_FLAG_KEEP_PARAMS (0x10) | SCHED_FLAG_UTIL_CLAMP_MIN (0x20) */
+        attr.sched_flags = 0x38ull;
+        attr.sched_util_min = (uint32_t)uclamp;
+        if (syscall(SYS_sched_setattr, 0, &attr, 0u) == 0 && !__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))
+            fprintf(stderr, "[power] thread latency hints on (Linux uclamp_min=%d; SSBU_POWER_HINTS=0: off)\n", uclamp);
+    }
+#endif
+}
+
 #elif defined(_WIN32)
 #include <windows.h>
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -265,11 +316,66 @@ void one_cache_pin_thread(void) { if (oc_is_held) SetThreadAffinityMask(GetCurre
 void one_cache_any(void) { if (oc_is_held) SetThreadAffinityMask(GetCurrentThread(), oc_before_mask); }
 int one_cache_held(void) { return oc_is_held; }
 
+void rt_thread_hint_latency(int timer_thread) {
+    (void)timer_thread;
+    static LONG init_state;
+    static int enabled;
+    typedef BOOL (WINAPI *SetProcInfoFn)(HANDLE, int, LPVOID, DWORD);
+    typedef BOOL (WINAPI *SetThrInfoFn)(HANDLE, int, LPVOID, DWORD);
+    typedef HANDLE (WINAPI *AvSetMmFn)(LPCWSTR, LPDWORD);
+    static SetThrInfoFn p_set_thr_info;
+    static AvSetMmFn p_av_set_mm;
+    if (InterlockedCompareExchange(&init_state, 1, 0) == 0) {
+        const char *e = getenv("SSBU_POWER_HINTS");
+        enabled = !(e && *e == '0');
+        if (enabled) {
+            HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+            SetProcInfoFn p_set_proc = k32 ? (SetProcInfoFn)(void *)GetProcAddress(k32, "SetProcessInformation") : NULL;
+            p_set_thr_info = k32 ? (SetThrInfoFn)(void *)GetProcAddress(k32, "SetThreadInformation") : NULL;
+            HMODULE avrt = LoadLibraryW(L"avrt.dll");
+            p_av_set_mm = avrt ? (AvSetMmFn)(void *)GetProcAddress(avrt, "AvSetMmThreadCharacteristicsW") : NULL;
+            if (p_set_proc) {
+                /* ProcessPowerThrottling (4): disable EcoQoS execution-speed throttling, and (best-effort on Win11) timer-res throttling. */
+                struct { ULONG Version, ControlMask, StateMask; } pt = {1, 0x1, 0};
+                p_set_proc(GetCurrentProcess(), 4, &pt, sizeof pt);
+                pt.ControlMask = 0x4;
+                p_set_proc(GetCurrentProcess(), 4, &pt, sizeof pt);
+            }
+            fprintf(stderr, "[power] thread latency hints on (Windows PowerThrottling + MMCSS Games; SSBU_POWER_HINTS=0: off)\n");
+        }
+        InterlockedExchange(&init_state, 2);
+    } else {
+        while (InterlockedCompareExchange(&init_state, 2, 2) != 2) YieldProcessor();
+    }
+    if (!enabled) return;
+    if (p_set_thr_info) {
+        /* ThreadPowerThrottling (3): keep thread out of EcoQoS throttling on hybrid/power-managed CPUs. */
+        struct { ULONG Version, ControlMask, StateMask; } tt = {1, 0x1, 0};
+        p_set_thr_info(GetCurrentThread(), 3, &tt, sizeof tt);
+    }
+    if (p_av_set_mm) {
+        DWORD task_idx = 0;
+        p_av_set_mm(L"Games", &task_idx);
+    }
+}
+
 #else
+#ifdef __APPLE__
+#include <pthread.h>
+#include <sys/qos.h>
+#endif
 void one_cache_hold(void) {}
 void one_cache_review(void) {}
 void one_cache_release(void) {}
 void one_cache_pin_thread(void) {}
 void one_cache_any(void) {}
 int one_cache_held(void) { return 0; }
+void rt_thread_hint_latency(int timer_thread) {
+    (void)timer_thread;
+#ifdef __APPLE__
+    const char *e = getenv("SSBU_POWER_HINTS");
+    if (e && *e == '0') return;
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+}
 #endif

@@ -18,6 +18,7 @@
 #include <immintrin.h>
 
 #include "host.h"
+#include "one_cache.h"
 #include "gpu.h"
 
 extern int rb_log;   /* (hle_rb_core.c) */
@@ -688,6 +689,7 @@ static void jobs_work(void) {
 static void mk_help(u32 self);   /* (hle_rb_marked.h: with marks, the copy threads work for it alone) */
 static DWORD WINAPI jobs_worker(void *p) {
     HANDLE go = p;
+    rt_thread_hint_latency(0);
     if (rt_marks) {
         u32 self = 1;
         while (jobs_go[self - 1] != go) self++;

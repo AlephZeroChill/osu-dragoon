@@ -20,6 +20,7 @@
 
 #include "gpu.h"
 #include "input_seq.h"
+#include "one_cache.h"
 
 #define JOBS 4096        /* submissions queued at most (the submitter waits beyond) */
 #define INLINE 16        /* GPFIFO entries kept in the job itself; more are allocated */
@@ -205,6 +206,7 @@ static DWORD WINAPI gpu_thread(LPVOID unused) {
     (void)unused;
     SetThreadDescription(GetCurrentThread(), L"gpu");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    rt_thread_hint_latency(0);
     rbw_mine = 1;
     for (;;) {
         AcquireSRWLockExclusive(&lock);

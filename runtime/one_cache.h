@@ -14,6 +14,12 @@ void one_cache_pin_thread(void);
 void one_cache_any(void);
 int one_cache_held(void);
 
+/* Generic OS power/latency hints for bursty latency-critical threads (guest cores, GPU, vsync,
+ * timers, rollback workers) that sleep between frames and need immediate wakeup speed without
+ * busy-spinning. timer_thread=1 also tightens timer slack where supported.
+ * Opt out with SSBU_POWER_HINTS=0. */
+void rt_thread_hint_latency(int timer_thread);
+
 #ifdef __cplusplus
 }
 #endif

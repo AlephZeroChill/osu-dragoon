@@ -309,6 +309,7 @@ static DWORD WINAPI sched_timer_thread(LPVOID unused) {
 #else
     one_cache_pin_thread();
 #endif
+    rt_thread_hint_latency(1);
     EnterCriticalSection(&klock);
     for (;;) {
         while (rb_hold) SleepConditionVariableCS(&hold_cv, &klock, INFINITE);
@@ -596,6 +597,7 @@ static DWORD WINAPI core_main(LPVOID param) {
 #else
     one_cache_pin_thread();
 #endif
+    rt_thread_hint_latency(0);
     EnterCriticalSection(&klock);
     for (;;) {
         if (rb_hold) {
