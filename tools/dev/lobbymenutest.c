@@ -65,7 +65,7 @@
 /* ---- what the menu and net_relay.c reach outside themselves ---------------------------------- */
 static char build_text[41];
 const char *rt_data_dir = ".";
-const RtModule rt_module_main = {.build_id = build_text};
+RtModule rt_module_main = {.build_id = build_text};
 #include "../../runtime/net_backend.h"
 static const char *const FILES[CONFIG_FILES] = {"display.ini", "controllers.ini", "launcher.ini", "online_server.txt",
                                                 "online_name.txt", "online_direct.txt", "online_rooms_relay.txt", "online_protocol.txt",

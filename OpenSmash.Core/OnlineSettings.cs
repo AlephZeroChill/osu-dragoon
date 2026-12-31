@@ -20,7 +20,7 @@
 //   room's address, nickname, password and format: config/yuzu_client.json, the password never saved) replace the
 //   OpenSmash netplay rows, which do not apply to it.
 // Keys of the values: "lobby" (auto, private, custom, host, lan, offline; yuzu in the launchers only), "code", "server",
-// "direct" (on/off), "rooms_relay" (on/off), "p2p" (p2p/relay: OpenSmash-Dragoon's match with one opponent, never direct while rooms_relay is on), "region", and the room's "room_server", "room_nickname", "room_password", "room_format".
+// "direct" (on/off), "rooms_relay" (on/off), "region", and the room's "room_server", "room_nickname", "room_password", "room_format".
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -69,7 +69,6 @@ namespace OpenSmash.Core
             "code" => lobby == "private" || lobby == "custom" || lobby == "host",
             "server" => lobby == "custom",
             "direct" => OwnRoom(lobby),
-            "p2p" => lobby != "offline" && lobby != YuzuRoom,
             "rooms_relay" => OfficialServer(lobby),
             "region" => OfficialServer(lobby) && !regionOverride,
             _ => true,
@@ -80,7 +79,7 @@ namespace OpenSmash.Core
         /// a Yuzu room) so picking a mode never collapses the rest of the tab</summary>
         public static bool Listed(string key, string lobby, bool regionOverride = false) => key switch
         {
-            "code" or "server" or "direct" or "rooms_relay" or "p2p" or "region" or "room_server" or "room_nickname" or "room_password" or "room_format" => Shown(key, lobby, regionOverride),
+            "code" or "server" or "direct" or "rooms_relay" or "region" or "room_server" or "room_nickname" or "room_password" or "room_format" => Shown(key, lobby, regionOverride),
             _ => true,
         };
 

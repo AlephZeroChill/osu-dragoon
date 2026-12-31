@@ -45,7 +45,7 @@
 static char build_text[BUILD_LEN + 1];
 const char *rt_data_dir = ".";
 int rt_code_patches_on(void) { const char *e = getenv("SSBU_CODE_PATCHES"); return e && *e == '1'; }   /* (hle_mod_switch.c: SSBU_CODE_PATCHES here) */
-const RtModule rt_module_main = {.build_id = build_text};
+RtModule rt_module_main = {.build_id = build_text};
 int settings_online(void) { return 0; }   /* (no --online: the files are not read) */
 int settings_line_read(const char *path, char *out, int size) { (void)path; (void)out; (void)size; return 0; }
 int settings_line_write(const char *path, const char *line) { (void)path; (void)line; return 0; }
@@ -247,14 +247,6 @@ int main(void) {
             NetRbCounts c; net_rb_counts(&c);
             say("rb_counts %lld %lld %lld %lld %lld", c.out_data, c.out_lobby, c.in_direct, c.in_relayed, c.in_lobby);
         } else if (!strcmp(what, "ldn_on") && sscanf(line, "ldn_on %d", &a) == 1) { InterlockedExchange(&test_ldn_in, a ? 1 : 0); say("ok"); }
-        else if (!strcmp(what, "p2p_peer") && sscanf(line, "p2p_peer %u", &u1) == 1) { net_p2p_peer(u1); say("ok"); }
-        else if (!strcmp(what, "p2p_set") && sscanf(line, "p2p_set %d", &a) == 1) { net_p2p_set(a); say("ok"); }
-        else if (!strcmp(what, "p2p_forget") && sscanf(line, "p2p_forget %u", &u1) == 1) { net_p2p_forget(u1); say("ok"); }
-        else if (!strcmp(what, "p2p_state") && sscanf(line, "p2p_state %u %d %lf", &u1, &a, &secs) == 3) {
-            int st; u64 end = deadline(secs);
-            while ((st = net_p2p_state(u1)) != a && a >= 0 && now_ms() < end) Sleep(20);
-            say("p2p_state %d", st);
-        } else if (!strcmp(what, "p2p_enabled")) { say("p2p_enabled %d", net_p2p_enabled()); }
         else if (!strcmp(what, "recv")) cmd_recv();
         else if (!strcmp(what, "peers") && sscanf(line, "peers %lf %d", &secs, &a) == 2) cmd_peers(secs, a);
         else if (!strcmp(what, "status")) {

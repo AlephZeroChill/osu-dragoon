@@ -1363,7 +1363,6 @@
     "Online mode > LAN: the game joins a private room hosted on your local network by itself, and keeps looking until one starts. Its players find each other's rooms in Local Wireless > Rooms List. The room browser and matchmaking are the online lobby's.": "Online-Modus > LAN: Das Spiel tritt von selbst einem privaten Raum in deinem lokalen Netzwerk bei und sucht weiter, bis einer startet. Die Spieler finden ihre Räume unter Local Wireless > Rooms List. Raumliste und Matchmaking gehören zur Online-Lobby.",
     "Private rooms and LAN only. On: players connect to each other directly (less lag), and a room on this network is announced. Off: everything goes through the host's game. The official servers have a setting of their own: Always use the relay.": "Nur private Räume und LAN. An: Spieler verbinden sich direkt miteinander (weniger Verzögerung), und ein Raum in diesem Netzwerk wird angekündigt. Aus: alles läuft über das Spiel des Hosts. Die offiziellen Server haben eine eigene Einstellung: Immer das Relay nutzen.",
     "Always use the relay": "Immer das Relay nutzen",
-    "Local Wireless rooms and Battle Arenas on the official servers. Off: connects you straight to the other players when it can: less delay, but they can see your IP address. On: through the servers, as Quickplay and Ranked always are, unless Match connection above is P2P.": "Lokale Räume (Local Wireless) und Battle Arenas auf den offiziellen Servern. Aus: Verbindet dich direkt mit den anderen Spielern, wenn es geht: weniger Verzögerung, aber sie können deine IP-Adresse sehen. An: über die Server, wie Quickplay und Ranked immer, außer wenn Match connection darüber auf P2P steht.",
     "Off: less delay, but other players can see your IP address.": "Aus: weniger Verzögerung, aber andere Spieler können deine IP-Adresse sehen.",
     "Your game can connect straight to the other players: less delay, but they can see your IP address.\n\nWith \"Always use the relay\" nobody sees it.": "Dein Spiel kann sich direkt mit den anderen Spielern verbinden: weniger Verzögerung, aber sie können deine IP-Adresse sehen.\n\nMit „Immer das Relay nutzen“ sieht sie niemand.",
     "You can change this in Settings > Online.": "Du kannst das unter Einstellungen > Online ändern.",
@@ -2196,7 +2195,6 @@
     "Plugin not ready": "Plugin nicht bereit",
     "Update plugins after adding a community plugin.": "Aktualisiere die Plugins, nachdem du ein Community-Plugin hinzugefügt hast.",
     "Program": "Programm",
-    "Always use the relay is on.": "„Immer das Relay nutzen“ ist an.",
     "Stopping setup": "Einrichtung wird gestoppt",
     "Setting up the game": "Spiel wird eingerichtet",
     "Setup stopped": "Einrichtung gestoppt",
@@ -2216,12 +2214,10 @@
     "The fonts": "Die Schriften",
     "The game's data and its update": "Die Spieldaten und ihr Update",
     "Your DLC": "Dein DLC",
-    "Match connection": "Match-Verbindung",
-    "P2P (Relay fallback)": "P2P (sonst Relay)",
     "Relay": "Relay",
-    "P2P: your opponent can see your IP address.": "P2P: Dein Gegner kann deine IP-Adresse sehen.",
     "Choose your game files in setup.": "Wähle deine Spieldateien in der Einrichtung.",
     "Auto uses Vulkan on AMD, NVIDIA and Intel cards, and Direct3D 11 where Vulkan can't start or crashed.": "Automatisch: Vulkan auf AMD-, NVIDIA- und Intel-Karten, und Direct3D 11, wo Vulkan nicht starten kann oder abgestürzt ist.",
-    "Auto uses Vulkan, and DXVK (Direct3D 11 on Vulkan) where it can't start or crashed.": "Automatisch: Vulkan, und DXVK (Direct3D 11 über Vulkan), wo es nicht starten kann oder abgestürzt ist."
+    "Auto uses Vulkan, and DXVK (Direct3D 11 on Vulkan) where it can't start or crashed.": "Automatisch: Vulkan, und DXVK (Direct3D 11 über Vulkan), wo es nicht starten kann oder abgestürzt ist.",
+    "Local Wireless rooms and Battle Arenas on the official servers. Off: the game connects you straight to the other players when it can: less delay, but whoever plays with you can see your internet (IP) address. On: everything goes through our servers and nobody sees it. Quickplay and Ranked always use our servers.": "Lokale Räume (Local Wireless) und Battle Arenas auf den offiziellen Servern. Aus: Das Spiel verbindet dich direkt mit den anderen Spielern, wenn es geht: weniger Verzögerung, aber wer mit dir spielt, kann deine Internetadresse (IP) sehen. An: Alles läuft über unsere Server und niemand sieht sie. Quickplay und Ranked nutzen immer unsere Server."
   }
 }

@@ -9,7 +9,7 @@
 #include <string.h>
 #include <stdarg.h>
 const char *rt_data_dir=".";
-const RtModule rt_module_main={0};
+RtModule rt_module_main={0};
 int rt_code_patches_on(void){return 0;}
 int settings_online(void){return 0;}
 int settings_line_read(const char *p,char *o,int n){(void)p;(void)o;(void)n;return 0;}

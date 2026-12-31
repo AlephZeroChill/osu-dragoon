@@ -270,7 +270,6 @@ int rbl_relay_online(int loc, int players, const unsigned *ips) {
         if (p == loc) { k += (size_t)snprintf(t + k, sizeof t - k, "%sthis game", p ? ", " : ""); continue; }
         if (!ips[p]) return 0;
         peers[p] = ips[p]; have[p] = 1;
-        net_p2p_peer(ips[p]);
         ip_text(ips[p], a, sizeof a); k += (size_t)snprintf(t + k, sizeof t - k, "%s%s", p ? ", " : "", a);
     }
     local = loc; is_host = loc == 0; numbered = 1;
@@ -287,13 +286,8 @@ void rbl_relay_report(void) { if (rbl_relay == &ops) rbr_report(); }
 void rbl_relay_here(u32 ip, int version) {
     here_version = version;
     if (rbl_relay != &ops || !online || !ip) return;
-    net_p2p_peer(ip);
     u8 here[RBL_HERE_BYTES] = {RBL_HERE_MSG, 'H', 'E', 'R', 'E', (u8)version};
     net_rb_send(ip, here, RBL_HERE_BYTES);
-}
-int rbl_relay_p2p_state(int p) {
-    if (rbl_relay != &ops || p < 0 || p >= LP || !have[p] || !peers[p]) return NET_P2P_OFF;
-    return net_p2p_state(peers[p]);
 }
 void rbl_relay_match(u32 ip, int version, const RblMatch *m) {
     here_version = version;

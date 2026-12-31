@@ -48,7 +48,7 @@
 static char build_text[BUILD_LEN + 1];
 const char *rt_data_dir = ".";
 int rt_code_patches_on(void) { const char *e = getenv("SSBU_CODE_PATCHES"); return e && *e == '1'; }   /* (hle_mod_switch.c: SSBU_CODE_PATCHES here) */
-const RtModule rt_module_main = {.build_id = build_text};
+RtModule rt_module_main = {.build_id = build_text};
 int settings_online(void) { return 0; }
 int settings_line_read(const char *path, char *out, int size) { (void)path; (void)out; (void)size; return 0; }
 int settings_line_write(const char *path, const char *line) { (void)path; (void)line; return 0; }
@@ -297,11 +297,7 @@ int main(void) {
             say("number %d", p);
         } else if (!strcmp(what, "hello") && sscanf(line, "hello %lf", &secs) == 1) cmd_hello(secs);
         else if (!strcmp(what, "pads") && sscanf(line, "pads %u %lf", &u1, &secs) == 2) cmd_pads(u1, secs);
-        else if (!strcmp(what, "p2p_state") && sscanf(line, "p2p_state %d %d %lf", &a, (int *)&u1, &secs) == 3) {
-            int st; u64 end = deadline(secs);
-            while ((st = rbl_relay_p2p_state(a)) != (int)u1 && (int)u1 >= 0 && now_ms() < end) Sleep(20);
-            say("p2p_state %d", st);
-        } else if (!strcmp(what, "stats")) {
+        else if (!strcmp(what, "stats")) {
             NetRbCounts c;
             long long s, r, e;
             net_rb_counts(&c);

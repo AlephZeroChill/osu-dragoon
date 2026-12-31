@@ -10,7 +10,7 @@ static SIZE_T material_query(LPCVOID address, MEMORY_BASIC_INFORMATION *info, SI
 #undef VirtualQuery
 
 static char test_build_id[] = "21450C647B8C5940ED5B68218EA128FD3C5D597D";
-const RtModule rt_module_main = {.base = 0x7100000000ull, .build_id = test_build_id};
+RtModule rt_module_main = {.base = 0x7100000000ull, .build_id = test_build_id};
 
 const char *rt_data_dir = ".";
 static const char *preference;

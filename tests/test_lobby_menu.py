@@ -506,7 +506,7 @@ class Pages(MenuTest):
         m.key('BKSP')
         self.assertEqual(m.labels()[3], 'Keyboard keys...')
         m.type('3')
-        self.assertEqual(m.labels(), ['Now', 'Online mode', 'Your name', 'Direct connections', 'Match connection', 'Input delay'] + ['Rollback netcode']
+        self.assertEqual(m.labels(), ['Now', 'Online mode', 'Your name', 'Direct connections', 'Input delay'] + ['Rollback netcode']
                          + ['Netplay version'])   # (offline: no code)
         m.type('6')
         self.assertEqual(m.labels(), ['Mods', 'ARCropolis code patches', 'No mods installed'])   # (the harness has no mods)

@@ -189,20 +189,6 @@ int net_path_since(void);
 long net_rb_path_losses(void);
 int net_rb_straight_now(void);   /* 1: some player's rollback messages go straight now */
 
-/* ---- P2P side channel (OpenSmash-Dragoon, config/online_p2p.txt / SSBU_NET_P2P) -------------
- * Vanilla-compatible direct P2P upgrade during match negotiation (Quickplay, Battle Arenas, and
- * Local Wireless rooms on relay-only lobbies). Two-step opt-in handshake over the relay: OFFER
- * (random nonce, no IP) -> ADDR (STUN / mapped / LAN endpoints, only after mutual OFFER) -> UDP
- * hole punching (T_PUNCH / T_DIRECT). Vanilla clients ignore the offer; Relay-mode Dragoon clients
- * decline immediately; unreachable peers or silent paths fall back transparently to the relay. */
-enum { NET_P2P_OFF, NET_P2P_OFFERING, NET_P2P_DECLINED, NET_P2P_PUNCHING, NET_P2P_DIRECT, NET_P2P_RELAYED };
-int net_p2p_enabled(void);            /* 1: P2P side channel enabled, 0: Relay only */
-int net_p2p_allowed(void);            /* 0: never on, the official lobby and "Always use the relay" (online_rooms_relay.txt) not off */
-void net_p2p_set(int on);             /* live toggle (takes effect immediately, no restart needed) */
-void net_p2p_peer(u32 ip);            /* begin / refresh side-channel negotiation for a match peer */
-void net_p2p_forget(u32 ip);          /* end side-channel peer (0: all); sends BYE and falls back to relay */
-int net_p2p_state(u32 ip);            /* NET_P2P_* for this peer */
-
 /* One line about the connection for the overlay (empty when netplay is off). */
 void net_status(char *out, size_t n);
 

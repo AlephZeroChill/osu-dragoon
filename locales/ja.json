@@ -1362,7 +1362,6 @@
     "Online mode > LAN: the game joins a private room hosted on your local network by itself, and keeps looking until one starts. Its players find each other's rooms in Local Wireless > Rooms List. The room browser and matchmaking are the online lobby's.": "オンラインモード > LAN：ゲームがローカルネットワーク上のプライベートルームに自動で参加し、ルームが始まるまで探し続けます。プレイヤーは Local Wireless > Rooms List で互いのルームを見つけます。ルーム一覧とマッチングはオンラインロビーのものです。",
     "Private rooms and LAN only. On: players connect to each other directly (less lag), and a room on this network is announced. Off: everything goes through the host's game. The official servers have a setting of their own: Always use the relay.": "プライベートルームと LAN のみ。オン：プレイヤー同士が直接つながり（遅延が少ない）、このネットワーク上のルームが告知されます。オフ：すべてホストのゲームを経由します。公式サーバーには専用の設定「常に中継を使う」があります。",
     "Always use the relay": "常に中継を使う",
-    "Local Wireless rooms and Battle Arenas on the official servers. Off: connects you straight to the other players when it can: less delay, but they can see your IP address. On: through the servers, as Quickplay and Ranked always are, unless Match connection above is P2P.": "公式サーバーのローカル通信ルームとバトルアリーナの設定です。オフ：可能なときは他のプレイヤーと直接つながります。遅延は少なくなりますが、相手にあなたの IP アドレスが見えることがあります。オン：サーバーを経由します。クイック対戦とランク戦は常に経由しますが、上の Match connection が P2P のときは除きます。",
     "Off: less delay, but other players can see your IP address.": "オフ：遅延は少なくなりますが、他のプレイヤーにあなたのIPアドレスが見えることがあります。",
     "Your game can connect straight to the other players: less delay, but they can see your IP address.\n\nWith \"Always use the relay\" nobody sees it.": "ゲームはほかのプレイヤーと直接つながることができます。遅延は減りますが、相手にあなたの IP アドレスが見えます。\n\n「常に中継を使う」を選ぶと、だれにも見えません。",
     "You can change this in Settings > Online.": "「設定 > オンライン」で変更できます。",
@@ -2195,7 +2194,6 @@
     "Plugin not ready": "プラグイン未準備",
     "Update plugins after adding a community plugin.": "コミュニティプラグインを追加したら、プラグインを更新してください。",
     "Program": "プログラム",
-    "Always use the relay is on.": "「常に中継を使う」がオンです。",
     "Stopping setup": "セットアップを中止中",
     "Setting up the game": "ゲームをセットアップ中",
     "Setup stopped": "セットアップが停止しました",
@@ -2215,12 +2213,10 @@
     "The fonts": "フォント",
     "The game's data and its update": "ゲームデータと更新データ",
     "Your DLC": "DLC",
-    "Match connection": "対戦の接続",
-    "P2P (Relay fallback)": "P2P（不可なら中継）",
     "Relay": "中継",
-    "P2P: your opponent can see your IP address.": "P2P: 対戦相手にあなたのIPアドレスが見えます。",
     "Choose your game files in setup.": "セットアップでゲームファイルを選んでください。",
     "Auto uses Vulkan on AMD, NVIDIA and Intel cards, and Direct3D 11 where Vulkan can't start or crashed.": "自動：AMD、NVIDIA、Intel のカードでは Vulkan、Vulkan が起動できない、またはクラッシュした場合は Direct3D 11。",
-    "Auto uses Vulkan, and DXVK (Direct3D 11 on Vulkan) where it can't start or crashed.": "自動：Vulkan、起動できない、またはクラッシュした場合は DXVK（Vulkan 上の Direct3D 11）。"
+    "Auto uses Vulkan, and DXVK (Direct3D 11 on Vulkan) where it can't start or crashed.": "自動：Vulkan、起動できない、またはクラッシュした場合は DXVK（Vulkan 上の Direct3D 11）。",
+    "Local Wireless rooms and Battle Arenas on the official servers. Off: the game connects you straight to the other players when it can: less delay, but whoever plays with you can see your internet (IP) address. On: everything goes through our servers and nobody sees it. Quickplay and Ranked always use our servers.": "公式サーバーのローカル通信ルームとバトルアリーナの設定です。オフ：可能なときは他のプレイヤーと直接つながります。遅延は少なくなりますが、一緒に遊ぶ相手にあなたのインターネットアドレス（IP）が見えることがあります。オン：すべて公式サーバーを経由し、誰にも見えません。クイック対戦とランク戦は常に公式サーバーを経由します。"
   }
 }

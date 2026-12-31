@@ -1629,7 +1629,6 @@
     "The game is preparing its shaders": "游戏正在准备着色器",
     "Private rooms and LAN only. On: players connect to each other directly (less lag), and a room on this network is announced. Off: everything goes through the host's game. The official servers have a setting of their own: Always use the relay.": "仅用于私人房间和本地网络（LAN）。开：玩家之间直接连接（延迟更低），本地网络上的房间会被广播。关：一切都经由房主的游戏转发。官方服务器有单独的设置：始终使用中继。",
     "Always use the relay": "始终使用中继",
-    "Local Wireless rooms and Battle Arenas on the official servers. Off: connects you straight to the other players when it can: less delay, but they can see your IP address. On: through the servers, as Quickplay and Ranked always are, unless Match connection above is P2P.": "用于官方服务器上的本地无线房间和战斗竞技场。关：可行时与其他玩家直接连接，延迟更低，但对方可能看到你的 IP 地址。开：经由服务器，快速对战和排位赛始终如此，除非上方的 Match connection 为 P2P。",
     "Off: less delay, but other players can see your IP address.": "关：延迟更低，但其他玩家可能看到你的 IP 地址。",
     "Your game can connect straight to the other players: less delay, but they can see your IP address.\n\nWith \"Always use the relay\" nobody sees it.": "游戏可以直接连接其他玩家：延迟更低，但对方能看到你的 IP 地址。\n\n选择“始终使用中继”则没有人能看到。",
     "You can change this in Settings > Online.": "可在“设置 > 联机”中更改。",
@@ -2862,7 +2861,6 @@
     "Plugin not ready": "插件未就绪",
     "Update plugins after adding a community plugin.": "添加社区插件后，请更新插件。",
     "Program": "程序",
-    "Always use the relay is on.": "“始终使用中继”已开启。",
     "Stopping setup": "正在停止设置",
     "Setting up the game": "正在设置游戏",
     "Setup stopped": "设置已停止",
@@ -2882,12 +2880,10 @@
     "The fonts": "字体",
     "The game's data and its update": "游戏数据及其更新",
     "Your DLC": "你的 DLC",
-    "Match connection": "对战连接",
-    "P2P (Relay fallback)": "P2P（不行则用中继）",
     "Relay": "中继",
-    "P2P: your opponent can see your IP address.": "P2P：对手可以看到你的 IP 地址。",
     "Choose your game files in setup.": "请在设置中选择你的游戏文件。",
     "Auto uses Vulkan on AMD, NVIDIA and Intel cards, and Direct3D 11 where Vulkan can't start or crashed.": "自动：AMD、NVIDIA 和 Intel 显卡使用 Vulkan；Vulkan 无法启动或曾崩溃时使用 Direct3D 11。",
-    "Auto uses Vulkan, and DXVK (Direct3D 11 on Vulkan) where it can't start or crashed.": "自动：使用 Vulkan；无法启动或曾崩溃时使用 DXVK（基于 Vulkan 的 Direct3D 11）。"
+    "Auto uses Vulkan, and DXVK (Direct3D 11 on Vulkan) where it can't start or crashed.": "自动：使用 Vulkan；无法启动或曾崩溃时使用 DXVK（基于 Vulkan 的 Direct3D 11）。",
+    "Local Wireless rooms and Battle Arenas on the official servers. Off: the game connects you straight to the other players when it can: less delay, but whoever plays with you can see your internet (IP) address. On: everything goes through our servers and nobody sees it. Quickplay and Ranked always use our servers.": "用于官方服务器上的本地无线房间和战斗竞技场。关：可行时与其他玩家直接连接，延迟更低，但与你对战的人可能看到你的网络（IP）地址。开：一切都经由我们的服务器，没有人能看到。快速对战和排位赛始终使用我们的服务器。"
   }
 }

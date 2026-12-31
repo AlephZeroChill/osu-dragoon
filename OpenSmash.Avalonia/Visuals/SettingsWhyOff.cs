@@ -15,7 +15,6 @@ public sealed partial class ClassicSurface
             case "name" or "net_ping" or "online_delay":
                 if (s.Key == "name" && AccountName != "") return "Your account's name is used while you are signed in.";
                 return RoomMode ? "Not used in Yuzu rooms." : "Not used offline.";
-            case "p2p": return "Always use the relay is on.";
             case "setup_reports": return "Only with crash reports on.";
             default: return "";
         }

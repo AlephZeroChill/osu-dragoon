@@ -121,10 +121,6 @@ namespace OpenSmash.Launcher
             new() { Key = "rooms_relay", Tab = "Online", Section = "Connection", Label = "Always use the relay", GameLabel = "Always use the relay",
                     Values = OnOff, Labels = OnOffLabels,
                     Help = "Off: less delay, but other players can see your IP address." },
-            // (OpenSmash-Dragoon: online_p2p.txt, a match straight with one opponent who has it too; runtime/net_relay.c)
-            new() { Key = "p2p", Tab = "Online", Section = "Connection", Label = "Match connection", GameLabel = "Match connection",
-                    Values = new[] { "p2p", "relay" }, Labels = new[] { "P2P (Relay fallback)", "Relay" },
-                    Help = "P2P: your opponent can see your IP address." },
             new() { Key = "name", Tab = "Online", Section = "In game", Label = "Your name", GameLabel = "Your name", Kind = SettingKind.Text },   // (below Online mode and the rows it shows: Offline greys it out)
             // (display.ini net_ping, SSBU_NET_PING: each other player's ping and the input delay in an online rollback fight)
             new() { Key = "net_ping", Tab = "Online", Section = "In game", Label = "Show ping",
