@@ -396,6 +396,7 @@ static void double_turn(void) {   /* (vsync thread: the game may go on with its 
     queue_unlock();
     vi_signal_freed();
 }
+int vi_double_active(void) { return double_now; }
 /* (hle_rb_wraps.c, the game's main thread at its safe point, not in a frame run again)
  * Returns 1 if the guest KThread yielded for retry (caller must return immediately), 0 when ready. */
 int vi_double_wait(Cpu *c) {

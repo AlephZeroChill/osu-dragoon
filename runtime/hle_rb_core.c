@@ -3951,21 +3951,23 @@ static void net_step(Cpu *c, u64 frame) {
                 }
             }
         }
-        if (net_ts_frames || net_hold_sleep) {
-            if (rbn_sync_wait(key + 1)) {
-                net_sync_waits++; pace_excused = 1;
-                if (net_hold_sleep) Sleep(16); else InterlockedIncrement(&rb_vsync_skip);
+        if (!was_sp_catch) {
+            if (net_ts_frames || net_hold_sleep) {
+                if (rbn_sync_wait(key + 1)) {
+                    net_sync_waits++; pace_excused = 1;
+                    if (net_hold_sleep) Sleep(16); else InterlockedIncrement(&rb_vsync_skip);
+                }
+            } else {
+                if (net_own_delay < net_delay && S.frames % 30 == 1) {   /* (own_delay_pick: this player's pads in time there all the same) */
+                    double trip = net_rtt_n > 30 ? net_rtt_sum / net_rtt_n : 0;
+                    for (int p = 0; p < net_n; p++) if (p != net_local && hs_rtt_n[p] > 0 && hs_rtt_min[p] > trip) trip = hs_rtt_min[p];
+                    double lead = trip / 2 / (1000.0 / 60) + 1 - net_own_delay, most = net_delay - net_own_delay;
+                    rbn_sync_lead(lead < 0 ? 0 : lead > most ? most : lead);
+                }
+                double ex = rbn_sync_extra_ms(key + 1, 1000.0 / 60);
+                if (ex < 0) { pace_excused = 1; display_tick_stretch(ex); }
+                if (ex > 0) { pace_excused = 1; net_ts_n++; net_ts_ms += ex; if (display_tick_stretch(ex)) InterlockedIncrement(&rb_vsync_skip); }
             }
-        } else {
-            if (net_own_delay < net_delay && S.frames % 30 == 1) {   /* (own_delay_pick: this player's pads in time there all the same) */
-                double trip = net_rtt_n > 30 ? net_rtt_sum / net_rtt_n : 0;
-                for (int p = 0; p < net_n; p++) if (p != net_local && hs_rtt_n[p] > 0 && hs_rtt_min[p] > trip) trip = hs_rtt_min[p];
-                double lead = trip / 2 / (1000.0 / 60) + 1 - net_own_delay, most = net_delay - net_own_delay;
-                rbn_sync_lead(lead < 0 ? 0 : lead > most ? most : lead);
-            }
-            double ex = rbn_sync_extra_ms(key + 1, 1000.0 / 60);
-            if (ex < 0) { pace_excused = 1; display_tick_stretch(ex); }
-            if (ex > 0) { pace_excused = 1; net_ts_n++; net_ts_ms += ex; if (display_tick_stretch(ex)) InterlockedIncrement(&rb_vsync_skip); }
         }
         if (S.frames % 60 == 1) perf_net_live();
         if (ap_nwin) ap_step(key, 0);
@@ -4198,6 +4200,9 @@ static int net_rollback(Cpu *c, u64 frame, u32 key, u32 m) {
  * tick (wait's end to next wait's start) with nothing of it. */
 volatile LONG rb_vi_point;   /* (ipc_vi.c: 1 the buffer was handed out, 2 "would block") */
 long long rb_we_n[4];    /* rollbacks from the buffer's arrival, from inside the wait; points looked at; loads refused there */
+static int rb_hide_want(void);
+int draw_late_hide_leave(void);
+int vi_double_active(void);
 void rb_wait_point(Cpu *c) {
     static int on = -1, inwait = -1; static double gap_ms = 0.25;
     LONG kind = InterlockedExchange(&rb_vi_point, 0);
@@ -4210,6 +4215,11 @@ void rb_wait_point(Cpu *c) {
     }
     if (!on || !rb_on || !S.in_fight || !net_mode || (net_mode == 2 && !net_armed && !solo_live) || rb_fast > 0 || rb_catchup || !we_sp_ok || !net_got || net_done) return;
     if (kernel_current_thread_id() != S.thread || c->thread != rb_main_kthread || net_resync_pending) return;
+    /* With SSBU_VI_DOUBLE active, DEQUEUE_BUFFER does not wait for the display refresh — vi_double_wait()
+     * at SAFE_POINT (~0.3 ms later) does. Rolling back here lets rb_hidden_catchup() finish at SAFE_POINT
+     * with rb_fast == 0 (after vi_double_wait()), completely skipping that frame's 16.67 ms refresh wait
+     * and stealing +1 free frame per wait-point rollback. Let SAFE_POINT roll back right after vi_double_wait(). */
+    if (vi_double_active()) return;
     if (kind == 2) {
         static long long looked;
         if (looked != S.points) {   /* (the wait for the display begins) */
@@ -4220,6 +4230,9 @@ void rb_wait_point(Cpu *c) {
             rb_look_start();
 #endif
         }
+        /* With HiddenFrame leaving 0 frames to run the full loop, rolling back mid-wait (kind == 2)
+         * would jump straight to SAFE_POINT with rb_fast == 0 and likewise skip the pending refresh wait. */
+        if (rb_hide_want() && draw_late_hide_leave() == 0) return;
         if (!(inwait >= 2 || (inwait == 1 && net_mode == 2))) return;
         static double last;
         double now = now_ms();
