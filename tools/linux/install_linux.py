@@ -1551,7 +1551,7 @@ def step_build(a, files):
     if a.jobs:
         cmd += ["--jobs", str(a.jobs)]
     if getattr(a, "dragoon", None) is not None:
-        cmd.append("--dragoon" if a.dragoon else "--no-dragoon")
+        cmd.append("--dragoon")
     if a.skip_build:
         cmd.append("--prepare-only")
     if a.dry_run:

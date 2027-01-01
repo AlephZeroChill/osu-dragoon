@@ -55,8 +55,8 @@ class Wiring(unittest.TestCase):
         self.assertIn('return v + same.now;', latency, 'the window buffer and the command set change together')
         self.assertIn('v = LATE_WHOLE && !(e && *e == \'0\') && frame_index_shift() == 1 && vi_ready_wanted();', latency,
                       'only with Dragoon, from the frame index it was made for, and with pictures shown once drawn')
-        self.assertIn('game_fight_on() && rt_refresh_mult <= 1 && !display_runahead()', latency,
-                      'only in a fight, not with frame_rate above 60 nor with run-ahead')
+        self.assertIn('game_fight_on() && rt_refresh_mult <= 1 && !same_pass_rests(', latency,
+                      'only in a fight, not with frame_rate above 60, and resting if late')
         docs = (ROOT / 'docs' / 'TESTING-RUNS.md').read_text(encoding='utf-8')
         self.assertIn('| `SSBU_SAME_PASS=0` |', docs)
 
