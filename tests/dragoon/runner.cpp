@@ -58,7 +58,11 @@ NONE(hle__ZN2nn2pl8IsVrModeEv)
 #define LOOP DRAGOON_CODE
 #define FIRST (LOOP + 0x100)
 #define SECOND (LOOP + 0x200)
+#define STARTS (LOOP + 0x300)
+#define RESUMES (LOOP + 0x400)
 #define PLUGIN (LOOP + PART)
+#define HOOK (PLUGIN + 0x200)
+#define ORIGINAL (PLUGIN + 0x300)
 static u32 bl(u64 from, u64 to) { return 0x94000000 | ((u32)(to - from) / 4 & 0x3FFFFFF); }
 
 static void guest(void) {
@@ -75,6 +79,31 @@ static void guest(void) {
     memcpy((void *)LOOP, loop, sizeof loop);
     memcpy((void *)FIRST, first, sizeof first);
     memcpy((void *)SECOND, second, sizeof second);
+    /* Two parts of a main loop, each run by itself up to where its last instructions begin. The first starts a script on a
+     * stack of its own (x19), which calls a function (x3); the second has that script go on. The script goes back to the main
+     * loop at x21, whose stack is x20, and leaves its own stack and where it goes on in x22 and x23. */
+    const u32 starts[] = {
+        0x910003F4,                /* mov x20, sp */
+        0x100000B5,                /* adr x21, STARTS + 0x18 */
+        0x9100027F,                /* mov sp, x19 */
+        0xD63F0060,                /* blr x3 */
+        0x9100029F,                /* mov sp, x20 (the script is over) */
+        0xD61F02A0,                /* br x21 */
+        0x910004A5,                /* add x5, x5, #1 */
+        0x9100075A,                /* (STARTS_END) add x26, x26, #1 */
+        0xAA1F03FE,                /* mov x30, xzr */
+        0xD65F03C0};
+    const u32 resumes[] = {
+        0x910003F4,                /* mov x20, sp */
+        0x10000075,                /* adr x21, RESUMES + 0x10 */
+        0x910002DF,                /* mov sp, x22 */
+        0xD61F02E0,                /* br x23 */
+        0x910004A5,                /* add x5, x5, #1 */
+        0x9100075A,                /* (RESUMES_END) add x26, x26, #1 */
+        0xAA1F03FE,                /* mov x30, xzr */
+        0xD65F03C0};
+    memcpy((void *)STARTS, starts, sizeof starts);
+    memcpy((void *)RESUMES, resumes, sizeof resumes);
     dragoon_code(LOOP, 0x1000, 0);
 
     if (VirtualAlloc((void *)PLUGIN, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) != (void *)PLUGIN) rt_fatal("no memory for the plugin");
@@ -87,6 +116,17 @@ static void guest(void) {
     const u32 compares[] = {0xEB02003F, 0xD65F03C0};   /* cmp x1, x2, ret */
     memcpy((void *)PLUGIN, plugin_code, sizeof plugin_code);
     memcpy((void *)(PLUGIN + 0x100), compares, sizeof compares);
+    const u32 hook[] = {
+        0xA9BF7BFD,                /* stp x29, x30, [sp, #-16]! */
+        0xD63F0080,                /* blr x4 (the function as it was) */
+        0x910003F6,                /* mov x22, sp */
+        0x10000077,                /* adr x23, HOOK + 0x18 */
+        0x9100029F,                /* mov sp, x20 */
+        0xD61F02A0,                /* br x21 (the script waits) */
+        0x910004C6,                /* add x6, x6, #1 */
+        0xA8C17BFD,                /* ldp x29, x30, [sp], #16 */
+        0xD65F03C0};
+    memcpy((void *)HOOK, hook, sizeof hook);
     dragoon_code(PLUGIN, 0x1000, 1);
 }
 
@@ -106,6 +146,13 @@ static u64 loop(u64 times) {
     rt_lookup(LOOP)(&cpu);
     CHECK(cpu.sp == (u64)(uintptr_t)(stack + 500) && !cpu.x[19] && !cpu.depth && !cpu.called);
     return dragoon_get_stats(engine).entered - before;
+}
+
+/* A part of the main loop, from the runtime, as rollback's hidden frames run it. */
+static void part(u64 from, u64 to) {
+    cpu.x[30] = to;
+    dragoon_enter(from)(&cpu);
+    CHECK(cpu.sp == (u64)(uintptr_t)(stack + 500) && !cpu.depth && !cpu.called);
 }
 
 static GuestFn *first_own, *second_own;
@@ -162,6 +209,26 @@ int main(int argc, char **argv) {
         rt_lookup(PLUGIN)(&cpu);
         CHECK(cpu.x[0] == (other == 5));
     }
+
+    /* A plugin's hook of a function that a script calls, and the script waits in it: the main loop goes on meanwhile, and the
+     * part of it that runs is over where it should be. Later the script goes on, and the hook returns. */
+    static u64 script_stack[512];
+    native(FIRST, dragoon_enter(HOOK));
+    native(ORIGINAL, dragoon_original(FIRST));
+    for (int again = 0; again < 3; again++) {
+        memset(cpu.x, 0, sizeof cpu.x);
+        cpu.sp = (u64)(uintptr_t)(stack + 500);
+        cpu.x[3] = FIRST;
+        cpu.x[4] = ORIGINAL;
+        cpu.x[19] = (u64)(uintptr_t)(script_stack + 500);
+        part(STARTS, STARTS + 0x1C);
+        CHECK(cpu.x[0] == 1 && cpu.x[5] == 1 && cpu.x[6] == 0 && cpu.x[26] == 0);
+        part(RESUMES, RESUMES + 0x14);
+        CHECK(cpu.x[0] == 1 && cpu.x[5] == 2 && cpu.x[6] == 1 && cpu.x[26] == 0);
+    }
+    replace(ORIGINAL, NULL);
+    replace(FIRST, NULL);
+    dragoon_unhook(engine, FIRST);
 
     if (argc > 2 && !strcmp(argv[2], "refused")) {
         dragoon_leaf(runs_the_guest);

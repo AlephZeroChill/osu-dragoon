@@ -682,6 +682,16 @@ static GuestFn *stub(void (*target)(Cpu *, u64), u64 argument) {
     return (GuestFn *)p;
 }
 
+/* What a function that stub() made calls, and with what argument; NULL for any other function. */
+static void (*stub_target(GuestFn *fn, u64 *argument))(Cpu *, u64) {
+    const u8 *p = (const u8 *)fn;
+    if (!p || p - stubs < 0 || p - stubs >= (ptrdiff_t)__atomic_load_n(&stubs_committed, __ATOMIC_ACQUIRE)) return NULL;
+    void (*target)(Cpu *, u64);
+    memcpy(argument, p + 2, 8);
+    memcpy(&target, p + 12, 8);
+    return target;
+}
+
 /* ---- running ---------------------------------------------------------------------------- */
 static thread_local Cpu *current;   /* whose guest code this thread runs, or ran last */
 
@@ -851,6 +861,9 @@ static void system_instruction(Cpu *c, u64 pc) {
     rt_trap(c, pc, why);
 }
 
+static void enter(Cpu *c, u64 at);
+static void enter_original(Cpu *c, u64 at);
+
 static bool go_on(Cpu *c, const u64 back, const u64 bottom, bool original, bool slice) {
     for (;;) {
         if (slice && __atomic_load_n(&c->stop, __ATOMIC_ACQUIRE)) {
@@ -922,6 +935,20 @@ static bool go_on(Cpu *c, const u64 back, const u64 bottom, bool original, bool 
         }
         /* Unwind jump never returns. If the frame it goes to is in this run, no host frame is in the way. */
         if (fn == rt_unwind_jumpto && ld64(c->x[0] + 0xF8) < bottom) { original = true; continue; }
+        /* A plugin's hook, or what a hook calls as the original: the guest's code too, which returns by itself. This run goes on
+         * there. A run of its own would still be open when a fighter's script waits inside the hook: the script has a stack of its
+         * own, the guest goes back to the one that started it, and only the innermost run's end is known (maybe_back). So the runs
+         * around it would miss theirs: a hidden frame (draw_late_hidden_frame) went on into the main loop, which then waited for
+         * good for a lock that it had itself. Such a run is not scheduled in slices either (`slice`). */
+        {
+            u64 at;
+            void (*const target)(Cpu *, u64) = stub_target(fn, &at);
+            if (target == enter_original || (target == enter && at != pc)) {
+                c->pc = at;
+                original = target == enter_original;
+                continue;
+            }
+        }
         const u64 next = c->x[30];
         const u32 saved_floor = c->ret_floor;
         c->ret_floor = c->ret_depth;
@@ -1102,16 +1129,10 @@ static void call_orig_with_hooks(Cpu *c, GuestFn *orig) {
 }
 
 void dragoon_last(Cpu *c, GuestFn *orig) {
-    const u8 *p = (const u8 *)orig;
-    if (p - stubs >= 0 && p - stubs < (ptrdiff_t)__atomic_load_n(&stubs_committed, __ATOMIC_ACQUIRE) && c->called) {
-        u64 at;
-        void (*target)(Cpu *, u64);
-        memcpy(&at, p + 2, 8);
-        memcpy(&target, p + 12, 8);
-        if (target == enter_original && at == c->called) {
-            c->called = GOES_ON;
-            return;
-        }
+    u64 at;
+    if (c->called && stub_target(orig, &at) == enter_original && at == c->called) {
+        c->called = GOES_ON;
+        return;
     }
     call_orig_with_hooks(c, orig);
 }
