@@ -79,7 +79,7 @@ struct KThread {
     i32 processor;      /* current/last physical core (GetCurrentProcessorNumber) */
     int state;          /* KT_CREATED..KT_EXITED */
     int run_core;       /* 0..2 when KT_READY/KT_RUNNING, else -1 */
-    int nested_core;    /* -1 normally; 0..2 when parked from c->depth > 1 so only that core resumes it */
+    struct KHost *nested; /* the host thread whose stack holds its call while it waits inside one (sched_wait_nested); else NULL */
     u8 on_core;         /* 1 while core_run_one owns t->cpu (prevents concurrent resume before unwind) */
     u8 wake_pending;    /* 1 if woken while on_core == 1; enqueued as soon as slice returns */
     u8 yield_slice;     /* 1 if yielded via svcSleepThread(<=0) */
@@ -110,9 +110,20 @@ void fp_look(void *kthread, const char *where, u32 n);   /* (below, before rt_sv
 struct KObject { int type, signaled; KThread *thread; void *session; u32 gen, refs, waits; u64 signal_seq; KWaitNode *first, *last; };
 typedef struct Region { u64 base, size; u32 state, perm; } Region;
 
+/* A host thread that can be a guest core. Each core is one of them at a time. A guest thread that waits inside a native
+ * function (a plugin's hook that reads a file) leaves frames on its host thread's stack, and only that host thread can go on with
+ * it. So that one stops being the core meanwhile, and another is it: run on top of those frames, other guest threads would keep
+ * the call from going on until they all had returned - for good, if one of them waits for it. */
+typedef struct KHost {
+    struct KCore *runs;         /* the core that it is, or NULL: it waits for `turn` */
+    CONDITION_VARIABLE turn;
+    struct KHost *next;         /* (spare_hosts) */
+} KHost;
+
 typedef struct KCore {
     int id;
     HANDLE host;
+    KThread *handed;            /* picked by the host thread that was this core before, for the one that is now */
     KThread *volatile current;
     KThread *ready_head[64];
     KThread *ready_tail[64];
@@ -125,7 +136,9 @@ typedef struct KCore {
 
 static CRITICAL_SECTION klock;
 static KCore cores[NCORES];
-static __declspec(thread) KCore *tls_core;
+static __declspec(thread) KCore *tls_core;   /* (another one after a wait inside a native function: sched_wait_nested) */
+static __declspec(thread) KHost *tls_host;
+static KHost *spare_hosts;      /* (under klock) those with no guest thread's call on their stacks, and no core */
 static __declspec(thread) KThread *tls_kthread;
 __declspec(thread) Cpu *rt_thread_cpu;
 static volatile u64 sched_ready_cores;   /* bitmask of cores with ready_mask != 0 */
@@ -372,7 +385,7 @@ static void ready_unlink(KCore *core, KThread *t) {
 }
 
 static int sched_select_core(const KThread *t) {
-    if (t->nested_core >= 0) return t->nested_core;
+    if (t->nested && t->nested->runs) return t->nested->runs->id;   /* (it waits for just this, as an idle core) */
     u64 m = t->mask & 7ull;
     if (!m) m = 7ull;
     if (t->core >= 0 && t->core < NCORES && (m >> t->core & 1)) {
@@ -394,10 +407,7 @@ static int sched_select_core(const KThread *t) {
 }
 
 static void wake_idle_for(const KThread *t) {
-    if (t->nested_core >= 0) {
-        if (!cores[t->nested_core].current) WakeConditionVariable(&cores[t->nested_core].wake_cv);
-        return;
-    }
+    if (t->nested && t->nested->runs) return;
     u64 m = t->mask & 7ull;
     if (!m) m = 7ull;
     for (int c = 0; c < NCORES; c++)
@@ -415,7 +425,7 @@ static void sched_make_ready(KThread *t) {
     if (!cur) {
         WakeConditionVariable(&cores[cid].wake_cv);
     } else {
-        if (t->prio < cur->prio || t->nested_core == cid) {
+        if (t->prio < cur->prio) {
             cores[cid].need_resched = 1;
             __atomic_store_n(&cur->cpu->stop, 1, __ATOMIC_RELEASE);
         }
@@ -460,7 +470,7 @@ static KThread *sched_pick_next(KCore *core) {
             int p = __builtin_ctzll(mask);
             if (p >= best_p) break;
             for (KThread *cand = other->ready_head[p]; cand; cand = cand->rnext) {
-                if (cand->nested_core < 0 && ((cand->mask & 7ull) == 0 || (cand->mask >> core->id & 1))) {
+                if (!(cand->nested && cand->nested->runs) && ((cand->mask & 7ull) == 0 || (cand->mask >> core->id & 1))) {
                     best = cand; best_src = other; best_p = p;
                     break;
                 }
@@ -498,6 +508,7 @@ static void core_run_one(KCore *core, KThread *t) {
     int finished = dragoon_run_slice(t->cpu, 0, t->stack_top);
 
     EnterCriticalSection(&klock);
+    core = tls_core;
     pass(t, 1);
     tls_kthread = NULL;
     core->current = NULL;
@@ -506,8 +517,8 @@ static void core_run_one(KCore *core, KThread *t) {
         finish_exit_locked(t);
     } else if (t->state == KT_RUNNING) {
         /* Preempted, yielded, or paused for rb_hold: re-enqueue on allowed core */
-        int cid = (t->nested_core >= 0) ? t->nested_core : core->id;
-        if (t->nested_core < 0 && (t->mask & 7ull) && !(t->mask >> cid & 1)) cid = sched_select_core(t);
+        int cid = core->id;
+        if ((t->mask & 7ull) && !(t->mask >> cid & 1)) cid = sched_select_core(t);
         int had_other = __atomic_load_n(&sched_ready_cores, __ATOMIC_RELAXED) != 0;
         ready_push(&cores[cid], t);
         if (!rb_hold && (cid != core->id || had_other)) wake_idle_for(t);
@@ -518,68 +529,102 @@ static void core_run_one(KCore *core, KThread *t) {
     if ((void *)t == rb_main_kthread && t->state == KT_WAITING) rb_main_wait_since = now_ns();
 }
 
-/* Nested wait when a guest thread blocks inside a C rt_call (c->depth > 1, e.g. boot static
- * constructors or draw_late_run's late_wait): keep this KCore running other ready KThreads
- * until `me` is woken back onto this core. Called with klock HELD. */
+static DWORD WINAPI core_main(LPVOID param);
+
+/* `core` goes to the host thread that can go on with `t`, and this one waits until it is a core again. klock held. */
+static void core_hand_over(KCore *core, KThread *t, int spare) {
+    KHost *self = tls_host, *to = t->nested;
+    if (!to && (to = spare_hosts)) spare_hosts = to->next;
+    if (!to) {
+        if (!(to = calloc(1, sizeof *to))) rt_fatal("kernel: no memory for a guest core's host thread");
+        InitializeConditionVariable(&to->turn);
+        HANDLE h = CreateThread(NULL, 0, core_main, to, 0, NULL);
+        if (!h) rt_fatal("kernel: cannot start another host thread for guest core %d (error %lu)", core->id, (unsigned long)GetLastError());
+        CloseHandle(h);
+    }
+    if (spare) { self->next = spare_hosts; spare_hosts = self; }
+    core->handed = t;
+    t->run_core = -1;   /* (in no queue, should its priority or its cores change before it runs) */
+    self->runs = NULL;
+    to->runs = core;
+    WakeConditionVariable(&to->turn);
+    while (!self->runs) SleepConditionVariableCS(&self->turn, &klock, INFINITE);
+    tls_core = self->runs;
+}
+
+/* This host thread is a guest core: for good, or with `me` until that thread, whose call is on this stack, is to go on. klock held. */
+static void core_loop(KThread *me) {
+    for (;;) {
+        KCore *core = tls_core;
+        if (rb_hold) {
+            if (core->handed) { ready_push(core, core->handed); core->handed = NULL; }   /* (a save has the queues, not this) */
+            __atomic_store_n(&core->paused, 1, __ATOMIC_RELEASE);
+            while (rb_hold) SleepConditionVariableCS(&hold_cv, &klock, INFINITE);
+            __atomic_store_n(&core->paused, 0, __ATOMIC_RELEASE);
+        }
+        for (int again = 0; again < 2; again++) {
+            KThread *t = core->handed ? core->handed : sched_pick_next(core);
+            core->handed = NULL;
+            if (t) {
+                if (me && t->nested == tls_host) return;
+                if (t->nested && t->nested->runs) {   /* (only after a load: its host thread is another core just now, and takes it) */
+                    ready_push(t->nested->runs, t);
+                    WakeConditionVariable(&t->nested->runs->wake_cv);
+                } else if (me || t->nested) core_hand_over(core, t, !me);
+                else core_run_one(core, t);
+                break;
+            }
+            if (again) {
+                if (catchup_spin_on() && __atomic_load_n(&rb_catchup_on, __ATOMIC_ACQUIRE)) break;
+                __atomic_store_n(&core->paused, 1, __ATOMIC_RELEASE);
+                SleepConditionVariableCS(&core->wake_cv, &klock, INFINITE);
+                if (!rb_hold) __atomic_store_n(&core->paused, 0, __ATOMIC_RELEASE);
+                break;
+            }
+            int spin_hot = catchup_spin_on() && __atomic_load_n(&rb_catchup_on, __ATOMIC_ACQUIRE);
+            u64 seq = __atomic_load_n(&sched_ready_seq, __ATOMIC_ACQUIRE);
+            LeaveCriticalSection(&klock);
+            if (spin_hot) {
+                while (__atomic_load_n(&sched_ready_seq, __ATOMIC_ACQUIRE) == seq &&
+                       !__atomic_load_n(&rb_hold, __ATOMIC_ACQUIRE) &&
+                       __atomic_load_n(&rb_catchup_on, __ATOMIC_ACQUIRE)) {
+                    YieldProcessor();
+                }
+            } else {
+                for (int spin = 0; spin < 256; spin++) {
+                    if (__atomic_load_n(&sched_ready_cores, __ATOMIC_ACQUIRE) || __atomic_load_n(&rb_hold, __ATOMIC_ACQUIRE)) break;
+                    YieldProcessor();
+                }
+            }
+            EnterCriticalSection(&klock);
+            if (rb_hold) break;
+        }
+    }
+}
+
+/* A guest thread waits inside a native function (c->depth > 1: a hook's guest code, boot's static constructors,
+ * draw_late_run's late_wait): its core runs others until `me` is picked again, on this core or another. Called with klock HELD. */
 static void sched_wait_nested(KCore *core, KThread *me) {
-    int prev_nested = me->nested_core;
-    me->nested_core = core->id;
+    me->nested = tls_host;
     me->on_core = 0;
     core->current = NULL;
     tls_kthread = NULL;
     if ((void *)me == rb_main_kthread) rb_main_wait_since = now_ns();
     if (me->wake_pending) { me->wake_pending = 0; sched_make_ready(me); }
-    for (;;) {
-        if (rb_hold) {
-            __atomic_store_n(&core->paused, 1, __ATOMIC_RELEASE);
-            while (rb_hold) SleepConditionVariableCS(&hold_cv, &klock, INFINITE);
-            __atomic_store_n(&core->paused, 0, __ATOMIC_RELEASE);
-            continue;
-        }
-        sched_expire_timers(now_ns());
-        if (me->state == KT_READY) {
-            ready_unlink(&cores[me->run_core], me);
-            me->state = KT_RUNNING;
-            me->run_core = core->id;
-            me->nested_core = prev_nested;
-            me->on_core = 1;
-            me->wake_pending = 0;
-            core->current = me;
-            tls_kthread = me;
-            if ((void *)me == rb_main_kthread) rb_main_wait_since = 0;
-            __atomic_store_n(&me->cpu->stop, 0, __ATOMIC_RELEASE);
-            return;
-        }
-        KThread *other = sched_pick_next(core);
-        if (other) {
-            core_run_one(core, other);
-            continue;
-        }
-        int spin_hot = catchup_spin_on() && __atomic_load_n(&rb_catchup_on, __ATOMIC_ACQUIRE);
-        u64 seq = __atomic_load_n(&sched_ready_seq, __ATOMIC_ACQUIRE);
-        LeaveCriticalSection(&klock);
-        if (spin_hot) {
-            while (__atomic_load_n(&sched_ready_seq, __ATOMIC_ACQUIRE) == seq &&
-                   !__atomic_load_n(&rb_hold, __ATOMIC_ACQUIRE) &&
-                   __atomic_load_n(&rb_catchup_on, __ATOMIC_ACQUIRE)) {
-                YieldProcessor();
-            }
-        } else {
-            for (int spin = 0; spin < 256; spin++) {
-                if (__atomic_load_n(&sched_ready_cores, __ATOMIC_ACQUIRE) || __atomic_load_n(&rb_hold, __ATOMIC_ACQUIRE)) break;
-                YieldProcessor();
-            }
-        }
-        EnterCriticalSection(&klock);
-        if (rb_hold || me->state == KT_READY) continue;
-        if (catchup_spin_on() && __atomic_load_n(&rb_catchup_on, __ATOMIC_ACQUIRE)) continue;
-        if (!__atomic_load_n(&sched_ready_cores, __ATOMIC_ACQUIRE)) {
-            __atomic_store_n(&core->paused, 1, __ATOMIC_RELEASE);
-            SleepConditionVariableCS(&core->wake_cv, &klock, INFINITE);
-            if (rb_hold) continue;
-            __atomic_store_n(&core->paused, 0, __ATOMIC_RELEASE);
-        }
-    }
+    core_loop(me);
+    core = tls_core;
+    me->nested = NULL;
+    me->state = KT_RUNNING;
+    me->run_core = core->id;
+    me->on_core = 1;
+    me->wake_pending = 0;
+    __atomic_store_n(&me->processor, core->id, __ATOMIC_RELAXED);
+    core->current = me;
+    core->need_resched = 0;
+    tls_kthread = me;
+    rt_thread_cpu = me->cpu;
+    if ((void *)me == rb_main_kthread) rb_main_wait_since = 0;
+    __atomic_store_n(&me->cpu->stop, 0, __ATOMIC_RELEASE);
 }
 
 static void park_current(Cpu *c, KThread *me) {
@@ -592,8 +637,12 @@ static void park_current(Cpu *c, KThread *me) {
 }
 
 static DWORD WINAPI core_main(LPVOID param) {
-    KCore *core = param;
-    tls_core = core;
+    KHost *host = param;
+    tls_host = host;
+    EnterCriticalSection(&klock);
+    while (!host->runs) SleepConditionVariableCS(&host->turn, &klock, INFINITE);
+    KCore *core = tls_core = host->runs;
+    LeaveCriticalSection(&klock);
     WCHAR desc[64];
 #ifdef _WIN32
     _snwprintf(desc, 63, L"guest core %d", core->id);
@@ -610,45 +659,7 @@ static DWORD WINAPI core_main(LPVOID param) {
     rt_thread_hint_latency(0);
     fp_look(NULL, "guest core start", (u32)core->id);
     EnterCriticalSection(&klock);
-    for (;;) {
-        if (rb_hold) {
-            __atomic_store_n(&core->paused, 1, __ATOMIC_RELEASE);
-            while (rb_hold) SleepConditionVariableCS(&hold_cv, &klock, INFINITE);
-            __atomic_store_n(&core->paused, 0, __ATOMIC_RELEASE);
-        }
-        KThread *t = sched_pick_next(core);
-        if (t) {
-            core_run_one(core, t);
-            continue;
-        }
-        int spin_hot = catchup_spin_on() && __atomic_load_n(&rb_catchup_on, __ATOMIC_ACQUIRE);
-        u64 seq = __atomic_load_n(&sched_ready_seq, __ATOMIC_ACQUIRE);
-        LeaveCriticalSection(&klock);
-        if (spin_hot) {
-            while (__atomic_load_n(&sched_ready_seq, __ATOMIC_ACQUIRE) == seq &&
-                   !__atomic_load_n(&rb_hold, __ATOMIC_ACQUIRE) &&
-                   __atomic_load_n(&rb_catchup_on, __ATOMIC_ACQUIRE)) {
-                YieldProcessor();
-            }
-        } else {
-            for (int spin = 0; spin < 256; spin++) {
-                if (__atomic_load_n(&sched_ready_cores, __ATOMIC_ACQUIRE) || __atomic_load_n(&rb_hold, __ATOMIC_ACQUIRE)) break;
-                YieldProcessor();
-            }
-        }
-        EnterCriticalSection(&klock);
-        if (rb_hold) continue;
-        t = sched_pick_next(core);
-        if (t) {
-            core_run_one(core, t);
-            continue;
-        }
-        if (catchup_spin_on() && __atomic_load_n(&rb_catchup_on, __ATOMIC_ACQUIRE)) continue;
-        __atomic_store_n(&core->paused, 1, __ATOMIC_RELEASE);
-        SleepConditionVariableCS(&core->wake_cv, &klock, INFINITE);
-        if (rb_hold) continue;
-        __atomic_store_n(&core->paused, 0, __ATOMIC_RELEASE);
-    }
+    core_loop(NULL);
     return 0;
 }
 
@@ -1579,7 +1590,6 @@ static KThread *new_thread(u64 entry, u64 arg, u64 stack_top, i32 priority, i32 
     t->processor = processor_of(core, t->mask);
     t->state = KT_CREATED;
     t->run_core = -1;
-    t->nested_core = -1;
     t->timer_idx = -1;
     t->sleep_deadline = ~0ull;
     t->id = next_thread_id++;
@@ -1662,11 +1672,13 @@ void kernel_start_cores(void) {
     fprintf(stderr, "[kernel] 3-core emulated scheduler starting (Cores 0-2, priority queues + work-stealing)\n");
     HANDLE th = CreateThread(NULL, 0, sched_timer_thread, NULL, 0, NULL);
     if (th) CloseHandle(th);
+    static KHost first[NCORES];
+    for (int i = 0; i < NCORES; i++) { InitializeConditionVariable(&first[i].turn); first[i].runs = &cores[i]; }
     for (int i = 1; i < NCORES; i++) {
-        cores[i].host = CreateThread(NULL, 0, core_main, &cores[i], 0, NULL);
+        cores[i].host = CreateThread(NULL, 0, core_main, &first[i], 0, NULL);
         if (!cores[i].host) rt_fatal("kernel: cannot start guest core %d (error %lu)", i, (unsigned long)GetLastError());
     }
-    core_main(&cores[0]);
+    core_main(&first[0]);
 }
 
 /* ---- userspace mutexes (svcArbitrateLock / Unlock) --------------------------------
@@ -2526,7 +2538,9 @@ void kernel_rb_load(const void *p) {
     for (u32 i = 0; i < nthreads; i++) {
         KThread *t = threads[i];
         if (t->nodes && t->nodes != t->wait_nodes) free(t->nodes);
+        KHost *nested = t->nested;   /* (a host thread's stack is not in the state: it stays what it is) */
         *t = s->th[i];
+        if (t->nested) t->nested = nested;
         if (t->nodes && t->wait_count <= MAX_INLINE_WAIT) t->nodes = t->wait_nodes;
         *t->cpu = s->cpu[i];
         if (t == me && my_core) {
